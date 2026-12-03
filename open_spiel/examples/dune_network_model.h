@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "dune_hl_gauss.h"
 #include "dune_seed_utils.h"  // MakeTorchCPUGenerator, for the PWO-5 head init
 #include "dune_semantic_action_scorer.h"
 
@@ -46,6 +47,11 @@ struct ResBlockImpl : torch::nn::Module {
       fc1_fp8_.Refresh(fc1);
       fc2_fp8_.Refresh(fc2);
     }
+  }
+
+  void ClearBf16Cache() {
+    fc1_bf16_.Clear();
+    fc2_bf16_.Clear();
   }
 
   void PrepareFp8Cache() {
@@ -138,6 +144,12 @@ struct ZoneEncoderImpl : torch::nn::Module {
     } else {
       card_embed_bf16_ = torch::Tensor();
     }
+  }
+
+  void ClearBf16Cache() {
+    fc1_bf16_.Clear();
+    out_proj_bf16_.Clear();
+    card_embed_bf16_ = torch::Tensor();
   }
 
   torch::Tensor forward(const torch::Tensor& obs, const torch::Tensor& card_embed_table, bool use_bf16_cache = false) {
@@ -248,6 +260,13 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
   torch::nn::Linear value_head{nullptr};
   torch::nn::Linear value_head2{nullptr};
   bool use_nonlinear_value_head_ = false;
+  torch::nn::Linear cat_value_head{nullptr};
+  Bf16LinearCache cat_value_head_bf16_;
+  bool use_categorical_value_head_ = false;
+  int cat_value_bins_ = 0;
+  double cat_value_min_ = -1.0;
+  double cat_value_max_ = 1.0;
+  torch::Tensor cat_value_centers_;
 
   Bf16LinearCache input_layer_bf16_;
   Bf16LinearCache policy_head_bf16_;
@@ -460,6 +479,49 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
     }
   }
 
+  void EnableCategoricalValueHead(int num_bins, double vmin = -1.0,
+                                  double vmax = 1.0) {
+    if (num_bins < 2 || !(vmax > vmin)) {
+      throw std::invalid_argument(
+          "EnableCategoricalValueHead requires num_bins >= 2 and vmax > vmin");
+    }
+    const torch::Device dev = policy_head->weight.device();
+    if (use_categorical_value_head_ && cat_value_head &&
+        cat_value_bins_ == num_bins && cat_value_min_ == vmin &&
+        cat_value_max_ == vmax) {
+      cat_value_centers_ = hl_gauss::MakeBinCenters(num_bins, vmin, vmax, dev);
+      if (use_bf16_inference_cache_) {
+        cat_value_head_bf16_.Refresh(cat_value_head);
+      }
+      return;
+    }
+    const int64_t hidden_dim = policy_head->weight.size(1);
+    auto head = torch::nn::Linear(hidden_dim, num_bins);
+    if (dev != torch::kCPU) {
+      head->to(dev);
+    }
+    if (cat_value_head) {
+      cat_value_head = replace_module("cat_value_head", head);
+    } else {
+      cat_value_head = register_module("cat_value_head", head);
+    }
+    {
+      torch::NoGradGuard no_grad;
+      cat_value_head->weight.mul_(kValueHeadOutputInitScale);
+      if (cat_value_head->bias.defined()) {
+        cat_value_head->bias.zero_();
+      }
+    }
+    use_categorical_value_head_ = true;
+    cat_value_bins_ = num_bins;
+    cat_value_min_ = vmin;
+    cat_value_max_ = vmax;
+    cat_value_centers_ = hl_gauss::MakeBinCenters(num_bins, vmin, vmax, dev);
+    if (use_bf16_inference_cache_) {
+      cat_value_head_bf16_.Refresh(cat_value_head);
+    }
+  }
+
   void RefreshBf16InferenceCache() {
     input_layer_bf16_.Refresh(input_layer);
     for (auto& block : res_blocks) {
@@ -474,6 +536,9 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
     if (use_nonlinear_value_head_ && value_head2) {
       value_head2_bf16_.Refresh(value_head2);
     }
+    if (use_categorical_value_head_ && cat_value_head) {
+      cat_value_head_bf16_.Refresh(cat_value_head);
+    }
     if (with_semantic_scorer_ && semantic_scorer_) {
       semantic_scorer_->RefreshBf16Cache();
       if (enable_zone_encoder_ && zone_encoder_) {
@@ -486,6 +551,19 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
   void DisableBf16InferenceCache() {
     DisableFp8Cache();
     use_bf16_inference_cache_ = false;
+    input_layer_bf16_.Clear();
+    for (auto& block : res_blocks) {
+      if (block) {
+        block->ClearBf16Cache();
+      }
+    }
+    policy_head_bf16_.Clear();
+    value_head_bf16_.Clear();
+    value_head2_bf16_.Clear();
+    cat_value_head_bf16_.Clear();
+    if (zone_encoder_) {
+      zone_encoder_->ClearBf16Cache();
+    }
     if (with_semantic_scorer_ && semantic_scorer_) {
       semantic_scorer_->DisableBf16Cache();
     }
@@ -534,6 +612,7 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
     torch::Tensor logits;
     torch::Tensor values;
     torch::Tensor trunk;
+    torch::Tensor cat_value_logits;
   };
 
   // The three auxiliary head outputs. Produced ONLY by ForwardAux().
@@ -577,13 +656,24 @@ struct SharedDunePolicyValueNetImpl : torch::nn::Module {
       logits = torch::where(v5_dynamic_slot_mask_, logits.detach(), logits);
     }
     torch::Tensor values;
-    if (use_nonlinear_value_head_) {
+    torch::Tensor cat_logits;
+    if (use_categorical_value_head_ && cat_value_head) {
+      cat_logits = cat_value_head_bf16_.Forward(cat_value_head, x,
+                                                use_bf16_inference_cache_);
+      if (!cat_value_centers_.defined()) {
+        cat_value_centers_ = hl_gauss::MakeBinCenters(
+            cat_value_bins_, cat_value_min_, cat_value_max_,
+            cat_logits.device());
+      }
+      values = hl_gauss::CategoricalLogitsToExpectedValue(cat_logits,
+                                                          cat_value_centers_);
+    } else if (use_nonlinear_value_head_) {
       auto h = torch::relu(value_head_bf16_.Forward(value_head, x, use_bf16_inference_cache_));
       values = torch::tanh(value_head2_bf16_.Forward(value_head2, h, use_bf16_inference_cache_));
     } else {
       values = torch::tanh(value_head_bf16_.Forward(value_head, x, use_bf16_inference_cache_));
     }
-    return {logits, values, x};
+    return {logits, values, x, cat_logits};
   }
 
   // PWO-5 section 8.6's DEDICATED AUXILIARY FORWARD PATH.

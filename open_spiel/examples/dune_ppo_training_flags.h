@@ -142,5 +142,22 @@ ABSL_DECLARE_FLAG(double, r765_teacher_win_speed_tiebreak_eps);
 ABSL_DECLARE_FLAG(bool, r765_teacher_unbiased_stage2_gate);
 ABSL_DECLARE_FLAG(bool, r765_teacher_ceiling_aware_margin);
 
+// HL-Gauss distributional categorical value head flags.
+ABSL_DECLARE_FLAG(int, categorical_value_bins);
+ABSL_DECLARE_FLAG(double, categorical_value_min);
+ABSL_DECLARE_FLAG(double, categorical_value_max);
+ABSL_DECLARE_FLAG(double, categorical_value_sigma_ratio);
+ABSL_DECLARE_FLAG(double, categorical_value_init_sigma);
+ABSL_DECLARE_FLAG(bool, allow_categorical_value_transition);
+
+// Entropy coefficient transition flags.
+ABSL_DECLARE_FLAG(bool, allow_entropy_transition);
+ABSL_DECLARE_FLAG(double, entropy_transition_source_coef);
+ABSL_DECLARE_FLAG(std::string, entropy_transition_source_fingerprint);
+
+// Two-timescale GAE and decoupled critic MC target flags.
+ABSL_DECLARE_FLAG(bool, two_timescale_gae);
+ABSL_DECLARE_FLAG(bool, decoupled_critic_mc_target);
+
 #endif  // OPEN_SPIEL_EXAMPLES_DUNE_PPO_TRAINING_FLAGS_H_
 

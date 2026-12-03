@@ -68,6 +68,18 @@ ABSL_FLAG(double, kl_policy_tau, 0.0,
           "Optional KL-regularized search policy temperature (>0 enables smooth distribution).");
 ABSL_FLAG(double, game_clock_ms, -1.0,
           "Optional per-game candidate search clock budget in ms (-1 disables clock).");
+ABSL_FLAG(bool, enable_fp8_trunk, false,
+          "Prepare FP8 linear cache for CUDA rollout inference.");
+ABSL_FLAG(bool, enable_fast_greedy, false,
+          "Enable fast greedy GPU argmax on BatchedNNEvaluator.");
+ABSL_FLAG(bool, enable_three_arm_stage2, false,
+          "Enable conditional 3-arm Stage-2 allocation in Successive Halving.");
+ABSL_FLAG(double, three_arm_max_s1_gap, 0.08,
+          "Maximum Stage-1 penalized gap between #1 and #2 to activate 3-arm Stage 2.");
+ABSL_FLAG(double, three_arm_prune_se, 1.5,
+          "Paired SE threshold to prune the weaker challenger mid-Stage-2.");
+ABSL_FLAG(int, stage2_early_stop_min_worlds, 320,
+          "Minimum Stage-2 worlds before decisive early stopping.");
 
 namespace open_spiel::dune_imperium::play_search_tournament {
 
@@ -186,6 +198,12 @@ Options ReadOptions(int argc = 0, char** argv = nullptr) {
   o.ceiling_aware_margin = absl::GetFlag(FLAGS_ceiling_aware_margin);
   o.kl_policy_tau = std::max(0.0, absl::GetFlag(FLAGS_kl_policy_tau));
   o.game_clock_ms = absl::GetFlag(FLAGS_game_clock_ms);
+  o.enable_fp8_trunk = absl::GetFlag(FLAGS_enable_fp8_trunk);
+  o.enable_fast_greedy = absl::GetFlag(FLAGS_enable_fast_greedy);
+  o.enable_three_arm_stage2 = absl::GetFlag(FLAGS_enable_three_arm_stage2);
+  o.three_arm_max_s1_gap = std::max(0.0, absl::GetFlag(FLAGS_three_arm_max_s1_gap));
+  o.three_arm_prune_se = std::max(0.0, absl::GetFlag(FLAGS_three_arm_prune_se));
+  o.stage2_early_stop_min_worlds = std::max(2, absl::GetFlag(FLAGS_stage2_early_stop_min_worlds));
   const double raw_eps = absl::GetFlag(FLAGS_win_speed_tiebreak_eps);
   if (o.mode == Mode::kShSuperhuman) {
     if (!o.crn_mode_explicit) o.crn_mode = SearchRolloutCrnMode::kEventKeyedCrn;
@@ -239,6 +257,20 @@ Options ReadOptions(int argc = 0, char** argv = nullptr) {
   }
   if (o.game_clock_ms > 0.0) {
     identity["game_clock_ms"] = o.game_clock_ms;
+  }
+  if (o.enable_fp8_trunk) {
+    identity["enable_fp8_trunk"] = o.enable_fp8_trunk;
+  }
+  if (o.enable_fast_greedy) {
+    identity["enable_fast_greedy"] = o.enable_fast_greedy;
+  }
+  if (o.enable_three_arm_stage2) {
+    identity["enable_three_arm_stage2"] = o.enable_three_arm_stage2;
+    identity["three_arm_max_s1_gap"] = o.three_arm_max_s1_gap;
+    identity["three_arm_prune_se"] = o.three_arm_prune_se;
+  }
+  if (o.stage2_early_stop_min_worlds != 320) {
+    identity["stage2_early_stop_min_worlds"] = o.stage2_early_stop_min_worlds;
   }
   o.config_key = ComputeStringSHA256(json::ToString(identity));
   return o;
@@ -372,7 +404,11 @@ ModelBundle LoadFrozenModel(const std::string& path, const Options& o,
   bundle.model->eval();
   for (auto& parameter : bundle.model->parameters()) parameter.set_requires_grad(false);
   if (device.is_cuda() && o.rollout_amp) {
-    bundle.model->RefreshBf16InferenceCache();
+    if (o.enable_fp8_trunk) {
+      bundle.model->PrepareFp8Cache();
+    } else {
+      bundle.model->RefreshBf16InferenceCache();
+    }
   }
   bundle.mutex = std::make_unique<std::shared_mutex>();
   bundle.coordinator = std::make_shared<BatchedEvaluator>(
@@ -380,6 +416,9 @@ ModelBundle LoadFrozenModel(const std::string& path, const Options& o,
       false, true, false, o.rollout_amp, o.allow_tf32);
   bundle.evaluator = std::make_shared<BatchedNNEvaluator>(
       bundle.coordinator, 10.0f, market_mode);
+  if (o.enable_fast_greedy) {
+    bundle.evaluator->SetFastGreedyEnabled(true);
+  }
   std::cout << "[MODEL] " << path << " blocks=" << num_blocks
             << " hidden=" << hidden_dim
             << " obs=" << observation_dim

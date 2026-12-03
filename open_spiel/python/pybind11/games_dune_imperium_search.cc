@@ -176,6 +176,14 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
       .def_readonly("diff_se", &open_spiel::PairedActionEvaluationResult::diff_se)
       .def_readonly("num_worlds", &open_spiel::PairedActionEvaluationResult::num_worlds);
 
+  py::class_<open_spiel::PonderStepResult>(di, "PonderStepResult")
+      .def_readonly("simulations_added", &open_spiel::PonderStepResult::simulations_added)
+      .def_readonly("s1_worlds_done", &open_spiel::PonderStepResult::s1_worlds_done)
+      .def_readonly("s2_worlds_done", &open_spiel::PonderStepResult::s2_worlds_done)
+      .def_readonly("stage1_finished", &open_spiel::PonderStepResult::stage1_finished)
+      .def_readonly("done", &open_spiel::PonderStepResult::done)
+      .def_readonly("elapsed_ms", &open_spiel::PonderStepResult::elapsed_ms);
+
   py::class_<open_spiel::ControllerDecision>(di, "ControllerDecision")
       .def(py::init<>())
       .def_readwrite("selected_action", &open_spiel::ControllerDecision::selected_action)
@@ -240,7 +248,7 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
            py::arg("seed") = 20261014ULL,
            py::arg("use_successive_halving") = true,
            py::arg("fixed_top5_candidates") = true,
-           py::arg("max_inflight_worlds") = 96,
+           py::arg("max_inflight_worlds") = 128,
            py::arg("num_evaluators") = 1,
            py::arg("top5_min_budget") = 576,
            py::arg("all_buy_candidates") = true,
@@ -248,6 +256,10 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
            py::arg("search_v2") = false)
       .def("search", &open_spiel::DuneAdaptiveRolloutSession::Search,
            py::arg("state"), py::arg("remaining_time_ms") = -1.0)
+      .def("ponder_step", &open_spiel::DuneAdaptiveRolloutSession::PonderStep,
+           py::arg("state"), py::arg("chunk_ms") = 250.0)
+      .def("clear_ponder_cache", &open_spiel::DuneAdaptiveRolloutSession::ClearPonderCache)
+      .def("ponder_cache_size", &open_spiel::DuneAdaptiveRolloutSession::ponder_cache_size)
       .def("evaluate_action_pair_terminal",
            &open_spiel::DuneAdaptiveRolloutSession::EvaluateActionPairTerminal,
            py::arg("state"), py::arg("a_first"), py::arg("a_second"),
@@ -363,6 +375,60 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
                     &open_spiel::DuneAdaptiveRolloutSession::set_enable_fp8_trunk)
       .def("set_enable_fp8_trunk",
            &open_spiel::DuneAdaptiveRolloutSession::set_enable_fp8_trunk,
+           py::arg("val"))
+      .def_property("enable_fast_greedy",
+                    &open_spiel::DuneAdaptiveRolloutSession::enable_fast_greedy,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_enable_fast_greedy)
+      .def("set_enable_fast_greedy",
+           &open_spiel::DuneAdaptiveRolloutSession::set_enable_fast_greedy,
+           py::arg("val"))
+      .def_property("enable_three_arm_stage2",
+                    &open_spiel::DuneAdaptiveRolloutSession::enable_three_arm_stage2,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_enable_three_arm_stage2)
+      .def("set_enable_three_arm_stage2",
+           &open_spiel::DuneAdaptiveRolloutSession::set_enable_three_arm_stage2,
+           py::arg("val"))
+      .def_property("three_arm_max_s1_gap",
+                    &open_spiel::DuneAdaptiveRolloutSession::three_arm_max_s1_gap,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_three_arm_max_s1_gap)
+      .def("set_three_arm_max_s1_gap",
+           &open_spiel::DuneAdaptiveRolloutSession::set_three_arm_max_s1_gap,
+           py::arg("val"))
+      .def_property("three_arm_prune_se",
+                    &open_spiel::DuneAdaptiveRolloutSession::three_arm_prune_se,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_three_arm_prune_se)
+      .def("set_three_arm_prune_se",
+           &open_spiel::DuneAdaptiveRolloutSession::set_three_arm_prune_se,
+           py::arg("val"))
+      .def_property("stage2_early_stop_min_worlds",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage2_early_stop_min_worlds,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage2_early_stop_min_worlds)
+      .def("set_stage2_early_stop_min_worlds",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage2_early_stop_min_worlds,
+           py::arg("val"))
+      .def_property("min_override_margin",
+                    &open_spiel::DuneAdaptiveRolloutSession::min_override_margin,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_min_override_margin)
+      .def("set_min_override_margin",
+           &open_spiel::DuneAdaptiveRolloutSession::set_min_override_margin,
+           py::arg("val"))
+      .def_property("min_override_t_stat",
+                    &open_spiel::DuneAdaptiveRolloutSession::min_override_t_stat,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_min_override_t_stat)
+      .def("set_min_override_t_stat",
+           &open_spiel::DuneAdaptiveRolloutSession::set_min_override_t_stat,
+           py::arg("val"))
+      .def_property("stage1_futility_stop_margin",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage1_futility_stop_margin,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage1_futility_stop_margin)
+      .def("set_stage1_futility_stop_margin",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage1_futility_stop_margin,
+           py::arg("val"))
+      .def_property("stage1_futility_min_worlds",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage1_futility_min_worlds,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage1_futility_min_worlds)
+      .def("set_stage1_futility_min_worlds",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage1_futility_min_worlds,
            py::arg("val"))
       .def_property("rollout_checkpoint",
                     &open_spiel::DuneAdaptiveRolloutSession::rollout_checkpoint,

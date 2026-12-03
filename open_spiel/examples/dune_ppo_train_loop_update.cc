@@ -1,5 +1,9 @@
 #include "dune_ppo_train_run_context.h"
 
+#ifdef OPEN_SPIEL_BUILD_WITH_LIBTORCH
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
+
 #include <future>
 
 namespace open_spiel::ppo_train_internal {
@@ -490,6 +494,38 @@ void RunLoopUpdatePhase(PpoTrainRunContext& ctx, PpoTrainStepState& step) {
 
         gate2_diag.logprob_recompute_max_abs_diff = gate2_diag.pre_step_logprob_max_abs_diff;
       }
+    }
+  }
+
+  if (!step.have_bg) {
+    bool released_vram = false;
+    {
+      std::unique_lock<std::shared_mutex> sync_lock(ctx.sync_mutex);
+      if (ctx.inference_model.get() == ctx.training_model.get()) {
+        ctx.training_model->DisableBf16InferenceCache();
+        ctx.training_model->train();
+        if (ctx.device.is_cuda()) {
+          if (auto be = std::dynamic_pointer_cast<open_spiel::BatchedEvaluator>(ctx.evaluator)) {
+            be->InvalidateCudaGraphs();
+          }
+          released_vram = true;
+        }
+      }
+      if (ctx.device.is_cuda() && !ctx.opponent_models.empty()) {
+        for (auto& opp_m : ctx.opponent_models) {
+          opp_m->DisableBf16InferenceCache();
+          opp_m->to(torch::kCPU);
+        }
+        for (auto& opp_eval : ctx.opponent_evaluators) {
+          if (auto be = std::dynamic_pointer_cast<open_spiel::BatchedEvaluator>(opp_eval)) {
+            be->InvalidateCudaGraphs();
+          }
+        }
+        released_vram = true;
+      }
+    }
+    if (released_vram && ctx.device.is_cuda()) {
+      c10::cuda::CUDACachingAllocator::emptyCache();
     }
   }
 

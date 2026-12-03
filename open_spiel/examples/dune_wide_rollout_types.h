@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,63 @@ struct WideRolloutSearchConfig {
   bool ceiling_aware_margin = true;
   bool unbiased_stage2_gate = false;
   bool all_buy_candidates = false;
+};
+
+struct SHStage2Config {
+  bool enable_three_arm_stage2 = false;
+  double three_arm_max_s1_gap = 0.08;
+  double three_arm_min_rem_ms = 3000.0;
+  double three_arm_prune_se = 1.5;
+  int three_arm_min_prune_worlds = 24;
+  int stage2_early_stop_min_worlds = 320;
+  double min_override_margin = 0.05;
+  double min_override_t_stat = 1.00;
+  double stage1_futility_stop_margin = -1e9;
+  int stage1_futility_min_worlds = 12;
+};
+
+struct ResumableSHPonderState {
+  std::string cache_key;
+  Player player = kInvalidPlayer;
+  uint64_t decision_seed = 0;
+
+  ActionsAndProbs raw_prior;
+  std::vector<Action> ordered_candidates;
+  std::vector<double> candidate_priors;
+  std::vector<double> prior_penalty;
+  std::vector<Action> graft_actions;
+  std::vector<Action> second_actions;
+
+  int s1_target_worlds = 0;
+  int s1_worlds_done = 0;
+  int s1_seed_offset = 0;
+  double s1_elapsed_ms = 0.0;
+  bool s1_finished = false;
+
+  bool early_stopped = false;
+  std::string early_stop_reason;
+
+  size_t best_c_idx = 1;
+  size_t second_best_c_idx = 0;
+  bool activate_3arm = false;
+  std::vector<size_t> active_s2_cands;
+
+  int s2_worlds_done = 0;
+  int s2_seed_offset = 0;
+  double s2_elapsed_ms = 0.0;
+  bool s2_converged = false;
+
+  std::vector<std::vector<double>> per_candidate_rollouts;
+  std::unique_ptr<TurnSearchTree> tree;
+};
+
+struct PonderChunkResult {
+  int simulations_added = 0;
+  int s1_worlds_done = 0;
+  int s2_worlds_done = 0;
+  bool stage1_finished = false;
+  bool done = false;
+  double elapsed_ms = 0.0;
 };
 
 struct PairedRolloutCorrelationStats {

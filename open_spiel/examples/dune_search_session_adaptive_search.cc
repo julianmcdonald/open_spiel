@@ -265,6 +265,128 @@ void PlanV2SearchBudget(
 
 }  // namespace
 
+dune_search_session_internal::AdaptiveRolloutDispatchParams
+DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
+    Player p,
+    double remaining_time_ms,
+    double target_ms,
+    int ref_rollouts,
+    double round_ms_est,
+    uint64_t decision_seed,
+    Action forced_include_action) const {
+  const int worker_s2_cap = 128 * std::max(1, num_evaluators_);
+  dune_search_session_internal::AdaptiveRolloutDispatchParams params;
+  params.player = p;
+  params.remaining_time_ms = remaining_time_ms;
+  params.target_ms = target_ms;
+  params.ref_rollouts = ref_rollouts;
+  params.round_ms_est = round_ms_est;
+  params.decision_seed = decision_seed;
+  params.max_inflight_worlds = max_inflight_worlds_;
+  params.num_evaluators = num_evaluators_;
+  params.top5_min_budget = top5_min_budget_;
+  params.full_search = full_search_;
+  params.superhuman_mode = superhuman_mode_;
+  params.fixed_top5_candidates = fixed_top5_candidates_;
+  params.all_buy_candidates = all_buy_candidates_;
+  params.use_event_keyed_crn = use_event_keyed_crn_;
+  params.use_successive_halving = use_successive_halving_;
+  params.unbiased_stage2_gate = unbiased_stage2_gate_;
+  params.rescue_optional_abilities = rescue_optional_abilities_;
+  params.ceiling_aware_margin = ceiling_aware_margin_;
+  params.win_speed_tiebreak_eps = win_speed_tiebreak_eps_;
+  params.prior_log_ratio_weight = prior_log_ratio_weight_;
+  params.stage1_high_conf_prior_skip = stage1_high_conf_prior_skip_;
+  params.enable_macro_space_candidates = enable_macro_space_candidates_;
+  params.macro_space_min_round = macro_space_min_round_;
+  params.forced_include_action = forced_include_action;
+  params.enable_endgame_ply2 = enable_endgame_ply2_;
+  params.endgame_ply2_stage2_only = endgame_ply2_stage2_only_;
+  params.endgame_ply2_worlds = endgame_ply2_worlds_;
+  params.endgame_ply2_margin = endgame_ply2_margin_;
+  params.enable_intrigue_belief = enable_intrigue_belief_;
+  params.intrigue_belief_age_combat_slope = intrigue_belief_age_combat_slope_;
+  params.intrigue_belief_age_endgame_slope = intrigue_belief_age_endgame_slope_;
+  params.intrigue_belief_close_pass_combat_penalty = intrigue_belief_close_pass_combat_penalty_;
+  params.enable_three_arm_stage2 = enable_three_arm_stage2_;
+  params.three_arm_max_s1_gap = three_arm_max_s1_gap_;
+  params.three_arm_prune_se = three_arm_prune_se_;
+  params.stage2_early_stop_min_worlds = stage2_early_stop_min_worlds_;
+  params.min_override_margin = min_override_margin_;
+  params.min_override_t_stat = min_override_t_stat_;
+  params.stage1_futility_stop_margin = stage1_futility_stop_margin_;
+  params.stage1_futility_min_worlds = stage1_futility_min_worlds_;
+  params.search_v2_tuning = search_v2_tuning_;
+  params.search_v2_tuning.s2_inflight_cap =
+      std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
+  return params;
+}
+
+PonderStepResult DuneAdaptiveRolloutSession::PonderStep(
+    const State& state, double chunk_ms) {
+  if (!impl_ || impl_->evaluators.empty() || search_v2_ ||
+      !use_successive_halving_ || state.IsTerminal() || state.IsChanceNode()) {
+    return {0, 0, 0, false, true, 0.0};
+  }
+  const auto& dune_state =
+      static_cast<const dune_imperium::DuneImperiumState&>(state);
+  const Player p = state.CurrentPlayer();
+  if (p < 0 || p >= 4 ||
+      dune_state.phase() == dune_imperium::GamePhase::kLeaderDraft ||
+      dune_state.phase() == dune_imperium::GamePhase::kLeaderOfferChance) {
+    return {0, 0, 0, false, true, 0.0};
+  }
+
+  const std::string cache_key =
+      dune_search_session_internal::MakePonderCacheKey(dune_state, p);
+  dune_imperium::ResumableSHPonderState* pstate = nullptr;
+  for (const auto& entry : impl_->ponder_cache) {
+    if (entry && entry->cache_key == cache_key) {
+      pstate = entry.get();
+      break;
+    }
+  }
+  if (pstate == nullptr) {
+    if (impl_->ponder_cache.size() >= 16) {
+      impl_->ponder_cache.pop_front();
+    }
+    auto new_entry = std::make_unique<dune_imperium::ResumableSHPonderState>();
+    new_entry->cache_key = cache_key;
+    new_entry->player = p;
+    new_entry->decision_seed = dune_seed::DeriveSeed(
+        seed_, 0x504F4E44ULL, static_cast<uint64_t>(p), search_seed_counter_++);
+    impl_->ponder_cache.push_back(std::move(new_entry));
+    pstate = impl_->ponder_cache.back().get();
+  }
+
+  if (is_ftt_ || rollout_is_ftt_) {
+    impl_->SyncFttRootHistory(state, p);
+  }
+
+  const auto params = BuildAdaptiveV1DispatchParams(
+      p, /*remaining_time_ms=*/-1.0, /*target_ms=*/-1.0,
+      reference_rollouts_per_action_, /*round_ms_est=*/24.0,
+      pstate->decision_seed, kInvalidAction);
+  const auto cfgs =
+      dune_search_session_internal::BuildV1RolloutConfigs(state, params);
+  const auto chunk_res = dune_imperium::RunSHPonderChunk(
+      state, p, *pstate, ActiveRolloutEvaluators(),
+      impl_->evaluators.front().get(), chunk_ms, params.ref_rollouts,
+      params.min_override_margin,
+      params.use_event_keyed_crn
+          ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
+          : dune_imperium::SearchRolloutCrnMode::kSequential,
+      cfgs.effective_top_k, cfgs.eff_inflight, params.full_search,
+      params.prior_log_ratio_weight, params.stage1_high_conf_prior_skip,
+      cfgs.include_all_buys, params.win_speed_tiebreak_eps,
+      params.ceiling_aware_margin, cfgs.macro_cfg, &cfgs.ply2_cfg,
+      cfgs.belief_cfg.enabled ? &cfgs.belief_cfg : nullptr,
+      cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg);
+  return {chunk_res.simulations_added, chunk_res.s1_worlds_done,
+          chunk_res.s2_worlds_done, chunk_res.stage1_finished, chunk_res.done,
+          chunk_res.elapsed_ms};
+}
+
 DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
                                                    double remaining_time_ms) {
   if (has_pending_commit_) {
@@ -278,6 +400,21 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
       last_round_, last_hand_, last_intrigues_, last_history_,
       turn_elapsed_search_time_ms_, pending_macro_space_hint_);
 
+  std::unique_ptr<dune_imperium::ResumableSHPonderState> cached_ponder;
+  if (!search_v2_ && use_successive_halving_ && p >= 0 && p < 4 &&
+      dune_state.phase() != dune_imperium::GamePhase::kLeaderDraft &&
+      dune_state.phase() != dune_imperium::GamePhase::kLeaderOfferChance) {
+    const std::string cache_key =
+        dune_search_session_internal::MakePonderCacheKey(dune_state, p);
+    for (auto it = impl_->ponder_cache.begin(); it != impl_->ponder_cache.end(); ++it) {
+      if ((*it) && (*it)->cache_key == cache_key) {
+        cached_ponder = std::move(*it);
+        impl_->ponder_cache.erase(it);
+        break;
+      }
+    }
+  }
+
   has_active_session_ = true;
   last_player_ = p;
   last_round_ = dune_state.GetCurrentRound();
@@ -286,6 +423,9 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
   last_history_ = state.History();
 
   const auto t_start = std::chrono::steady_clock::now();
+  if (is_ftt_ || rollout_is_ftt_) {
+    impl_->SyncFttRootHistory(state, p);
+  }
   auto [raw_prior, values] = impl_->evaluators.front()->PriorAndEvaluate(state);
   std::vector<Action> legal = state.LegalActions();
   Action raw_action = legal.empty() ? kInvalidAction : dune_imperium::PickGreedyAction(raw_prior, legal);
@@ -549,7 +689,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               impl_ && impl_->device.is_cuda(), reserve_ms_,
               reference_rollouts_per_action_, available_after_reserve_ms,
               remaining_time_ms, round_ms_est, impl_->evaluators.front().get(),
-              result, target_ms, ref_rollouts, rollout_num_blocks_);
+              result, target_ms, ref_rollouts, rollout_num_blocks_,
+              rollout_is_ftt_);
         }
 
         if (!search_v2_ && !superhuman_mode_ && remaining_time_ms >= 0.0 && ref_rollouts < 4) {
@@ -561,44 +702,9 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           ran_high_stakes = true;
           const uint64_t decision_seed =
               dune_seed::DeriveSeed(seed_, static_cast<uint64_t>(p), search_seed_counter_++);
-          const int worker_s2_cap = 128 * std::max(1, num_evaluators_);
-
-          dune_search_session_internal::AdaptiveRolloutDispatchParams params;
-          params.player = p;
-          params.remaining_time_ms = remaining_time_ms;
-          params.target_ms = target_ms;
-          params.ref_rollouts = ref_rollouts;
-          params.round_ms_est = round_ms_est;
-          params.decision_seed = decision_seed;
-          params.max_inflight_worlds = max_inflight_worlds_;
-          params.num_evaluators = num_evaluators_;
-          params.top5_min_budget = top5_min_budget_;
-          params.full_search = full_search_;
-          params.superhuman_mode = superhuman_mode_;
-          params.fixed_top5_candidates = fixed_top5_candidates_;
-          params.all_buy_candidates = all_buy_candidates_;
-          params.use_event_keyed_crn = use_event_keyed_crn_;
-          params.use_successive_halving = use_successive_halving_;
-          params.unbiased_stage2_gate = unbiased_stage2_gate_;
-          params.rescue_optional_abilities = rescue_optional_abilities_;
-          params.ceiling_aware_margin = ceiling_aware_margin_;
-          params.win_speed_tiebreak_eps = win_speed_tiebreak_eps_;
-          params.prior_log_ratio_weight = prior_log_ratio_weight_;
-          params.stage1_high_conf_prior_skip = stage1_high_conf_prior_skip_;
-          params.enable_macro_space_candidates = enable_macro_space_candidates_;
-          params.macro_space_min_round = macro_space_min_round_;
-          params.forced_include_action = forced_include_action;
-          params.enable_endgame_ply2 = enable_endgame_ply2_;
-          params.endgame_ply2_stage2_only = endgame_ply2_stage2_only_;
-          params.endgame_ply2_worlds = endgame_ply2_worlds_;
-          params.endgame_ply2_margin = endgame_ply2_margin_;
-          params.enable_intrigue_belief = enable_intrigue_belief_;
-          params.intrigue_belief_age_combat_slope = intrigue_belief_age_combat_slope_;
-          params.intrigue_belief_age_endgame_slope = intrigue_belief_age_endgame_slope_;
-          params.intrigue_belief_close_pass_combat_penalty = intrigue_belief_close_pass_combat_penalty_;
-          params.search_v2_tuning = search_v2_tuning_;
-          params.search_v2_tuning.s2_inflight_cap =
-              std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
+          const auto params = BuildAdaptiveV1DispatchParams(
+              p, remaining_time_ms, target_ms, ref_rollouts, round_ms_est,
+              decision_seed, forced_include_action);
 
           if (search_v2_) {
             if (is_agent_primary_joint) {
@@ -649,11 +755,15 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
                   ActiveRolloutEvaluators(), result);
             }
           } else {
+            if (cached_ponder && cached_ponder->tree) {
+              impl_->tree = std::move(*cached_ponder->tree);
+              impl_->tree.RebindPublicCardKnowledgeWithoutReset(state);
+            }
             Action chosen_second_action = kInvalidAction;
             dune_search_session_internal::RunAdaptiveV1RolloutSearch(
                 state, params, legal, raw_prior, &(impl_->tree),
                 ActiveRolloutEvaluators(), impl_->evaluators.front().get(),
-                result, chosen_second_action);
+                result, chosen_second_action, cached_ponder.get());
             bool is_select_card_step = !legal.empty() &&
                 std::any_of(legal.begin(), legal.end(),
                             dune_imperium::IsSelectAgentCardAction);
@@ -667,6 +777,10 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
     }
 
     if (!ran_high_stakes) {
+      if (cached_ponder && cached_ponder->tree) {
+        impl_->tree = std::move(*cached_ponder->tree);
+        impl_->tree.RebindPublicCardKnowledgeWithoutReset(state);
+      }
       dune_search_session_internal::FinalizeTreeReuseOrFallback(
           &(impl_->tree), legal, raw_action, raw_prior, search_v2_,
           live_deadline_starved, remaining_time_ms, available_after_reserve_ms,

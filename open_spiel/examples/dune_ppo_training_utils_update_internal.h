@@ -104,6 +104,10 @@ struct TrainPpoUpdateContext {
   float value_coef = 0.0f;
   float logit_cap = 0.0f;
   double target_kl = 0.0;
+  int categorical_value_bins = 0;
+  double categorical_value_min = -1.0;
+  double categorical_value_max = 1.0;
+  double categorical_value_sigma_ratio = 0.75;
 
   // Prepass return/value tensors
   torch::Tensor returns_cpu;

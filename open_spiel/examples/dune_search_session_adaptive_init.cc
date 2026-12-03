@@ -16,7 +16,8 @@ void InitEvaluatorPool(
     int max_inflight_worlds,
     const torch::Device& device,
     bool use_cuda_amp,
-    dune_imperium::MarketAppendixMode detected_mode) {
+    dune_imperium::MarketAppendixMode detected_mode,
+    bool enable_fast_greedy = false) {
   mutex = std::make_unique<std::shared_mutex>();
   coordinators.resize(num_evaluators);
   evaluators.resize(num_evaluators);
@@ -30,13 +31,246 @@ void InitEvaluatorPool(
         /*rollout_amp=*/use_cuda_amp, /*allow_tf32=*/use_cuda_amp);
     evaluators[e] = std::make_shared<BatchedNNEvaluator>(
         coordinators[e], 10.0f, detected_mode);
+    evaluators[e]->SetFastGreedyEnabled(enable_fast_greedy);
     if (use_cuda_amp && std::getenv("DUNE_DISABLE_SESSION_GRAPH_WARMUP") == nullptr) {
       coordinators[e]->WarmupCudaGraphs(warmup_sizes);
     }
   }
 }
 
+dune_ftt::FttConfig InitFttEvaluatorPool(
+    const std::string& checkpoint_path,
+    std::shared_ptr<dune_ftt::DuneFttActorImpl>& out_actor,
+    std::vector<std::shared_ptr<dune_ftt::FttRolloutSlotPool>>& slot_pools,
+    std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>>& coordinators,
+    std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
+    int num_evaluators,
+    int target_batch_size,
+    const torch::Device& device,
+    bool use_cuda_amp) {
+  dune_ftt::FttConfig ftt_cfg;
+  dune_ftt::LoadFttCheckpoint(checkpoint_path, &out_actor, nullptr, nullptr,
+                              &ftt_cfg, device);
+  out_actor->eval();
+  for (auto& p : out_actor->parameters()) {
+    p.set_requires_grad(false);
+  }
+  slot_pools.resize(num_evaluators);
+  coordinators.resize(num_evaluators);
+  evaluators.resize(num_evaluators);
+  int num_groups =
+      use_cuda_amp ? std::max(32, 128 / std::max(1, num_evaluators)) : 4;
+  if (use_cuda_amp) {
+    if (const char* env_groups = std::getenv("DUNE_FTT_ROLLOUT_GROUPS")) {
+      const int parsed = std::atoi(env_groups);
+      if (parsed > 0) {
+        num_groups = std::clamp(parsed, 4, 256);
+      }
+    }
+  }
+  const int num_transient = use_cuda_amp ? 16 : 4;
+  const int ftt_batch_size = std::clamp(target_batch_size, 1, 192);
+  const bool enable_graphs =
+      use_cuda_amp &&
+      (std::getenv("DUNE_DISABLE_SESSION_GRAPH_WARMUP") == nullptr);
+  for (int e = 0; e < num_evaluators; ++e) {
+    slot_pools[e] = std::make_shared<dune_ftt::FttRolloutSlotPool>(
+        num_groups, num_transient);
+    coordinators[e] = std::make_shared<dune_ftt::DuneFttBatchedEvaluator>(
+        out_actor, ftt_cfg, device, slot_pools[e]->TotalSlots(),
+        ftt_batch_size, /*timeout_ms=*/1,
+        /*rollout_amp=*/use_cuda_amp, /*allow_tf32=*/use_cuda_amp,
+        enable_graphs);
+    coordinators[e]->SetActiveGroupsPtr(slot_pools[e]->ActiveGroupsPtr());
+    std::weak_ptr<dune_ftt::DuneFttBatchedEvaluator> weak_coord =
+        coordinators[e];
+    slot_pools[e]->SetOnReleaseCallback([weak_coord]() {
+      if (auto c = weak_coord.lock()) {
+        c->NotifyActiveGroupsChanged();
+      }
+    });
+    evaluators[e] = std::make_shared<BatchedNNEvaluator>(
+        coordinators[e], slot_pools[e], ftt_cfg.logit_cap);
+  }
+  return ftt_cfg;
+}
+
 }  // namespace
+
+void DuneAdaptiveRolloutSession::Impl::ClearFttRootHistory() {
+  ftt_root_replay_state.reset();
+  ftt_root_replay_history.clear();
+  ftt_root_warmed_player = kInvalidPlayer;
+  ftt_root_warmed_valid = false;
+  for (const auto& pool : ftt_slot_pools) {
+    if (pool) {
+      pool->ClearRootSnapshot();
+    }
+  }
+  for (const auto& pool : rollout_ftt_slot_pools) {
+    if (pool) {
+      pool->ClearRootSnapshot();
+    }
+  }
+}
+
+void DuneAdaptiveRolloutSession::Impl::SyncFttRootHistory(const State& state,
+                                                         Player hero_player) {
+  std::vector<std::pair<dune_ftt::DuneFttBatchedEvaluator*,
+                        dune_ftt::FttRolloutSlotPool*>>
+      targets;
+  const size_t main_n =
+      std::min(ftt_coordinators.size(), ftt_slot_pools.size());
+  for (size_t i = 0; i < main_n; ++i) {
+    if (ftt_coordinators[i] && ftt_slot_pools[i]) {
+      targets.emplace_back(ftt_coordinators[i].get(), ftt_slot_pools[i].get());
+    }
+  }
+  const size_t rollout_n = std::min(rollout_ftt_coordinators.size(),
+                                    rollout_ftt_slot_pools.size());
+  for (size_t i = 0; i < rollout_n; ++i) {
+    if (rollout_ftt_coordinators[i] && rollout_ftt_slot_pools[i]) {
+      targets.emplace_back(rollout_ftt_coordinators[i].get(),
+                           rollout_ftt_slot_pools[i].get());
+    }
+  }
+  if (targets.empty()) {
+    return;
+  }
+  if (hero_player < 0 || hero_player >= 4 || state.IsTerminal() ||
+      state.IsChanceNode()) {
+    ClearFttRootHistory();
+    return;
+  }
+
+  const std::vector<Action> target_hist = state.History();
+  const bool can_extend =
+      ftt_root_warmed_valid &&
+      ftt_root_warmed_player == hero_player &&
+      ftt_root_replay_state != nullptr &&
+      target_hist.size() >= ftt_root_replay_history.size() &&
+      std::equal(ftt_root_replay_history.begin(),
+                 ftt_root_replay_history.end(),
+                 target_hist.begin());
+
+  if (can_extend && target_hist.size() == ftt_root_replay_history.size()) {
+    bool all_valid = true;
+    for (const auto& [coord, pool] : targets) {
+      (void)coord;
+      int64_t snap_len = -1;
+      if (!pool->TryGetRootSnapshot(hero_player, &snap_len) ||
+          snap_len != static_cast<int64_t>(target_hist.size())) {
+        all_valid = false;
+        break;
+      }
+    }
+    if (all_valid && !ftt_root_replay_state->IsTerminal() &&
+        !ftt_root_replay_state->IsChanceNode() &&
+        ftt_root_replay_state->CurrentPlayer() == hero_player &&
+        ftt_root_replay_state->LegalActions() == state.LegalActions()) {
+      return;
+    }
+  }
+
+  ftt_root_warmed_valid = false;
+  for (const auto& [coord, pool] : targets) {
+    pool->ClearRootSnapshot();
+    if (!can_extend) {
+      coord->ResetSlotSync(pool->RootPreSlot());
+    }
+  }
+
+  if (!can_extend) {
+    ftt_root_replay_state = state.GetGame()->NewInitialState();
+    ftt_root_replay_history.clear();
+    ftt_root_warmed_player = hero_player;
+  }
+
+  dune_ftt::FttStepInput step_buf;
+  dune_semantic::CandidateActionData empty_cands;
+  std::vector<float> v5_obs_buf;
+  const std::vector<int64_t> empty_fields;
+
+  for (size_t i = ftt_root_replay_history.size(); i < target_hist.size(); ++i) {
+    if (ftt_root_replay_state->IsTerminal() ||
+        ftt_root_replay_state->CurrentPlayer() == kSimultaneousPlayerId) {
+      ClearFttRootHistory();
+      return;
+    }
+    const Action a = target_hist[i];
+    if (ftt_root_replay_state->IsChanceNode()) {
+      const ActionsAndProbs outcomes =
+          ftt_root_replay_state->ChanceOutcomes();
+      const bool found = std::any_of(
+          outcomes.begin(), outcomes.end(),
+          [a](const auto& ap) { return ap.first == a; });
+      if (!found) {
+        ClearFttRootHistory();
+        return;
+      }
+      ftt_root_replay_state->ApplyAction(a);
+    } else {
+      const std::vector<Action> legal = ftt_root_replay_state->LegalActions();
+      if (std::find(legal.begin(), legal.end(), a) == legal.end()) {
+        ClearFttRootHistory();
+        return;
+      }
+      if (ftt_root_replay_state->CurrentPlayer() == hero_player) {
+        const auto* ds = dynamic_cast<const dune_imperium::DuneImperiumState*>(
+            ftt_root_replay_state.get());
+        if (ds == nullptr) {
+          ClearFttRootHistory();
+          return;
+        }
+        dune_ftt::ExtractFttStepInput(*ds, hero_player, {}, &step_buf,
+                                      &empty_cands, &v5_obs_buf);
+        for (const auto& [coord, pool] : targets) {
+          const auto res = coord->EvaluateStepSync(
+              pool->RootPreSlot(), step_buf, empty_cands, empty_fields,
+              /*reset_slot_before_step=*/false, /*advance_pos=*/true,
+              /*copy_from_slot=*/-1);
+          if (!res.ok) {
+            ClearFttRootHistory();
+            return;
+          }
+        }
+      }
+      ftt_root_replay_state->ApplyAction(a);
+    }
+    ftt_root_replay_history.push_back(a);
+  }
+
+  if (ftt_root_replay_state->IsTerminal() ||
+      ftt_root_replay_state->IsChanceNode() ||
+      ftt_root_replay_state->CurrentPlayer() != hero_player ||
+      ftt_root_replay_state->LegalActions() != state.LegalActions()) {
+    ClearFttRootHistory();
+    return;
+  }
+
+  const auto* cur_ds =
+      dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+  if (cur_ds == nullptr) {
+    ClearFttRootHistory();
+    return;
+  }
+  dune_ftt::ExtractFttStepInput(*cur_ds, hero_player, {}, &step_buf,
+                                &empty_cands, &v5_obs_buf);
+  for (const auto& [coord, pool] : targets) {
+    const auto res = coord->EvaluateStepSync(
+        pool->RootPostSlot(), step_buf, empty_cands, empty_fields,
+        /*reset_slot_before_step=*/false, /*advance_pos=*/true,
+        /*copy_from_slot=*/pool->RootPreSlot());
+    if (!res.ok) {
+      ClearFttRootHistory();
+      return;
+    }
+    pool->SetRootSnapshot(hero_player, static_cast<int64_t>(target_hist.size()));
+  }
+
+  ftt_root_warmed_player = hero_player;
+  ftt_root_warmed_valid = true;
+}
 
 DuneAdaptiveRolloutSession::DuneAdaptiveRolloutSession(
     const std::string& checkpoint_path,
@@ -75,6 +309,10 @@ DuneAdaptiveRolloutSession::DuneAdaptiveRolloutSession(
   if (env_fp8 != nullptr && (std::string(env_fp8) == "1" || std::string(env_fp8) == "true")) {
     enable_fp8_trunk_ = true;
   }
+  if (std::getenv("DUNE_ENABLE_FAST_GREEDY") != nullptr &&
+      std::getenv("DUNE_DISABLE_FAST_GREEDY") == nullptr) {
+    enable_fast_greedy_ = true;
+  }
   torch::Device device(torch::kCPU);
   if (device_str == "cuda" && torch::cuda::is_available()) {
     device = torch::Device(torch::kCUDA);
@@ -87,23 +325,37 @@ DuneAdaptiveRolloutSession::DuneAdaptiveRolloutSession(
   impl_ = std::make_unique<Impl>(device);
 
   const bool use_cuda_amp = impl_->device.is_cuda();
-  auto loaded = dune_search_session_internal::LoadDuneCheckpointNet(
-      checkpoint_path_, impl_->device,
-      dune_imperium::kFullPublicInformationStateSize,
-      dune_imperium::kNumDistinctPlayerActions,
-      hidden_dim_, num_blocks_,
-      /*freeze_params=*/true, use_cuda_amp, enable_fp8_trunk_);
-  hidden_dim_ = loaded.hidden_dim;
-  num_blocks_ = loaded.num_blocks;
-  if (loaded.has_json_num_blocks) {
+  if (dune_ftt::IsFttCheckpoint(checkpoint_path_)) {
+    dune_ftt::FttConfig ftt_cfg = InitFttEvaluatorPool(
+        checkpoint_path_, impl_->ftt_actor, impl_->ftt_slot_pools,
+        impl_->ftt_coordinators, impl_->evaluators, num_evaluators_,
+        target_batch_size_, impl_->device, use_cuda_amp);
+    hidden_dim_ = static_cast<int>(ftt_cfg.d_model);
+    num_blocks_ = static_cast<int>(ftt_cfg.num_layers);
     rollout_num_blocks_ = num_blocks_;
-  }
-  impl_->model = std::move(loaded.model);
+    is_ftt_ = true;
+    rollout_is_ftt_ = true;
+  } else {
+    auto loaded = dune_search_session_internal::LoadDuneCheckpointNet(
+        checkpoint_path_, impl_->device,
+        dune_imperium::kFullPublicInformationStateSize,
+        dune_imperium::kNumDistinctPlayerActions,
+        hidden_dim_, num_blocks_,
+        /*freeze_params=*/true, use_cuda_amp, enable_fp8_trunk_);
+    hidden_dim_ = loaded.hidden_dim;
+    num_blocks_ = loaded.num_blocks;
+    if (loaded.has_json_num_blocks) {
+      rollout_num_blocks_ = num_blocks_;
+    }
+    impl_->model = std::move(loaded.model);
 
-  InitEvaluatorPool(impl_->model, impl_->mutex, impl_->coordinators,
-                    impl_->evaluators, num_evaluators_, target_batch_size_,
-                    max_inflight_worlds_, impl_->device, use_cuda_amp,
-                    loaded.detected_mode);
+    InitEvaluatorPool(impl_->model, impl_->mutex, impl_->coordinators,
+                      impl_->evaluators, num_evaluators_, target_batch_size_,
+                      max_inflight_worlds_, impl_->device, use_cuda_amp,
+                      loaded.detected_mode, enable_fast_greedy_);
+    is_ftt_ = false;
+    rollout_is_ftt_ = false;
+  }
 
   ResetSession("initialization");
 }
@@ -125,7 +377,8 @@ void DuneAdaptiveRolloutSession::set_superhuman_mode(bool val) {
     if (impl_ && impl_->device.is_cuda() && !cuda_superhuman_priors_initialized_) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-          cuda_superhuman_priors_initialized_);
+          cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+          rollout_is_ftt_);
     }
   } else if (!search_v2_) {
     ms_per_rollout_by_round_ = {{20.2, 18.5, 17.3, 15.2, 13.4, 10.6, 8.5, 6.1, 4.3, 3.2, 2.5, 2.0}};
@@ -138,16 +391,34 @@ void DuneAdaptiveRolloutSession::set_superhuman_mode(bool val) {
 
 void DuneAdaptiveRolloutSession::ApplySessionConfig(
     const DuneSearchSessionConfig& cfg) {
+  const bool was_superhuman_mode = superhuman_mode_;
   superhuman_mode_ = cfg.superhuman_mode;
   full_search_ = cfg.superhuman_mode ? true : cfg.full_search;
   set_search_v2(cfg.superhuman_mode ? false : cfg.search_v2);
+  set_enable_fp8_trunk(cfg.enable_fp8_trunk);
+  set_enable_fast_greedy(cfg.enable_fast_greedy);
+  enable_three_arm_stage2_ = cfg.enable_three_arm_stage2;
+  three_arm_max_s1_gap_ = std::max(0.0, cfg.three_arm_max_s1_gap);
+  three_arm_prune_se_ = std::max(0.0, cfg.three_arm_prune_se);
+  stage2_early_stop_min_worlds_ = std::max(2, cfg.stage2_early_stop_min_worlds);
+  min_override_margin_ = std::max(0.0, cfg.min_override_margin);
+  min_override_t_stat_ = std::max(0.0, cfg.min_override_t_stat);
+  stage1_futility_stop_margin_ = cfg.stage1_futility_stop_margin;
+  stage1_futility_min_worlds_ = std::max(2, cfg.stage1_futility_min_worlds);
   if (cfg.superhuman_mode) {
     superhuman_mode_ = true;
+    if (!was_superhuman_mode) {
+      cuda_superhuman_priors_initialized_ = false;
+    }
     if (impl_ && impl_->device.is_cuda() && !cuda_superhuman_priors_initialized_) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-          cuda_superhuman_priors_initialized_);
+          cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+          rollout_is_ftt_);
     }
+  } else if (!search_v2_ && was_superhuman_mode) {
+    ms_per_rollout_by_round_ = {{20.2, 18.5, 17.3, 15.2, 13.4, 10.6, 8.5, 6.1, 4.3, 3.2, 2.5, 2.0}};
+    cuda_superhuman_priors_initialized_ = false;
   }
   unbiased_stage2_gate_ = cfg.unbiased_stage2_gate;
   fixed_top5_candidates_ = cfg.fixed_top5_candidates;
@@ -203,8 +474,29 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.intrigue_belief_age_endgame_slope = intrigue_belief_age_endgame_slope_;
   cfg.intrigue_belief_close_pass_combat_penalty = intrigue_belief_close_pass_combat_penalty_;
   cfg.rescue_optional_abilities = rescue_optional_abilities_;
+  cfg.enable_fp8_trunk = enable_fp8_trunk_;
+  cfg.enable_fast_greedy = enable_fast_greedy_;
+  cfg.enable_three_arm_stage2 = enable_three_arm_stage2_;
+  cfg.three_arm_max_s1_gap = three_arm_max_s1_gap_;
+  cfg.three_arm_prune_se = three_arm_prune_se_;
+  cfg.stage2_early_stop_min_worlds = stage2_early_stop_min_worlds_;
+  cfg.min_override_margin = min_override_margin_;
+  cfg.min_override_t_stat = min_override_t_stat_;
+  cfg.stage1_futility_stop_margin = stage1_futility_stop_margin_;
+  cfg.stage1_futility_min_worlds = stage1_futility_min_worlds_;
   cfg.rollout_checkpoint = rollout_checkpoint_path_;
   return cfg;
+}
+
+void DuneAdaptiveRolloutSession::set_enable_fast_greedy(bool val) {
+  enable_fast_greedy_ = val;
+  if (!impl_) return;
+  for (auto& ev : impl_->evaluators) {
+    if (ev) ev->SetFastGreedyEnabled(val);
+  }
+  for (auto& ev : impl_->rollout_evaluators) {
+    if (ev) ev->SetFastGreedyEnabled(val);
+  }
 }
 
 void DuneAdaptiveRolloutSession::set_enable_fp8_trunk(bool val) {
@@ -234,7 +526,8 @@ void DuneAdaptiveRolloutSession::set_enable_fp8_trunk(bool val) {
   if (superhuman_mode_) {
     dune_search_session_internal::InitCudaSuperhumanPriors(
         ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-        cuda_superhuman_priors_initialized_);
+        cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+        rollout_is_ftt_);
   }
 }
 
@@ -245,45 +538,63 @@ DuneAdaptiveRolloutSession::ActiveRolloutEvaluators() const {
 }
 
 void DuneAdaptiveRolloutSession::set_rollout_checkpoint(const std::string& path) {
+  if (impl_) {
+    impl_->ClearFttRootHistory();
+    impl_->rollout_evaluators.clear();
+    impl_->rollout_coordinators.clear();
+    impl_->rollout_ftt_coordinators.clear();
+    impl_->rollout_ftt_slot_pools.clear();
+    impl_->rollout_model.reset();
+    impl_->rollout_ftt_actor.reset();
+    impl_->rollout_mutex.reset();
+  }
   if (path.empty() || path == checkpoint_path_) {
-    if (impl_) {
-      impl_->rollout_evaluators.clear();
-      impl_->rollout_coordinators.clear();
-      impl_->rollout_model.reset();
-      impl_->rollout_mutex.reset();
-    }
     rollout_checkpoint_path_ = "";
     rollout_num_blocks_ = num_blocks_;
+    rollout_is_ftt_ = is_ftt_;
     cuda_superhuman_priors_initialized_ = false;
     if (superhuman_mode_ && impl_ && impl_->device.is_cuda()) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-          cuda_superhuman_priors_initialized_);
+          cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+          rollout_is_ftt_);
     }
     return;
   }
 
   const bool use_cuda_amp = impl_->device.is_cuda();
-  auto loaded = dune_search_session_internal::LoadDuneCheckpointNet(
-      path, impl_->device,
-      dune_imperium::kFullPublicInformationStateSize,
-      dune_imperium::kNumDistinctPlayerActions,
-      hidden_dim_, num_blocks_,
-      /*freeze_params=*/true, use_cuda_amp, enable_fp8_trunk_);
-  impl_->rollout_model = std::move(loaded.model);
+  if (dune_ftt::IsFttCheckpoint(path)) {
+    dune_ftt::FttConfig ftt_cfg = InitFttEvaluatorPool(
+        path, impl_->rollout_ftt_actor, impl_->rollout_ftt_slot_pools,
+        impl_->rollout_ftt_coordinators, impl_->rollout_evaluators,
+        num_evaluators_, target_batch_size_, impl_->device, use_cuda_amp);
+    rollout_is_ftt_ = true;
+    rollout_num_blocks_ = static_cast<int>(ftt_cfg.num_layers);
+  } else {
+    auto loaded = dune_search_session_internal::LoadDuneCheckpointNet(
+        path, impl_->device,
+        dune_imperium::kFullPublicInformationStateSize,
+        dune_imperium::kNumDistinctPlayerActions,
+        hidden_dim_, num_blocks_,
+        /*freeze_params=*/true, use_cuda_amp, enable_fp8_trunk_);
+    impl_->rollout_model = std::move(loaded.model);
 
-  InitEvaluatorPool(impl_->rollout_model, impl_->rollout_mutex,
-                    impl_->rollout_coordinators, impl_->rollout_evaluators,
-                    num_evaluators_, target_batch_size_, max_inflight_worlds_,
-                    impl_->device, use_cuda_amp, loaded.detected_mode);
+    InitEvaluatorPool(impl_->rollout_model, impl_->rollout_mutex,
+                      impl_->rollout_coordinators, impl_->rollout_evaluators,
+                      num_evaluators_, target_batch_size_, max_inflight_worlds_,
+                      impl_->device, use_cuda_amp, loaded.detected_mode,
+                      enable_fast_greedy_);
+    rollout_is_ftt_ = false;
+    rollout_num_blocks_ = loaded.num_blocks;
+  }
 
   rollout_checkpoint_path_ = path;
-  rollout_num_blocks_ = loaded.num_blocks;
   cuda_superhuman_priors_initialized_ = false;
   if (superhuman_mode_ && impl_ && impl_->device.is_cuda()) {
     dune_search_session_internal::InitCudaSuperhumanPriors(
         ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-        cuda_superhuman_priors_initialized_);
+        cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+        rollout_is_ftt_);
   }
 }
 
@@ -304,8 +615,21 @@ PolicyPriorDetails DuneAdaptiveRolloutSession::PriorWithDetails(const State& sta
     details.value = 0.0f;
     return details;
   }
+  if (is_ftt_ && !state.IsChanceNode()) {
+    impl_->SyncFttRootHistory(state, state.CurrentPlayer());
+  }
   open_spiel::CompactEvalResult res = impl_->evaluators.front()->PriorWithDetails(state);
   return {res.ok, std::move(res.actions), std::move(res.probabilities), res.value};
+}
+
+void DuneAdaptiveRolloutSession::ClearPonderCache() {
+  if (impl_) {
+    impl_->ponder_cache.clear();
+  }
+}
+
+size_t DuneAdaptiveRolloutSession::ponder_cache_size() const {
+  return impl_ ? impl_->ponder_cache.size() : 0;
 }
 
 void DuneAdaptiveRolloutSession::DiscardPendingAction() {
@@ -316,6 +640,8 @@ void DuneAdaptiveRolloutSession::DiscardPendingAction() {
 void DuneAdaptiveRolloutSession::ResetSession(const std::string& reason) {
   if (impl_) {
     impl_->tree.Reset();
+    impl_->ponder_cache.clear();
+    impl_->ClearFttRootHistory();
   }
   has_active_session_ = false;
   has_pending_commit_ = false;
@@ -336,7 +662,8 @@ void DuneAdaptiveRolloutSession::ResetSession(const std::string& reason) {
     } else if (!cuda_superhuman_priors_initialized_) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
-          cuda_superhuman_priors_initialized_);
+          cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
+          rollout_is_ftt_);
     }
   } else if (!search_v2_round_priors_initialized_) {
     ms_per_rollout_by_round_ = {{15.0, 11.8, 11.1, 8.9, 8.0, 6.5, 5.4, 3.5, 2.5, 2.5, 2.5, 2.5}};

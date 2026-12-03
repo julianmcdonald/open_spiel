@@ -35,6 +35,7 @@ struct SimStepDecision {
   std::vector<uint16_t> pre_action_privileged_appendix;
   bool pre_action_is_high_stakes = false;
   bool post_action_is_high_stakes = false;
+  int pre_action_round = 0;
 };
 
 struct PpoSimContext {

@@ -6,6 +6,84 @@ std::set<std::vector<open_spiel::Action>> prohibited_histories;
 
 #ifdef OPEN_SPIEL_BUILD_WITH_LIBTORCH
 
+std::string g_categorical_value_transition_source_fingerprint = "";
+int64_t g_categorical_value_transition_source_update = -1;
+std::string g_entropy_transition_source_fingerprint = "";
+int64_t g_entropy_transition_source_update = -1;
+
+void LoadModelCheckpointWithCategoricalSupport(
+    std::shared_ptr<SharedDunePolicyValueNetImpl> model,
+    const std::string& path,
+    torch::Device device,
+    bool allow_transition,
+    double init_sigma,
+    bool allow_skip_semantic_scorer) {
+  if (!model->use_categorical_value_head_) {
+    LoadModelCheckpoint(model, path, device, allow_skip_semantic_scorer);
+    return;
+  }
+  const bool has_cat_head = CheckpointHasCategoricalValueHead(path, torch::kCPU);
+  if (!has_cat_head && !allow_transition) {
+    SpielFatalError(absl::StrFormat(
+        "Checkpoint %s does not contain 'cat_value_head', but --categorical_value_bins=%d "
+        "is active. Pass --allow_categorical_value_transition=true to warm-start from scalar value_head.",
+        path, model->cat_value_bins_));
+  }
+
+  int64_t ckpt_input_dim = model->input_layer->weight.size(1);
+  {
+    torch::serialize::InputArchive arch;
+    arch.load_from(path, torch::kCPU);
+    torch::serialize::InputArchive in_arch;
+    if (arch.try_read("input_layer", in_arch)) {
+      torch::Tensor w;
+      if (in_arch.try_read("weight", w) && w.dim() == 2) {
+        ckpt_input_dim = w.size(1);
+      }
+    }
+  }
+
+  if (allow_skip_semantic_scorer ||
+      ckpt_input_dim != model->input_layer->weight.size(1)) {
+    LoadModelCheckpointMigrating(model, path, device, allow_skip_semantic_scorer);
+    if (has_cat_head) {
+      torch::serialize::InputArchive arch;
+      arch.load_from(path, device);
+      torch::serialize::InputArchive cat_arch;
+      if (!arch.try_read("cat_value_head", cat_arch)) {
+        SpielFatalError("Expected 'cat_value_head' in checkpoint: " + path);
+      }
+      torch::Tensor cat_w;
+      if (!cat_arch.try_read("weight", cat_w) || cat_w.dim() != 2 ||
+          static_cast<int>(cat_w.size(0)) != model->cat_value_bins_) {
+        SpielFatalError(absl::StrFormat(
+            "Checkpoint %s 'cat_value_head' output dimension mismatch with --categorical_value_bins=%d.",
+            path, model->cat_value_bins_));
+      }
+      model->cat_value_head->load(cat_arch);
+      model->cat_value_centers_ = hl_gauss::MakeBinCenters(
+          model->cat_value_bins_, model->cat_value_min_,
+          model->cat_value_max_, model->cat_value_head->weight.device());
+    }
+  } else {
+    LoadModelCheckpointRobust(model, path, device);
+  }
+
+  if (!has_cat_head) {
+    model->cat_value_centers_ = hl_gauss::MakeBinCenters(
+        model->cat_value_bins_, model->cat_value_min_,
+        model->cat_value_max_, model->cat_value_head->weight.device());
+    hl_gauss::InitCategoricalValueHeadFromScalar(
+        model->cat_value_head, model->value_head,
+        model->cat_value_centers_, init_sigma);
+    std::cout << absl::StrFormat(
+        "[HL-GAUSS] Warm-started %d-bin categorical value head from scalar value_head "
+        "(support=[%.2f, %.2f], init_sigma=%.3f).\n",
+        model->cat_value_bins_, model->cat_value_min_,
+        model->cat_value_max_, init_sigma);
+  }
+}
+
 // Copies BY NAME, not by position.
 //
 // PWO-5 makes the two models' module sets deliberately asymmetric: the training
@@ -22,6 +100,7 @@ void SyncModels(std::shared_ptr<SharedDunePolicyValueNetImpl> training_model,
                 std::shared_ptr<SharedDunePolicyValueNetImpl> inference_model,
                 std::shared_mutex* sync_mutex) {
   std::unique_lock<std::shared_mutex> lock(*sync_mutex);
+  if (training_model.get() == inference_model.get()) return;
   CopyModelWeights(training_model, inference_model);
 }
 
@@ -506,6 +585,18 @@ json::Object BuildPrePrecisionConfigFingerprintObject() {
   }
   if (absl::GetFlag(FLAGS_win_speed_bonus_per_round) != 0.0) {
     config_obj["win_speed_bonus_per_round"] = absl::GetFlag(FLAGS_win_speed_bonus_per_round);
+  }
+  if (absl::GetFlag(FLAGS_categorical_value_bins) > 0) {
+    config_obj["categorical_value_bins"] = absl::GetFlag(FLAGS_categorical_value_bins);
+    config_obj["categorical_value_min"] = absl::GetFlag(FLAGS_categorical_value_min);
+    config_obj["categorical_value_max"] = absl::GetFlag(FLAGS_categorical_value_max);
+    config_obj["categorical_value_sigma_ratio"] = absl::GetFlag(FLAGS_categorical_value_sigma_ratio);
+  }
+  if (absl::GetFlag(FLAGS_two_timescale_gae)) {
+    config_obj["two_timescale_gae"] = true;
+  }
+  if (absl::GetFlag(FLAGS_decoupled_critic_mc_target)) {
+    config_obj["decoupled_critic_mc_target"] = true;
   }
 
   return config_obj;

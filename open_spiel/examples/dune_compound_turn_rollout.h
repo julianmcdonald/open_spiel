@@ -53,6 +53,13 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
     bool center_4seat_leaf_values = false,
     double win_speed_tiebreak_eps = 0.0,
     const EndgamePly2Config* ply2_cfg = nullptr) {
+  dune_ftt::ScopedFttRolloutContext ftt_rollout_scope(
+      (evaluator != nullptr && evaluator->IsFtt()) ? evaluator->FttSlotPool()
+                                                   : nullptr,
+      evaluator, deadline);
+  if (ftt_rollout_scope.aborted_by_deadline()) {
+    return {0.0, {}, /*aborted_by_deadline=*/true, 0, 0};
+  }
   std::mt19937_64 rng(rollout_seed);
   int steps = 0;
   const int max_steps = 2500;

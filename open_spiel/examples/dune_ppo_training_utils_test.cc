@@ -62,9 +62,11 @@
 #include "dune_network.h"
 #include "dune_semantic_action_scorer.h"
 #include "dune_compound_turn_search.h"
+#include "dune_opponent_pool.h"
 #include "open_spiel/abseil-cpp/absl/flags/declare.h"
 #include "open_spiel/abseil-cpp/absl/flags/flag.h"
 #include "dune_ppo_training_flags.h"
+#include "dune_ppo_training_utils_internal.h"
 
 ABSL_FLAG(int, seed_scheme_version, 2, "");
 ABSL_FLAG(std::string, model_checkpoint, "", "");
@@ -2722,6 +2724,58 @@ void TestStep1And2ParityAndBenchmark() {
     absl::SetFlag(&FLAGS_use_legacy_unoptimized_reads, false);
   } TEST_END();
 }
+
+void TestPurchaseExplorationHelpers() {
+  TEST_BEGIN("Purchase exploration candidate builder and learner seat selector") {
+    {
+      const std::vector<Action> cands = BuildPurchaseExplorationCandidates(
+          {kActionBuyReserveArrakisLiaison, kActionEndTurn, kActionFamilyAtomics});
+      UTILS_CHECK(cands.size() == 2);
+      UTILS_CHECK(cands[0] == kActionBuyReserveArrakisLiaison);
+      UTILS_CHECK(cands[1] == kActionEndTurn);
+    }
+    {
+      const std::vector<Action> cands = BuildPurchaseExplorationCandidates(
+          {kActionBuyImperiumRow0, kActionBuyReserveArrakisLiaison, kActionEndTurn});
+      UTILS_CHECK(cands.size() == 3);
+    }
+    {
+      const std::vector<Action> cands = BuildPurchaseExplorationCandidates(
+          {kActionEndTurn, kActionFamilyAtomics});
+      UTILS_CHECK(cands.empty());
+    }
+    {
+      const std::vector<Action> cands = BuildPurchaseExplorationCandidates(
+          {kActionTechAcquire0, kActionTechAcquireSkip});
+      UTILS_CHECK(cands.size() == 2);
+      UTILS_CHECK(cands[0] == kActionTechAcquire0);
+      UTILS_CHECK(cands[1] == kActionTechAcquireSkip);
+    }
+
+    {
+      dune_opponent_pool::SeatAssignment mixed;
+      mixed.is_learner_seat = {false, true, false, false};
+      std::mt19937_64 rng(42);
+      for (int trial = 0; trial < 32; ++trial) {
+        CHECK_EQ(dune_opponent_pool::SelectPurchaseExplorationSeat(mixed, 4, &rng), 1);
+      }
+    }
+    {
+      dune_opponent_pool::SeatAssignment self_play;
+      self_play.is_learner_seat = {true, true, true, true};
+      std::mt19937_64 rng(123);
+      std::array<bool, 4> seen = {false, false, false, false};
+      for (int trial = 0; trial < 128; ++trial) {
+        int seat = dune_opponent_pool::SelectPurchaseExplorationSeat(self_play, 4, &rng);
+        UTILS_CHECK(seat >= 0 && seat < 4);
+        seen[seat] = true;
+      }
+      for (int p = 0; p < 4; ++p) {
+        UTILS_CHECK(seen[p]);
+      }
+    }
+  } TEST_END();
+}
 #endif
 
 int main() {
@@ -2731,6 +2785,7 @@ int main() {
 
   // Run the new test functions
 #ifdef OPEN_SPIEL_BUILD_WITH_LIBTORCH
+  TestPurchaseExplorationHelpers();
   TestTrainPpoUpdateParityGoldenHash();
   TestStep1And2ParityAndBenchmark();
   TestAuxSliceScheduling();
@@ -6614,6 +6669,41 @@ int main() {
     UTILS_CHECK(dst_infer->semantic_scorer_->enable_f_);
     dst_infer->DisableBf16InferenceCache();
     UTILS_CHECK(!dst_infer->bf16_inference_cache_ready());
+    UTILS_CHECK(!dst_infer->input_layer_bf16_.weight.defined());
+    UTILS_CHECK(!dst_infer->res_blocks[0]->fc1_bf16_.weight.defined());
+    UTILS_CHECK(!dst_infer->policy_head_bf16_.weight.defined());
+    UTILS_CHECK(!dst_infer->semantic_scorer_->desc_proj_bf16_.weight.defined());
+
+    if (torch::cuda::is_available()) {
+      auto cuda_infer = std::make_shared<SharedDunePolicyValueNetImpl>(
+          kFullPublicInformationV5StateSize, 64, 2391, /*num_blocks=*/1,
+          /*use_nonlinear=*/false, /*with_aux_heads=*/false, /*head_init_seed=*/0,
+          /*with_semantic_scorer=*/true, /*enable_zone_encoder=*/true,
+          dune_semantic::kDescriptorSchemaVersionV5);
+      cuda_infer->to(torch::kCUDA);
+      cuda_infer->RefreshBf16InferenceCache();
+      UTILS_CHECK(cuda_infer->bf16_inference_cache_ready());
+      UTILS_CHECK(cuda_infer->input_layer_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->res_blocks[0]->fc1_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->res_blocks[0]->fc2_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->policy_head_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->value_head_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->zone_encoder_->fc1_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->zone_encoder_->card_embed_bf16_.defined());
+      UTILS_CHECK(cuda_infer->semantic_scorer_->desc_proj_bf16_.weight.defined());
+      UTILS_CHECK(cuda_infer->semantic_scorer_->v5_item_emb_bf16_.defined());
+      cuda_infer->DisableBf16InferenceCache();
+      UTILS_CHECK(!cuda_infer->bf16_inference_cache_ready());
+      UTILS_CHECK(!cuda_infer->input_layer_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->res_blocks[0]->fc1_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->res_blocks[0]->fc2_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->policy_head_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->value_head_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->zone_encoder_->fc1_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->zone_encoder_->card_embed_bf16_.defined());
+      UTILS_CHECK(!cuda_infer->semantic_scorer_->desc_proj_bf16_.weight.defined());
+      UTILS_CHECK(!cuda_infer->semantic_scorer_->v5_item_emb_bf16_.defined());
+    }
 
     // V5 learner model: V5LegacySlotResidualState::Initialize + Apply never enables BF16 cache,
     // and SaveSidecar / LoadSidecar preserves linear global-update annealing across segments!
@@ -7080,6 +7170,149 @@ int main() {
     run_device_check(torch::Device(torch::kCPU));
     if (torch::cuda::is_available()) {
       run_device_check(torch::Device(torch::kCUDA, 0));
+    }
+  } TEST_END();
+
+  TEST_BEGIN("ApplyBackwardGaeStep: parity, two_timescale_gae, decoupled_critic_mc_target") {
+    auto make_traj = []() {
+      std::vector<PpoTransition> traj(6);
+      // Player 0: idx 0 (r1), idx 2 (r1), idx 3 (r2), idx 5 (r2)
+      // Player 1: idx 1 (r1), idx 4 (r2)
+      traj[0].player_id = 0; traj[0].round = 1; traj[0].value = 0.2f; traj[0].mc_return = 0.8f;
+      traj[1].player_id = 1; traj[1].round = 1; traj[1].value = 0.1f; traj[1].mc_return = -0.2f;
+      traj[2].player_id = 0; traj[2].round = 1; traj[2].value = 0.4f; traj[2].mc_return = 0.7f;
+      traj[3].player_id = 0; traj[3].round = 2; traj[3].value = 0.5f; traj[3].mc_return = 0.5f;
+      traj[4].player_id = 1; traj[4].round = 2; traj[4].value = -0.1f; traj[4].mc_return = 0.0f;
+      traj[5].player_id = 0; traj[5].round = 2; traj[5].value = 0.6f; traj[5].mc_return = 0.5f;
+      return traj;
+    };
+    const std::vector<float> rewards = {0.1f, -0.2f, 0.2f, 0.0f, 0.0f, 0.5f};
+    const double gamma = 0.99;
+    const double gae_lambda = 0.90;
+
+    auto run_case = [&](bool two_ts, bool decoupled) {
+      auto traj = make_traj();
+      std::vector<float> last_value(2, 0.0f);
+      std::vector<float> last_gae(2, 0.0f);
+      std::vector<int> last_round(2, -1);
+      for (int i = static_cast<int>(traj.size()) - 1; i >= 0; --i) {
+        int p = traj[i].player_id;
+        ApplyBackwardGaeStep(
+            &traj[i], rewards[i], gamma, gae_lambda, two_ts, decoupled,
+            &last_value[p], &last_gae[p], &last_round[p]);
+      }
+      return traj;
+    };
+
+    // 1. Standard GAE parity when both flags are off.
+    {
+      auto traj = run_case(/*two_ts=*/false, /*decoupled=*/false);
+      std::vector<float> ref_lv(2, 0.0f);
+      std::vector<float> ref_lg(2, 0.0f);
+      auto ref = make_traj();
+      for (int i = static_cast<int>(ref.size()) - 1; i >= 0; --i) {
+        int p = ref[i].player_id;
+        float delta = rewards[i] + static_cast<float>(gamma) * ref_lv[p] - ref[i].value;
+        float adv = delta + static_cast<float>(gamma * gae_lambda) * ref_lg[p];
+        CHECK_NEAR(traj[i].advantage, adv, 1e-6f);
+        CHECK_NEAR(traj[i].gae_advantage, adv, 1e-6f);
+        CHECK_NEAR(traj[i].return_value, adv + ref[i].value, 1e-6f);
+        ref_lv[p] = ref[i].value;
+        ref_lg[p] = adv;
+      }
+    }
+
+    // 2. Two-timescale GAE: lambda=1.0 within round, gae_lambda across round boundaries.
+    auto traj_ts = run_case(/*two_ts=*/true, /*decoupled=*/false);
+    CHECK_NEAR(traj_ts[5].advantage, -0.1f, 1e-6f);
+    CHECK_NEAR(traj_ts[3].advantage, -0.005f, 1e-6f);
+    CHECK_NEAR(traj_ts[2].advantage, 0.290545f, 1e-6f);
+    CHECK_NEAR(traj_ts[0].advantage, 0.58363955f, 1e-6f);
+    CHECK_NEAR(traj_ts[4].advantage, 0.1f, 1e-6f);
+    CHECK_NEAR(traj_ts[1].advantage, -0.3099f, 1e-6f);
+    for (const auto& t : traj_ts) {
+      CHECK_NEAR(t.return_value, t.advantage + t.value, 1e-6f);
+    }
+
+    // 3. Decoupled critic MC target: preserves GAE advantage, sets return_value == mc_return.
+    auto traj_dec = run_case(/*two_ts=*/true, /*decoupled=*/true);
+    for (size_t i = 0; i < traj_dec.size(); ++i) {
+      CHECK_NEAR(traj_dec[i].advantage, traj_ts[i].advantage, 1e-6f);
+      CHECK_NEAR(traj_dec[i].gae_advantage, traj_ts[i].gae_advantage, 1e-6f);
+      CHECK_NEAR(traj_dec[i].return_value, traj_dec[i].mc_return, 1e-6f);
+    }
+  } TEST_END();
+
+  TEST_BEGIN("RecomputeSeparateValuesAndGae: two_timescale_gae and decoupled_critic_mc_target") {
+    struct FlagRestorer {
+      bool train_amp = absl::GetFlag(FLAGS_train_amp);
+      bool train_value_only = absl::GetFlag(FLAGS_train_value_only);
+      bool two_timescale_gae = absl::GetFlag(FLAGS_two_timescale_gae);
+      bool decoupled_critic_mc_target = absl::GetFlag(FLAGS_decoupled_critic_mc_target);
+      ~FlagRestorer() {
+        absl::SetFlag(&FLAGS_train_amp, train_amp);
+        absl::SetFlag(&FLAGS_train_value_only, train_value_only);
+        absl::SetFlag(&FLAGS_two_timescale_gae, two_timescale_gae);
+        absl::SetFlag(&FLAGS_decoupled_critic_mc_target, decoupled_critic_mc_target);
+      }
+    } flag_restorer;
+
+    const int64_t obs_size = 8;
+    const int64_t action_dim = 4;
+    torch::manual_seed(0x775C0DEULL);
+    auto critic = std::make_shared<SharedDunePolicyValueNetImpl>(
+        obs_size, /*hidden_dim=*/16, action_dim, /*num_blocks=*/1);
+    torch::Device cpu_dev(torch::kCPU);
+    critic->to(cpu_dev);
+    auto staging = ppo_utils_internal::AllocateSeparateStagingBuffers(
+        /*max_mb=*/16, obs_size, action_dim, /*is_privileged=*/false);
+
+    std::vector<PpoTransition> batch(4);
+    const std::vector<float> rewards = {0.1f, 0.0f, 0.2f, 0.5f};
+    const std::vector<float> mc_returns = {0.8f, 0.0f, 0.7f, 0.5f};
+    const std::vector<int> players = {0, 1, 0, 0};
+    const std::vector<int> rounds = {1, 1, 1, 2};
+    for (int i = 0; i < 4; ++i) {
+      batch[i].episode_id = 42;
+      batch[i].player_id = players[i];
+      batch[i].round = rounds[i];
+      batch[i].reward = rewards[i];
+      batch[i].mc_return = mc_returns[i];
+      batch[i].state = std::vector<float>(obs_size, 0.1f * (i + 1));
+    }
+
+    absl::SetFlag(&FLAGS_train_amp, false);
+    absl::SetFlag(&FLAGS_train_value_only, false);
+    absl::SetFlag(&FLAGS_two_timescale_gae, true);
+    absl::SetFlag(&FLAGS_decoupled_critic_mc_target, true);
+
+    torch::Tensor recomputed_vals_cpu;
+    torch::Tensor returns_cpu;
+    const double gamma = 0.99;
+    const double gae_lambda = 0.85;
+    ppo_utils_internal::RecomputeSeparateValuesAndGae(
+        critic, staging, batch, obs_size, cpu_dev, gamma, gae_lambda,
+        /*max_mb=*/16, /*is_privileged=*/false, &recomputed_vals_cpu, &returns_cpu);
+
+    auto val_acc = recomputed_vals_cpu.accessor<float, 1>();
+    auto ret_acc = returns_cpu.accessor<float, 1>();
+    std::vector<float> lv(4, 0.0f);
+    std::vector<float> lg(4, 0.0f);
+    std::vector<int> lr(4, -1);
+    for (int i = 3; i >= 0; --i) {
+      int p = batch[i].player_id;
+      float v = val_acc[i];
+      CHECK_NEAR(batch[i].value, v, 1e-6f);
+      double eff_lambda = (lr[p] < 0 || batch[i].round == lr[p]) ? 1.0 : gae_lambda;
+      float delta = batch[i].reward + static_cast<float>(gamma) * lv[p] - v;
+      float expected_adv = delta + static_cast<float>(gamma * eff_lambda) * lg[p];
+      CHECK_NEAR(batch[i].advantage, expected_adv, 1e-6f);
+      CHECK_NEAR(batch[i].gae_advantage, expected_adv, 1e-6f);
+      CHECK_NEAR(batch[i].return_value, batch[i].mc_return, 1e-6f);
+      CHECK_NEAR(ret_acc[i], batch[i].mc_return, 1e-6f);
+      lv[p] = v;
+      lg[p] = expected_adv;
+      lr[p] = batch[i].round;
     }
   } TEST_END();
 #endif

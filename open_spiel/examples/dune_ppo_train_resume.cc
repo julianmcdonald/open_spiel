@@ -8,11 +8,52 @@ namespace open_spiel::ppo_train_internal {
 
 namespace {
 
+void MarkSimultaneousTransitionFingerprints(const std::string& fp) {
+  if (absl::GetFlag(FLAGS_allow_pool_transition)) {
+    g_pool_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_learning_rate_transition)) {
+    g_learning_rate_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_reward_transition)) {
+    g_reward_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_ema_magnet_transition)) {
+    g_ema_magnet_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_target_kl_transition)) {
+    g_target_kl_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_gae_transition)) {
+    g_gae_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_tf32_transition)) {
+    g_tf32_transition_source_fingerprint = fp;
+  }
+  if (absl::GetFlag(FLAGS_allow_entropy_transition)) {
+    g_entropy_transition_source_fingerprint = fp;
+  }
+}
+
 std::string ResolvePermittedTransitionFingerprint(
     const std::string& manifest_path,
     const std::string& config_fingerprint,
     bool allow_nested_semantic_in_market) {
-  std::string fp = ValidateAndComputeRewardTransitionFingerprint(
+  std::string fp = ValidateAndComputeCategoricalValueTransitionFingerprint(
+      manifest_path, config_fingerprint);
+  if (!fp.empty()) {
+    g_categorical_value_transition_source_fingerprint = fp;
+    MarkSimultaneousTransitionFingerprints(fp);
+    return fp;
+  }
+  fp = ValidateAndComputeEntropyTransitionFingerprint(
+      manifest_path, config_fingerprint);
+  if (!fp.empty()) {
+    g_entropy_transition_source_fingerprint = fp;
+    MarkSimultaneousTransitionFingerprints(fp);
+    return fp;
+  }
+  fp = ValidateAndComputeRewardTransitionFingerprint(
       manifest_path, config_fingerprint);
   if (!fp.empty()) {
     g_reward_transition_source_fingerprint = fp;
@@ -22,6 +63,7 @@ std::string ResolvePermittedTransitionFingerprint(
       manifest_path, config_fingerprint);
   if (!fp.empty()) {
     g_gae_transition_source_fingerprint = fp;
+    MarkSimultaneousTransitionFingerprints(fp);
     return fp;
   }
   fp = ValidateAndComputeLearningRateTransitionFingerprint(
@@ -117,6 +159,12 @@ void RecordTransitionSourceUpdate(int64_t global_update) {
   }
   if (!g_semantic_schema_transition_source_fingerprint.empty()) {
     g_semantic_schema_transition_source_update = global_update;
+  }
+  if (!g_categorical_value_transition_source_fingerprint.empty()) {
+    g_categorical_value_transition_source_update = global_update;
+  }
+  if (!g_entropy_transition_source_fingerprint.empty()) {
+    g_entropy_transition_source_update = global_update;
   }
 }
 
@@ -250,7 +298,10 @@ void RunDiagnosticResume(PpoTrainRunContext& ctx) {
   }
   ctx.parity_source_global_update = required_int("global_update");
   ctx.parity_source_checkpoint_uuid = required_string("checkpoint_uuid");
-  LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+  LoadModelCheckpointWithCategoricalSupport(
+      ctx.training_model, model_path, ctx.device,
+      absl::GetFlag(FLAGS_allow_categorical_value_transition),
+      absl::GetFlag(FLAGS_categorical_value_init_sigma));
   ctx.start_update = static_cast<int>(ctx.parity_source_global_update + 1);
   ctx.next_episode_id.store(
       static_cast<uint64_t>(absl::GetFlag(FLAGS_start_episode_id)));
@@ -430,7 +481,10 @@ void RunCheckpointResume(PpoTrainRunContext& ctx) {
   }
 
   try {
-    LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+    const bool allow_cat_trans = absl::GetFlag(FLAGS_allow_categorical_value_transition);
+    const double cat_init_sigma = absl::GetFlag(FLAGS_categorical_value_init_sigma);
+    LoadModelCheckpointWithCategoricalSupport(
+      ctx.training_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
     if (absl::GetFlag(FLAGS_enable_ema_tracking) && ctx.ema_model != nullptr) {
       std::string ema_path = absl::GetFlag(FLAGS_ema_model_checkpoint);
       if (ema_path.empty()) {
@@ -448,7 +502,8 @@ void RunCheckpointResume(PpoTrainRunContext& ctx) {
         }
       }
       if (!ema_path.empty() && std::filesystem::exists(ema_path)) {
-        LoadModelCheckpoint(ctx.ema_model, ema_path, ctx.device);
+        LoadModelCheckpointWithCategoricalSupport(
+            ctx.ema_model, ema_path, ctx.device, allow_cat_trans, cat_init_sigma);
         std::string ema_json_path = (std::filesystem::path(ema_path).parent_path() /
             (std::filesystem::path(ema_path).stem().string() + ".json")).string();
         if (std::filesystem::exists(ema_json_path)) {
@@ -475,7 +530,8 @@ void RunCheckpointResume(PpoTrainRunContext& ctx) {
       }
     }
     if (ctx.anchor_model) {
-      LoadModelCheckpoint(ctx.anchor_model, model_path, ctx.device);
+      LoadModelCheckpointWithCategoricalSupport(
+          ctx.anchor_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
       ctx.anchor_model->eval();
       for (auto& p : ctx.anchor_model->parameters()) {
         p.set_requires_grad(false);
@@ -516,7 +572,10 @@ void RunCheckpointResume(PpoTrainRunContext& ctx) {
       if (!std::filesystem::exists(critic_path)) {
         SpielFatalError("Critic checkpoint not found: " + critic_path);
       }
-      LoadModelCheckpoint(ctx.training_critic, critic_path, ctx.device, /*allow_skip_semantic_scorer=*/true);
+      LoadModelCheckpointWithCategoricalSupport(
+          ctx.training_critic, critic_path, ctx.device,
+          allow_cat_trans, cat_init_sigma,
+          /*allow_skip_semantic_scorer=*/true);
       std::cout << "[INFO] Loaded critic checkpoint from " << critic_path << "\n";
 
       for (auto& item : ctx.training_model->named_parameters()) {
@@ -643,13 +702,19 @@ void RunStudyResume(PpoTrainRunContext& ctx) {
       SpielFatalError("Study resume dual validation failed: " + err);
     }
 
-    LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+    LoadModelCheckpointWithCategoricalSupport(
+      ctx.training_model, model_path, ctx.device,
+      absl::GetFlag(FLAGS_allow_categorical_value_transition),
+      absl::GetFlag(FLAGS_categorical_value_init_sigma));
     torch::load(*ctx.optimizer, optim_path, ctx.device);
     if (ctx.training_model->semantic_descriptor_schema_ ==
         dune_semantic::kDescriptorSchemaVersionV5) {
       open_spiel::ZeroDynamicSlotPolicyHeadMoments(*ctx.optimizer, ctx.training_model);
     }
-    LoadModelCheckpoint(ctx.training_critic, critic_path, ctx.device);
+    LoadModelCheckpointWithCategoricalSupport(
+        ctx.training_critic, critic_path, ctx.device,
+        absl::GetFlag(FLAGS_allow_categorical_value_transition),
+        absl::GetFlag(FLAGS_categorical_value_init_sigma));
     torch::load(*ctx.critic_optimizer, critic_opt_path, ctx.device);
 
     for (auto& item : ctx.training_model->named_parameters()) {
@@ -766,7 +831,10 @@ void RunStudyResume(PpoTrainRunContext& ctx) {
       }
     }
 
-    LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+    LoadModelCheckpointWithCategoricalSupport(
+      ctx.training_model, model_path, ctx.device,
+      absl::GetFlag(FLAGS_allow_categorical_value_transition),
+      absl::GetFlag(FLAGS_categorical_value_init_sigma));
     if (!open_spiel::LoadOptimizerCheckpointMigrating(
             ctx.training_model, *ctx.optimizer, optim_path, ctx.device)) {
       torch::load(*ctx.optimizer, optim_path, ctx.device);

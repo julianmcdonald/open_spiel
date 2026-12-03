@@ -72,6 +72,27 @@ class TurnSearchTree {
  public:
   TurnSearchTree() { Reset(); }
 
+  TurnSearchTree(TurnSearchTree&& other) noexcept
+      : root_(std::move(other.root_)),
+        current_node_(other.current_node_),
+        constraint_history_(std::move(other.constraint_history_)),
+        public_card_constraints_(std::move(other.public_card_constraints_)),
+        public_card_source_state_(std::move(other.public_card_source_state_)) {
+    other.current_node_ = nullptr;
+  }
+
+  TurnSearchTree& operator=(TurnSearchTree&& other) noexcept {
+    if (this != &other) {
+      root_ = std::move(other.root_);
+      current_node_ = other.current_node_;
+      constraint_history_ = std::move(other.constraint_history_);
+      public_card_constraints_ = std::move(other.public_card_constraints_);
+      public_card_source_state_ = std::move(other.public_card_source_state_);
+      other.current_node_ = nullptr;
+    }
+    return *this;
+  }
+
   void Reset() {
     root_ = std::make_unique<TurnSearchNode>();
     current_node_ = root_.get();
@@ -114,6 +135,14 @@ class TurnSearchTree {
     }
     constraint_history_ = history;
     public_card_constraints_ = digest;
+    public_card_source_state_ = state.Clone();
+  }
+
+  void RebindPublicCardKnowledgeWithoutReset(const State& state) {
+    const auto* dune = dynamic_cast<const DuneImperiumState*>(&state);
+    if (dune == nullptr) return;
+    constraint_history_ = state.History();
+    public_card_constraints_ = dune->PublicCardKnowledgeDigest();
     public_card_source_state_ = state.Clone();
   }
 

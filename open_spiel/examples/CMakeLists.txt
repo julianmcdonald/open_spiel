@@ -2,6 +2,14 @@ add_executable(benchmark_game benchmark_game.cc ${OPEN_SPIEL_OBJECTS})
 add_test(benchmark_game_test benchmark_game --game=tic_tac_toe --sims=100 --attempts=2)
 
 if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
+  add_library(dune_ftt_infer_obj OBJECT
+    dune_ftt_fields.cc
+    dune_ftt_network.cc
+    dune_ftt_cuda_kernels.cc)
+  target_link_libraries(dune_ftt_infer_obj PUBLIC ${TORCH_LIBRARIES})
+  target_include_directories(dune_ftt_infer_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  add_dependencies(dune_ftt_infer_obj games open_spiel_core)
+
   add_library(dune_search STATIC
     dune_puct_is_mcts.cc
     dune_puct_is_mcts_sim_helpers.cc
@@ -12,7 +20,8 @@ if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
     dune_search_session_adaptive_init.cc
     dune_search_session_adaptive_search.cc
     dune_search_session_adaptive_rollout.cc
-    dune_search_session_adaptive_direct.cc)
+    dune_search_session_adaptive_direct.cc
+    $<TARGET_OBJECTS:dune_ftt_infer_obj>)
   target_link_libraries(dune_search PRIVATE ${TORCH_LIBRARIES})
   target_include_directories(dune_search PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   add_dependencies(dune_search games open_spiel_core)
@@ -313,6 +322,13 @@ if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
   target_link_libraries(dune_opponent_pool_test dune_search ${TORCH_LIBRARIES})
   add_test(NAME dune_opponent_pool_test COMMAND dune_opponent_pool_test)
 
+  add_executable(dune_hl_gauss_test dune_hl_gauss_test.cc
+    $<TARGET_OBJECTS:dune_ppo_utils_obj>
+    $<TARGET_OBJECTS:dune_collector_obj>
+    ${OPEN_SPIEL_OBJECTS})
+  target_link_libraries(dune_hl_gauss_test dune_search ${TORCH_LIBRARIES})
+  add_test(NAME dune_hl_gauss_test COMMAND dune_hl_gauss_test)
+
   add_executable(dune_semantic_verification_test dune_semantic_verification_test.cc
     $<TARGET_OBJECTS:dune_imperium_test_utils_obj>
     $<TARGET_OBJECTS:dune_ppo_utils_obj>
@@ -359,6 +375,36 @@ if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
     dune_frozen_policy_diagnostics_main.cc
     $<TARGET_OBJECTS:dune_imperium_test_utils_obj> ${OPEN_SPIEL_OBJECTS})
   target_link_libraries(dune_frozen_policy_diagnostics ${TORCH_LIBRARIES})
+
+  # Round 8: Dune Field-Time / Entity Transformer (isolated from Round 7 binaries)
+  add_library(dune_ftt_obj OBJECT
+    dune_ftt_train_sim.cc
+    dune_ftt_train_update.cc)
+  target_link_libraries(dune_ftt_obj PUBLIC ${TORCH_LIBRARIES})
+  target_include_directories(dune_ftt_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  add_dependencies(dune_ftt_obj games open_spiel_core)
+
+  add_executable(dune_ftt_test
+    dune_ftt_test.cc
+    $<TARGET_OBJECTS:dune_ftt_infer_obj>
+    $<TARGET_OBJECTS:dune_ftt_obj>
+    ${OPEN_SPIEL_OBJECTS})
+  target_link_libraries(dune_ftt_test ${TORCH_LIBRARIES})
+  add_test(NAME dune_ftt_test COMMAND dune_ftt_test)
+
+  add_executable(dune_ftt_train
+    dune_ftt_train.cc
+    $<TARGET_OBJECTS:dune_ftt_infer_obj>
+    $<TARGET_OBJECTS:dune_ftt_obj>
+    ${OPEN_SPIEL_OBJECTS})
+  target_link_libraries(dune_ftt_train ${TORCH_LIBRARIES})
+
+  add_executable(dune_ftt_eval
+    dune_ftt_eval.cc
+    $<TARGET_OBJECTS:dune_ftt_infer_obj>
+    $<TARGET_OBJECTS:dune_ftt_obj>
+    ${OPEN_SPIEL_OBJECTS})
+  target_link_libraries(dune_ftt_eval ${TORCH_LIBRARIES})
 endif()
 
 add_executable(cfr_example cfr_example.cc ${OPEN_SPIEL_OBJECTS})

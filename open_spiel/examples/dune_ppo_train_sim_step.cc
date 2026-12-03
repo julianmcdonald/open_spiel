@@ -307,13 +307,10 @@ void SampleAndExploreAction(PpoSimContext* ctx, SimStepDecision* step) {
         (cur_round == ctx->forced_round_1 && !ctx->forced_round_1_done) ||
         (cur_round == ctx->forced_round_2 && !ctx->forced_round_2_done);
     if (round_eligible) {
-      std::vector<Action> legal_acquisitions;
-      for (Action a : actions) {
-        if (open_spiel::IsAcquisitionAction(a)) legal_acquisitions.push_back(a);
-      }
-      if (legal_acquisitions.size() >= 2) {
-        std::uniform_int_distribution<size_t> buy_dist(0, legal_acquisitions.size() - 1);
-        step->action = legal_acquisitions[buy_dist(ctx->explore_rng)];
+      std::vector<Action> candidates = open_spiel::BuildPurchaseExplorationCandidates(actions);
+      if (candidates.size() >= 2) {
+        std::uniform_int_distribution<size_t> buy_dist(0, candidates.size() - 1);
+        step->action = candidates[buy_dist(ctx->explore_rng)];
         step->is_forced_buy = true;
         if (cur_round == ctx->forced_round_1) ctx->forced_round_1_done = true;
         else if (cur_round == ctx->forced_round_2) ctx->forced_round_2_done = true;
@@ -761,17 +758,12 @@ void RecordLearnerTransition(PpoSimContext* ctx, SimStepDecision* step) {
   transition.behavior_physical_batch_size = step->eval_result.physical_batch_size;
   transition.behavior_physical_batch_row = step->eval_result.physical_batch_row;
   transition.candidate_data = std::move(step->cand_data);
-  const bool is_uniform_purchase_explore =
-      step->is_forced_buy && !step->is_targeted_forced_buy;
-  transition.mask_policy_loss =
-      step->r755_override_accepted || is_uniform_purchase_explore;
+  transition.mask_policy_loss = step->r755_override_accepted;
   transition.off_policy_sampled =
       step->is_forced_buy || step->leader_draft_overridden;
   transition.targeted_buy_card = step->targeted_buy_card_id;
-  transition.targeted_buy_round =
-      (ctx->dune_state != nullptr) ? ctx->dune_state->GetCurrentRound() : 0;
-  transition.round =
-      (ctx->dune_state != nullptr) ? ctx->dune_state->GetCurrentRound() : 0;
+  transition.targeted_buy_round = step->pre_action_round;
+  transition.round = step->pre_action_round;
   transition.targeted_buy_forced = step->is_targeted_forced_buy;
   transition.privileged_appendix = std::move(step->pre_action_privileged_appendix);
   transition.is_high_stakes = step->pre_action_is_high_stakes;

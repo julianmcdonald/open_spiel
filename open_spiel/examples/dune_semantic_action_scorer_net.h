@@ -67,6 +67,11 @@ struct Bf16LinearCache {
     }
   }
 
+  void Clear() {
+    weight = torch::Tensor();
+    bias = torch::Tensor();
+  }
+
   torch::Tensor Forward(const torch::nn::Linear& fc, const torch::Tensor& x,
                         bool use_bf16_cache) const {
     if (use_bf16_cache && !torch::GradMode::is_enabled() && weight.defined() &&
@@ -361,6 +366,16 @@ struct SemanticActionScorerImpl : torch::nn::Module {
 
   void DisableBf16Cache() {
     use_bf16_cache_ = false;
+    desc_proj_bf16_.Clear();
+    trunk_proj_bf16_.Clear();
+    mlp1_bf16_.Clear();
+    out_layer_bf16_.Clear();
+    out_layer_ext_bf16_.Clear();
+    out_layer_f_bf16_.Clear();
+    v5_card_adapter_bf16_.Clear();
+    v5_ctx_proj_bf16_.Clear();
+    v5_query_proj_bf16_.Clear();
+    v5_item_emb_bf16_ = torch::Tensor();
   }
 
   bool bf16_cache_ready() const {

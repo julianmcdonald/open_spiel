@@ -2,17 +2,31 @@
 #define OPEN_SPIEL_EXAMPLES_DUNE_SEARCH_SESSION_H_
 
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
-#include <chrono>
-#include <random>
 #include "open_spiel/spiel.h"
 #include "dune_puct_is_mcts.h"
 #include "dune_search_routing.h"
 #include "dune_wide_rollout_search.h"
 
 namespace open_spiel {
+
+namespace dune_search_session_internal {
+struct AdaptiveRolloutDispatchParams;
+}  // namespace dune_search_session_internal
+
+struct PonderStepResult {
+  int simulations_added = 0;
+  int s1_worlds_done = 0;
+  int s2_worlds_done = 0;
+  bool stage1_finished = false;
+  bool done = false;
+  double elapsed_ms = 0.0;
+};
 
 enum class DuneSearchBudgetMode {
   kPolicyOnly = 0,
@@ -302,6 +316,16 @@ struct DuneSearchSessionConfig {
   double intrigue_belief_age_endgame_slope = 0.30;
   double intrigue_belief_close_pass_combat_penalty = -1.20;
   bool rescue_optional_abilities = false;
+  bool enable_fp8_trunk = false;
+  bool enable_fast_greedy = false;
+  bool enable_three_arm_stage2 = false;
+  double three_arm_max_s1_gap = 0.08;
+  double three_arm_prune_se = 1.5;
+  int stage2_early_stop_min_worlds = 320;
+  double min_override_margin = 0.05;
+  double min_override_t_stat = 1.00;
+  double stage1_futility_stop_margin = -1e9;
+  int stage1_futility_min_worlds = 12;
   std::string rollout_checkpoint = "";
 
   static DuneSearchSessionConfig Superhuman() {
@@ -333,7 +357,7 @@ class DuneAdaptiveRolloutSession {
       uint64_t seed = 20261014ULL,
       bool use_successive_halving = true,
       bool fixed_top5_candidates = true,
-      int max_inflight_worlds = 96,
+      int max_inflight_worlds = 128,
       int num_evaluators = 1,
       int top5_min_budget = 576,
       bool all_buy_candidates = true,
@@ -345,6 +369,9 @@ class DuneAdaptiveRolloutSession {
   DuneSearchSessionConfig GetSessionConfig() const;
 
   DuneSearchResult Search(const State& state, double remaining_time_ms = -1.0);
+  PonderStepResult PonderStep(const State& state, double chunk_ms = 250.0);
+  void ClearPonderCache();
+  size_t ponder_cache_size() const;
   PairedActionEvaluationResult EvaluateActionPairTerminal(
       const State& state, Action a_first, Action a_second,
       int num_worlds = 64, uint64_t seed = 20261104ULL);
@@ -388,6 +415,24 @@ class DuneAdaptiveRolloutSession {
   void set_use_event_keyed_crn(bool val) { use_event_keyed_crn_ = val; }
   bool enable_fp8_trunk() const { return enable_fp8_trunk_; }
   void set_enable_fp8_trunk(bool val);
+  bool enable_fast_greedy() const { return enable_fast_greedy_; }
+  void set_enable_fast_greedy(bool val);
+  bool enable_three_arm_stage2() const { return enable_three_arm_stage2_; }
+  void set_enable_three_arm_stage2(bool val) { enable_three_arm_stage2_ = val; }
+  double three_arm_max_s1_gap() const { return three_arm_max_s1_gap_; }
+  void set_three_arm_max_s1_gap(double val) { three_arm_max_s1_gap_ = std::max(0.0, val); }
+  double three_arm_prune_se() const { return three_arm_prune_se_; }
+  void set_three_arm_prune_se(double val) { three_arm_prune_se_ = std::max(0.0, val); }
+  int stage2_early_stop_min_worlds() const { return stage2_early_stop_min_worlds_; }
+  void set_stage2_early_stop_min_worlds(int val) { stage2_early_stop_min_worlds_ = std::max(2, val); }
+  double min_override_margin() const { return min_override_margin_; }
+  void set_min_override_margin(double val) { min_override_margin_ = std::max(0.0, val); }
+  double min_override_t_stat() const { return min_override_t_stat_; }
+  void set_min_override_t_stat(double val) { min_override_t_stat_ = std::max(0.0, val); }
+  double stage1_futility_stop_margin() const { return stage1_futility_stop_margin_; }
+  void set_stage1_futility_stop_margin(double val) { stage1_futility_stop_margin_ = val; }
+  int stage1_futility_min_worlds() const { return stage1_futility_min_worlds_; }
+  void set_stage1_futility_min_worlds(int val) { stage1_futility_min_worlds_ = std::max(2, val); }
   bool search_v2() const { return search_v2_; }
   void set_search_v2(bool val) {
     search_v2_ = val;
@@ -427,6 +472,7 @@ class DuneAdaptiveRolloutSession {
   void set_rollout_checkpoint(const std::string& path);
   std::string rollout_checkpoint() const { return rollout_checkpoint_path_; }
   int rollout_num_blocks() const { return rollout_num_blocks_; }
+  bool is_ftt() const { return is_ftt_; }
 
   bool enable_macro_space_candidates() const { return enable_macro_space_candidates_; }
   void set_enable_macro_space_candidates(bool val) { enable_macro_space_candidates_ = val; }
@@ -455,6 +501,15 @@ class DuneAdaptiveRolloutSession {
   const std::vector<std::shared_ptr<BatchedNNEvaluator>>& ActiveRolloutEvaluators() const;
 
  private:
+  dune_search_session_internal::AdaptiveRolloutDispatchParams BuildAdaptiveV1DispatchParams(
+      Player p,
+      double remaining_time_ms,
+      double target_ms,
+      int ref_rollouts,
+      double round_ms_est,
+      uint64_t decision_seed,
+      Action forced_include_action) const;
+
   std::string checkpoint_path_;
   std::string device_str_;
   int hidden_dim_;
@@ -465,7 +520,7 @@ class DuneAdaptiveRolloutSession {
   uint64_t seed_;
   bool use_successive_halving_ = true;
   bool fixed_top5_candidates_ = true;
-  int max_inflight_worlds_ = 96;
+  int max_inflight_worlds_ = 128;
   int num_evaluators_ = 1;
   int top5_min_budget_ = 576;
   bool all_buy_candidates_ = true;
@@ -480,12 +535,23 @@ class DuneAdaptiveRolloutSession {
   double stage1_high_conf_prior_skip_ = 0.95;
   bool use_event_keyed_crn_ = true;
   bool enable_fp8_trunk_ = false;
+  bool enable_fast_greedy_ = false;
+  bool enable_three_arm_stage2_ = false;
+  double three_arm_max_s1_gap_ = 0.08;
+  double three_arm_prune_se_ = 1.5;
+  int stage2_early_stop_min_worlds_ = 320;
+  double min_override_margin_ = 0.05;
+  double min_override_t_stat_ = 1.00;
+  double stage1_futility_stop_margin_ = -1e9;
+  int stage1_futility_min_worlds_ = 12;
   bool search_v2_ = false;
   bool search_v2_round_priors_initialized_ = false;
   dune_imperium::SearchV2TuningConfig search_v2_tuning_{};
   uint64_t search_seed_counter_ = 0;
 
   int rollout_num_blocks_ = 16;
+  bool is_ftt_ = false;
+  bool rollout_is_ftt_ = false;
   std::string rollout_checkpoint_path_ = "";
   bool cuda_superhuman_priors_initialized_ = false;
 

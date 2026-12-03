@@ -147,6 +147,13 @@ void SaveCheckpoint(std::shared_ptr<SharedDunePolicyValueNetImpl> model,
       }
     }
     manifest_obj["enable_zone_encoder"] = model->enable_zone_encoder_;
+    if (model->use_categorical_value_head_ && model->cat_value_bins_ > 0) {
+      manifest_obj["categorical_value_bins"] = static_cast<int64_t>(model->cat_value_bins_);
+      manifest_obj["categorical_value_min"] = model->cat_value_min_;
+      manifest_obj["categorical_value_max"] = model->cat_value_max_;
+      manifest_obj["categorical_value_sigma_ratio"] =
+          absl::GetFlag(FLAGS_categorical_value_sigma_ratio);
+    }
     manifest_obj["specimen_exchange_penalty"] = absl::GetFlag(FLAGS_specimen_exchange_penalty);
     manifest_obj["family_atomics_penalty"] = absl::GetFlag(FLAGS_family_atomics_penalty);
     manifest_obj["plot_intrigue_penalty"] = absl::GetFlag(FLAGS_plot_intrigue_penalty);
@@ -165,6 +172,11 @@ void SaveCheckpoint(std::shared_ptr<SharedDunePolicyValueNetImpl> model,
     }
     manifest_obj["rollout_games"] = static_cast<int64_t>(absl::GetFlag(FLAGS_rollout_games));
     manifest_obj["random_leader_draft"] = absl::GetFlag(FLAGS_random_leader_draft);
+    manifest_obj["entropy_coef"] = absl::GetFlag(FLAGS_entropy_coef);
+    manifest_obj["gae_lambda"] = absl::GetFlag(FLAGS_gae_lambda);
+    manifest_obj["two_timescale_gae"] = absl::GetFlag(FLAGS_two_timescale_gae);
+    manifest_obj["decoupled_critic_mc_target"] =
+        absl::GetFlag(FLAGS_decoupled_critic_mc_target);
     if (!g_reward_transition_source_fingerprint.empty()) {
       manifest_obj["reward_transition_source_fingerprint"] = g_reward_transition_source_fingerprint;
       if (g_reward_transition_source_update >= 0) {
@@ -232,6 +244,22 @@ void SaveCheckpoint(std::shared_ptr<SharedDunePolicyValueNetImpl> model,
       manifest_obj["semantic_schema_transition_source_fingerprint"] = g_semantic_schema_transition_source_fingerprint;
       if (g_semantic_schema_transition_source_update >= 0) {
         manifest_obj["semantic_schema_transition_source_update"] = g_semantic_schema_transition_source_update;
+      }
+    }
+    if (!g_categorical_value_transition_source_fingerprint.empty()) {
+      manifest_obj["categorical_value_transition_source_fingerprint"] =
+          g_categorical_value_transition_source_fingerprint;
+      if (g_categorical_value_transition_source_update >= 0) {
+        manifest_obj["categorical_value_transition_source_update"] =
+            g_categorical_value_transition_source_update;
+      }
+    }
+    if (!g_entropy_transition_source_fingerprint.empty()) {
+      manifest_obj["entropy_transition_source_fingerprint"] =
+          g_entropy_transition_source_fingerprint;
+      if (g_entropy_transition_source_update >= 0) {
+        manifest_obj["entropy_transition_source_update"] =
+            g_entropy_transition_source_update;
       }
     }
     if (absl::GetFlag(FLAGS_pool_game_fraction) > 0.0 &&

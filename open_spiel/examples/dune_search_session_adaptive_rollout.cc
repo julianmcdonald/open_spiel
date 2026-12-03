@@ -451,6 +451,61 @@ void RunAdaptiveV2SingleRolloutSearch(
                             static_cast<int>(legal.size()));
 }
 
+V1RolloutConfigs BuildV1RolloutConfigs(
+    const State& state,
+    const AdaptiveRolloutDispatchParams& params) {
+  V1RolloutConfigs cfg;
+  const int worker_s2_cap = 192 * std::max(1, params.num_evaluators);
+  const int min_top5_budget =
+      params.full_search ? std::min(params.top5_min_budget, 96)
+                         : params.top5_min_budget;
+  const bool use_top5 =
+      params.fixed_top5_candidates && 3 * params.ref_rollouts >= min_top5_budget;
+  cfg.effective_top_k = use_top5 ? 5 : 0;
+  cfg.include_all_buys =
+      params.all_buy_candidates && dune_imperium::IsBuyDecisionState(state) &&
+      (use_top5 || (params.full_search && 3 * params.ref_rollouts >= 48));
+  cfg.eff_inflight = std::min(params.max_inflight_worlds, worker_s2_cap);
+  cfg.eff_unbiased_s2 =
+      params.unbiased_stage2_gate &&
+      (!params.superhuman_mode || params.remaining_time_ms < 0.0 ||
+       params.target_ms >= 2000.0);
+  cfg.eff_rescue_abilities =
+      params.rescue_optional_abilities &&
+      (params.remaining_time_ms < 0.0 || params.target_ms >= 2000.0);
+
+  cfg.macro_cfg.enabled = params.enable_macro_space_candidates;
+  cfg.macro_cfg.min_round = params.macro_space_min_round;
+
+  cfg.ply2_cfg.enabled = params.enable_endgame_ply2;
+  cfg.ply2_cfg.stage2_only = params.endgame_ply2_stage2_only;
+  cfg.ply2_cfg.inner_worlds = params.endgame_ply2_worlds;
+  cfg.ply2_cfg.margin = params.endgame_ply2_margin;
+
+  cfg.belief_cfg.enabled = params.enable_intrigue_belief;
+  cfg.belief_cfg.held_age_combat_log_slope = params.intrigue_belief_age_combat_slope;
+  cfg.belief_cfg.held_age_endgame_log_slope =
+      params.intrigue_belief_age_endgame_slope;
+  cfg.belief_cfg.close_pass_combat_log_penalty =
+      params.intrigue_belief_close_pass_combat_penalty;
+  if (cfg.belief_cfg.enabled) {
+    auto ev = dune_imperium::ComputeOpponentIntrigueEvidenceFromHistory(
+        state, params.player);
+    cfg.belief_cfg.mean_age = ev.mean_age;
+    cfg.belief_cfg.close_passes = ev.close_passes;
+  }
+
+  cfg.sh_s2_cfg.enable_three_arm_stage2 = params.enable_three_arm_stage2;
+  cfg.sh_s2_cfg.three_arm_max_s1_gap = params.three_arm_max_s1_gap;
+  cfg.sh_s2_cfg.three_arm_prune_se = params.three_arm_prune_se;
+  cfg.sh_s2_cfg.stage2_early_stop_min_worlds = params.stage2_early_stop_min_worlds;
+  cfg.sh_s2_cfg.min_override_margin = params.min_override_margin;
+  cfg.sh_s2_cfg.min_override_t_stat = params.min_override_t_stat;
+  cfg.sh_s2_cfg.stage1_futility_stop_margin = params.stage1_futility_stop_margin;
+  cfg.sh_s2_cfg.stage1_futility_min_worlds = params.stage1_futility_min_worlds;
+  return cfg;
+}
+
 void RunAdaptiveV1RolloutSearch(
     const State& state,
     const AdaptiveRolloutDispatchParams& params,
@@ -460,73 +515,35 @@ void RunAdaptiveV1RolloutSearch(
     const std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
     BatchedNNEvaluator* prior_eval,
     DuneSearchResult& result,
-    Action& out_chosen_second_action) {
-  const int worker_s2_cap = 128 * std::max(1, params.num_evaluators);
-  const int min_top5_budget =
-      params.full_search ? std::min(params.top5_min_budget, 96)
-                         : params.top5_min_budget;
-  const bool use_top5 =
-      params.fixed_top5_candidates && 3 * params.ref_rollouts >= min_top5_budget;
-  const int effective_top_k = use_top5 ? 5 : 0;
-  const bool include_all_buys =
-      params.all_buy_candidates && dune_imperium::IsBuyDecisionState(state) &&
-      (use_top5 || (params.full_search && 3 * params.ref_rollouts >= 48));
-  const int eff_inflight = std::min(params.max_inflight_worlds, worker_s2_cap);
-  const bool eff_unbiased_s2 =
-      params.unbiased_stage2_gate &&
-      (!params.superhuman_mode || params.remaining_time_ms < 0.0 ||
-       params.target_ms >= 2000.0);
-  const bool eff_rescue_abilities =
-      params.rescue_optional_abilities &&
-      (params.remaining_time_ms < 0.0 || params.target_ms >= 2000.0);
-
-  dune_imperium::MacroSpaceConfig macro_cfg;
-  macro_cfg.enabled = params.enable_macro_space_candidates;
-  macro_cfg.min_round = params.macro_space_min_round;
-
-  dune_imperium::EndgamePly2Config ply2_cfg;
-  ply2_cfg.enabled = params.enable_endgame_ply2;
-  ply2_cfg.stage2_only = params.endgame_ply2_stage2_only;
-  ply2_cfg.inner_worlds = params.endgame_ply2_worlds;
-  ply2_cfg.margin = params.endgame_ply2_margin;
-
-  dune_imperium::IntrigueBeliefConfig belief_cfg;
-  belief_cfg.enabled = params.enable_intrigue_belief;
-  belief_cfg.held_age_combat_log_slope = params.intrigue_belief_age_combat_slope;
-  belief_cfg.held_age_endgame_log_slope =
-      params.intrigue_belief_age_endgame_slope;
-  belief_cfg.close_pass_combat_log_penalty =
-      params.intrigue_belief_close_pass_combat_penalty;
-  if (belief_cfg.enabled) {
-    auto ev = dune_imperium::ComputeOpponentIntrigueEvidenceFromHistory(
-        state, params.player);
-    belief_cfg.mean_age = ev.mean_age;
-    belief_cfg.close_passes = ev.close_passes;
-  }
+    Action& out_chosen_second_action,
+    const dune_imperium::ResumableSHPonderState* resume_ponder) {
+  const V1RolloutConfigs cfgs = BuildV1RolloutConfigs(state, params);
 
   const auto c_res = params.use_successive_halving
       ? dune_imperium::SuccessiveHalvingRolloutSearchDecision(
-            state, params.player, tree, evaluators, params.ref_rollouts, 0.15,
-            params.decision_seed,
+            state, params.player, tree, evaluators, params.ref_rollouts,
+            params.min_override_margin, params.decision_seed,
             (params.use_event_keyed_crn
                  ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
                  : dune_imperium::SearchRolloutCrnMode::kSequential),
-            eff_unbiased_s2, params.target_ms, effective_top_k, eff_inflight,
+            cfgs.eff_unbiased_s2, params.target_ms, cfgs.effective_top_k,
+            cfgs.eff_inflight,
             /*use_bounded_pool_when_unclocked=*/false,
             /*full_clock_stage2=*/params.full_search,
             params.prior_log_ratio_weight, params.stage1_high_conf_prior_skip,
-            /*precomputed_raw_prior=*/&raw_prior, include_all_buys,
+            /*precomputed_raw_prior=*/&raw_prior, cfgs.include_all_buys,
             params.win_speed_tiebreak_eps, params.ceiling_aware_margin,
-            macro_cfg, params.forced_include_action,
-            /*prior_eval_override=*/prior_eval, &ply2_cfg,
-            belief_cfg.enabled ? &belief_cfg : nullptr, eff_rescue_abilities)
+            cfgs.macro_cfg, params.forced_include_action,
+            /*prior_eval_override=*/prior_eval, &cfgs.ply2_cfg,
+            cfgs.belief_cfg.enabled ? &cfgs.belief_cfg : nullptr,
+            cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg, resume_ponder)
       : dune_imperium::AdaptiveRolloutSearchDecision(
-            state, params.player, tree, evaluators, params.ref_rollouts, 0.15,
-            params.decision_seed,
+            state, params.player, tree, evaluators, params.ref_rollouts,
+            params.min_override_margin, params.decision_seed,
             (params.use_event_keyed_crn
                  ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
                  : dune_imperium::SearchRolloutCrnMode::kSequential),
-            params.target_ms, eff_inflight,
+            params.target_ms, cfgs.eff_inflight,
             /*precomputed_raw_prior=*/&raw_prior, params.win_speed_tiebreak_eps,
             params.ceiling_aware_margin);
 
@@ -621,7 +638,8 @@ void PlanV1SearchBudget(
     DuneSearchResult& result,
     double& target_ms,
     int& ref_rollouts,
-    int rollout_num_blocks) {
+    int rollout_num_blocks,
+    bool rollout_is_ftt) {
   double usable_ms = full_search
       ? ((is_agent_turn_phase ? 0.980 : 0.980) * available_after_reserve_ms)
       : available_after_reserve_ms;
@@ -700,10 +718,11 @@ void PlanV1SearchBudget(
   static constexpr double kMinCudaWaveMs[11] = {
       700.0, 620.0, 520.0, 430.0, 340.0, 260.0, 190.0, 150.0, 120.0, 100.0, 90.0};
   const int cur_r_clamped = std::clamp(dune_state.GetCurrentRound(), 1, 10);
-  const double wave_block_scale =
-      (rollout_num_blocks > 16)
-          ? (static_cast<double>(rollout_num_blocks) / 16.0)
-          : 1.0;
+  const double wave_block_scale = rollout_is_ftt
+      ? 2.8
+      : ((rollout_num_blocks > 16)
+             ? (static_cast<double>(rollout_num_blocks) / 16.0)
+             : 1.0);
   const double cuda_wave_floor_ms =
       (superhuman_mode && is_cuda)
           ? (kMinCudaWaveMs[cur_r_clamped] * wave_block_scale)

@@ -81,6 +81,12 @@ struct Options {
   bool ceiling_aware_margin = true;
   double kl_policy_tau = 0.0;
   double game_clock_ms = -1.0;
+  bool enable_fp8_trunk = false;
+  bool enable_fast_greedy = false;
+  bool enable_three_arm_stage2 = false;
+  double three_arm_max_s1_gap = 0.08;
+  double three_arm_prune_se = 1.5;
+  int stage2_early_stop_min_worlds = 320;
 };
 
 inline std::string CrnModeName(SearchRolloutCrnMode mode) {

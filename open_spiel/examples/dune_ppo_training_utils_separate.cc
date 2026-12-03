@@ -121,6 +121,12 @@ void RecomputeSeparateValuesAndGae(
     batch[i].value = recomputed_values_ptr[i];
   }
 
+  const bool train_value_only = ::absl::GetFlag(::FLAGS_train_value_only);
+  const bool two_timescale =
+      !train_value_only && ::absl::GetFlag(::FLAGS_two_timescale_gae);
+  const bool decoupled_mc =
+      !train_value_only && ::absl::GetFlag(::FLAGS_decoupled_critic_mc_target);
+
   int64_t ep_start = 0;
   while (ep_start < n) {
     uint64_t ep_id = batch[ep_start].episode_id;
@@ -131,17 +137,14 @@ void RecomputeSeparateValuesAndGae(
 
     std::vector<float> last_value(4, 0.0f);
     std::vector<float> last_gae(4, 0.0f);
+    std::vector<int> last_round(4, -1);
 
     for (int64_t i = ep_end - 1; i >= ep_start; --i) {
       int p = batch[i].player_id;
       if (p < 0 || p >= 4) continue;
-      float reward = batch[i].reward;
-      float delta = reward + static_cast<float>(gamma) * last_value[p] - batch[i].value;
-      float advantage = delta + static_cast<float>(gamma * gae_lambda) * last_gae[p];
-      batch[i].advantage = advantage;
-      batch[i].return_value = advantage + batch[i].value;
-      last_value[p] = batch[i].value;
-      last_gae[p] = advantage;
+      ApplyBackwardGaeStep(
+          &batch[i], batch[i].reward, gamma, gae_lambda, two_timescale,
+          decoupled_mc, &last_value[p], &last_gae[p], &last_round[p]);
     }
 
     ep_start = ep_end;

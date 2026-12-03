@@ -281,5 +281,33 @@ ABSL_FLAG(bool, r765_teacher_unbiased_stage2_gate, true,
 ABSL_FLAG(bool, r765_teacher_ceiling_aware_margin, true,
           "Use ceiling-aware override margin near +2.25 solo-win ceiling on online search teachers.");
 
+// HL-Gauss distributional categorical value head flags.
+ABSL_FLAG(int, categorical_value_bins, 0,
+          "Number of HL-Gauss categorical value head bins. 0 = legacy scalar MSE value head.");
+ABSL_FLAG(double, categorical_value_min, -1.0,
+          "Minimum support bound for HL-Gauss categorical value head.");
+ABSL_FLAG(double, categorical_value_max, 1.0,
+          "Maximum support bound for HL-Gauss categorical value head.");
+ABSL_FLAG(double, categorical_value_sigma_ratio, 0.75,
+          "HL-Gauss smoothing sigma / bin_width ratio (Farebrother et al. 2024 default 0.75).");
+ABSL_FLAG(double, categorical_value_init_sigma, 0.25,
+          "Gaussian std dev used when warm-starting categorical value head from scalar value_head.");
+ABSL_FLAG(bool, allow_categorical_value_transition, false,
+          "Permit resuming/bootstrapping from a scalar (or different categorical) checkpoint into a categorical value head run.");
+
+// Entropy coefficient transition flags.
+ABSL_FLAG(bool, allow_entropy_transition, false,
+          "Permit resuming from a checkpoint with a different entropy_coef.");
+ABSL_FLAG(double, entropy_transition_source_coef, 0.015,
+          "Fallback source entropy_coef when parent manifest omits 'entropy_coef'.");
+ABSL_FLAG(std::string, entropy_transition_source_fingerprint, "",
+          "Optional explicit config_fingerprint of source checkpoint for entropy transition validation.");
+
+// Two-timescale GAE and decoupled critic MC target flags.
+ABSL_FLAG(bool, two_timescale_gae, false,
+          "When true, apply GAE lambda=1.0 within the same round and --gae_lambda across round boundaries.");
+ABSL_FLAG(bool, decoupled_critic_mc_target, false,
+          "When true, train critic value_loss toward mc_return (lambda=1.0) while actor advantage keeps GAE.");
+
 
 

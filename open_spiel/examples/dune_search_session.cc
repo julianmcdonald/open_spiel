@@ -231,11 +231,24 @@ std::vector<int> BuildSessionWarmupSizes(int target_batch_size,
 void InitCudaSuperhumanPriors(std::array<double, 12>& ms_per_round,
                               double& ms_ema,
                               int rollout_num_blocks,
-                              bool& initialized_flag) {
+                              bool& initialized_flag,
+                              bool enable_fp8_trunk,
+                              bool is_ftt) {
+  if (is_ftt) {
+    constexpr std::array<double, 12> kCalibFttMs = {
+        {37.1, 35.4, 31.4, 28.6, 22.3, 19.0, 12.7, 8.4, 4.5, 2.4, 1.4, 1.1}};
+    ms_per_round = kCalibFttMs;
+    ms_ema = 12.0;
+    initialized_flag = true;
+    return;
+  }
+  const double fp8_scale =
+      (enable_fp8_trunk && rollout_num_blocks >= 24) ? 0.72 : 1.0;
   if (rollout_num_blocks >= 32) {
     constexpr std::array<double, 12> kCalib32bMs = {
         {26.5, 25.3, 22.4, 20.4, 15.9, 13.6, 9.1, 6.0, 3.2, 1.7, 1.0, 0.8}};
-    const double scale32 = static_cast<double>(rollout_num_blocks) / 32.0;
+    const double scale32 =
+        (static_cast<double>(rollout_num_blocks) / 32.0) * fp8_scale;
     for (size_t i = 0; i < 12; ++i) {
       ms_per_round[i] = kCalib32bMs[i] * scale32;
     }
@@ -246,9 +259,10 @@ void InitCudaSuperhumanPriors(std::array<double, 12>& ms_per_round,
   constexpr std::array<double, 12> kBase16bMs = {
       {8.5, 5.2, 4.6, 4.1, 3.6, 3.0, 2.5, 2.0, 1.6, 1.3, 1.1, 0.9}};
   const double block_scale =
-      (rollout_num_blocks > 16)
-          ? (static_cast<double>(rollout_num_blocks) / 16.0)
-          : 1.0;
+      ((rollout_num_blocks > 16)
+           ? (static_cast<double>(rollout_num_blocks) / 16.0)
+           : 1.0) *
+      fp8_scale;
   for (size_t i = 0; i < 12; ++i) {
     ms_per_round[i] = kBase16bMs[i] * block_scale;
   }
@@ -392,13 +406,22 @@ std::shared_ptr<algorithms::Evaluator> MakeDuneNNEvaluator(
     const std::string& device_str,
     int hidden_dim,
     int num_blocks) {
+  torch::Device device(torch::kCPU);
+  if (device_str == "cuda" && torch::cuda::is_available()) {
+    device = torch::Device(torch::kCUDA);
+  } else if (device_str != "cpu") {
+    device = torch::Device(device_str);
+  }
+  if (dune_ftt::IsFttCheckpoint(checkpoint_path)) {
+    return std::make_shared<dune_ftt::DuneFttNNEvaluator>(checkpoint_path, device);
+  }
+
   auto game = open_spiel::LoadGame("dune_imperium");
   int64_t obs_size = game->GetType().provides_information_state_tensor
                          ? game->InformationStateTensorSize()
                          : game->ObservationTensorSize();
   int64_t action_size = game->NumDistinctActions();
 
-  torch::Device device(device_str);
   auto loaded = dune_search_session_internal::LoadDuneCheckpointNet(
       checkpoint_path, device, obs_size, action_size, hidden_dim, num_blocks,
       /*freeze_params=*/false, /*use_cuda_amp=*/device.is_cuda(),

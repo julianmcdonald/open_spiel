@@ -90,6 +90,10 @@ bool RunTrainPpoUpdatePrepass(TrainPpoUpdateContext& ctx) {
   ctx.value_coef = static_cast<float>(::absl::GetFlag(::FLAGS_value_coef));
   ctx.logit_cap = static_cast<float>(::absl::GetFlag(::FLAGS_logit_cap));
   ctx.target_kl = ::absl::GetFlag(::FLAGS_target_kl);
+  ctx.categorical_value_bins = ::absl::GetFlag(::FLAGS_categorical_value_bins);
+  ctx.categorical_value_min = ::absl::GetFlag(::FLAGS_categorical_value_min);
+  ctx.categorical_value_max = ::absl::GetFlag(::FLAGS_categorical_value_max);
+  ctx.categorical_value_sigma_ratio = ::absl::GetFlag(::FLAGS_categorical_value_sigma_ratio);
 
   // --- Phase 5 Diagnostics Pre-pass ---
 

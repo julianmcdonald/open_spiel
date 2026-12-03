@@ -35,6 +35,10 @@ inline void CopyModelWeights(std::shared_ptr<SharedDunePolicyValueNetImpl> sourc
   if (source->enable_zone_encoder_ && !target->enable_zone_encoder_) {
     target->EnableZoneEncoder();
   }
+  if (source->use_categorical_value_head_ && source->cat_value_head) {
+    target->EnableCategoricalValueHead(
+        source->cat_value_bins_, source->cat_value_min_, source->cat_value_max_);
+  }
   if (!source->parameters().empty()) {
     target->to(source->parameters().front().device());
   }
@@ -63,6 +67,15 @@ inline void CopyModelWeights(std::shared_ptr<SharedDunePolicyValueNetImpl> sourc
   target->deck_pool_semantics_ = source->deck_pool_semantics_;
   target->semantic_descriptor_schema_ = source->semantic_descriptor_schema_;
   target->enable_zone_encoder_ = source->enable_zone_encoder_;
+  if (source->use_categorical_value_head_ && target->cat_value_head) {
+    target->use_categorical_value_head_ = true;
+    target->cat_value_bins_ = source->cat_value_bins_;
+    target->cat_value_min_ = source->cat_value_min_;
+    target->cat_value_max_ = source->cat_value_max_;
+    target->cat_value_centers_ = hl_gauss::MakeBinCenters(
+        target->cat_value_bins_, target->cat_value_min_,
+        target->cat_value_max_, target->cat_value_head->weight.device());
+  }
   if (target->use_fp8_trunk()) {
     target->PrepareFp8Cache();
   } else if (target->bf16_inference_cache_ready()) {
@@ -466,6 +479,47 @@ inline void LoadModelCheckpointRobust(
     }
   }
 
+  {
+    torch::serialize::InputArchive cat_arch;
+    if (archive.try_read("cat_value_head", cat_arch)) {
+      torch::Tensor cat_w;
+      if (!cat_arch.try_read("weight", cat_w) || cat_w.dim() != 2) {
+        SpielFatalError(
+            "LoadModelCheckpointRobust: 'cat_value_head' missing valid 'weight' tensor in " +
+            path);
+      }
+      const int bins = static_cast<int>(cat_w.size(0));
+      auto read_json_double = [&dict](const char* key, double def) -> double {
+        auto it = dict.find(key);
+        if (it == dict.end()) return def;
+        if (it->second.IsDouble()) return it->second.GetDouble();
+        if (it->second.IsInt()) return static_cast<double>(it->second.GetInt());
+        return def;
+      };
+      const double vmin = read_json_double("categorical_value_min", -1.0);
+      const double vmax = read_json_double("categorical_value_max", 1.0);
+      if (model->use_categorical_value_head_) {
+        if (model->cat_value_bins_ != bins) {
+          SpielFatalError(absl::StrFormat(
+              "LoadModelCheckpointRobust: Categorical value head bins mismatch in %s (archive=%d, model=%d)",
+              path, bins, model->cat_value_bins_));
+        }
+        if (std::abs(model->cat_value_min_ - vmin) > 1e-9 ||
+            std::abs(model->cat_value_max_ - vmax) > 1e-9) {
+          SpielFatalError(absl::StrFormat(
+              "LoadModelCheckpointRobust: Categorical value head support mismatch in %s (archive=[%.6g, %.6g], model=[%.6g, %.6g])",
+              path, vmin, vmax, model->cat_value_min_, model->cat_value_max_));
+        }
+      } else {
+        model->EnableCategoricalValueHead(bins, vmin, vmax);
+      }
+      model->cat_value_head->load(cat_arch);
+      model->cat_value_centers_ = hl_gauss::MakeBinCenters(
+          model->cat_value_bins_, model->cat_value_min_,
+          model->cat_value_max_, model->cat_value_head->weight.device());
+    }
+  }
+
   if (model->bf16_inference_cache_ready()) {
     model->RefreshBf16InferenceCache();
   }
@@ -480,6 +534,17 @@ inline bool CheckpointHasSemanticScorer(const std::string& path, torch::Device d
     archive.load_from(path, device);
     torch::serialize::InputArchive s_arch;
     return archive.try_read("semantic_scorer", s_arch);
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool CheckpointHasCategoricalValueHead(const std::string& path, torch::Device device = torch::kCPU) {
+  try {
+    torch::serialize::InputArchive archive;
+    archive.load_from(path, device);
+    torch::serialize::InputArchive cat_arch;
+    return archive.try_read("cat_value_head", cat_arch);
   } catch (...) {
     return false;
   }

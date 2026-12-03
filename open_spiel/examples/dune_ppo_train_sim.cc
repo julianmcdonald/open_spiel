@@ -64,17 +64,16 @@ void InitSimContext(
     ctx->explore_rng = dune_seed::MakeRng64(seed);
     std::uniform_real_distribution<double> p_dist(0.0, 1.0);
     if (p_dist(ctx->explore_rng) < 0.10) {
-      ctx->do_purchase_exploration = true;
-      if (ctx->single_learner) {
-        ctx->purchase_exploration_seat = ctx->learner_seat;
-      } else {
-        std::uniform_int_distribution<int> seat_dist(0, game.NumPlayers() - 1);
-        ctx->purchase_exploration_seat = seat_dist(ctx->explore_rng);
+      const int explore_seat = dune_opponent_pool::SelectPurchaseExplorationSeat(
+          ctx->seat_assignment, game.NumPlayers(), &ctx->explore_rng);
+      if (explore_seat >= 0) {
+        ctx->do_purchase_exploration = true;
+        ctx->purchase_exploration_seat = explore_seat;
+        std::vector<int> rounds_pool = {1, 2, 3, 4, 5, 6};
+        std::shuffle(rounds_pool.begin(), rounds_pool.end(), ctx->explore_rng);
+        ctx->forced_round_1 = rounds_pool[0];
+        ctx->forced_round_2 = rounds_pool[1];
       }
-      std::vector<int> rounds_pool = {1, 2, 3, 4, 5, 6};
-      std::shuffle(rounds_pool.begin(), rounds_pool.end(), ctx->explore_rng);
-      ctx->forced_round_1 = rounds_pool[0];
-      ctx->forced_round_2 = rounds_pool[1];
     }
   }
 
@@ -150,9 +149,14 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
       absl::GetFlag(FLAGS_terminal_reward_mode),
       absl::GetFlag(FLAGS_round7_speed_bonus),
       absl::GetFlag(FLAGS_win_speed_bonus_per_round));
-  double gamma = absl::GetFlag(FLAGS_train_value_only) ? 1.0 : absl::GetFlag(FLAGS_gamma);
+  const bool train_value_only = absl::GetFlag(FLAGS_train_value_only);
+  const bool two_timescale =
+      !train_value_only && absl::GetFlag(FLAGS_two_timescale_gae);
+  const bool decoupled_mc =
+      !train_value_only && absl::GetFlag(FLAGS_decoupled_critic_mc_target);
+  double gamma = train_value_only ? 1.0 : absl::GetFlag(FLAGS_gamma);
   double gae_lambda =
-      absl::GetFlag(FLAGS_train_value_only) ? 1.0 : absl::GetFlag(FLAGS_gae_lambda);
+      train_value_only ? 1.0 : absl::GetFlag(FLAGS_gae_lambda);
   float reward_scale = static_cast<float>(
       std::max(1e-6, absl::GetFlag(FLAGS_reward_scale)));
   const float max_terminal =
@@ -165,6 +169,7 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
                                     : reward_scale;
   std::vector<float> last_value(game.NumPlayers(), 0.0f);
   std::vector<float> last_gae(game.NumPlayers(), 0.0f);
+  std::vector<int> last_round(game.NumPlayers(), -1);
   std::vector<bool> seen_last_action(game.NumPlayers(), false);
   std::vector<float> running_mc_return(game.NumPlayers(), 0.0f);
 
@@ -172,7 +177,7 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
     if (it->player_id < 0 || it->player_id >= game.NumPlayers()) continue;
     int p = it->player_id;
     float reward = 0.0f;
-    if (absl::GetFlag(FLAGS_train_value_only)) {
+    if (train_value_only) {
       if (!seen_last_action[p]) {
         reward = static_cast<float>(terminal_returns[p]);
         seen_last_action[p] = true;
@@ -190,14 +195,9 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
     running_mc_return[p] += reward;
     it->mc_return = running_mc_return[p];
 
-    float delta = reward + static_cast<float>(gamma) * last_value[p] - it->value;
-    float advantage =
-        delta + static_cast<float>(gamma * gae_lambda) * last_gae[p];
-    it->advantage = advantage;
-    it->return_value = advantage + it->value;
-    last_value[p] = it->value;
-    last_gae[p] = advantage;
-    it->gae_advantage = advantage;
+    ApplyBackwardGaeStep(
+        &(*it), reward, gamma, gae_lambda, two_timescale, decoupled_mc,
+        &last_value[p], &last_gae[p], &last_round[p]);
 
     if (it->targeted_buy_forced &&
         absl::GetFlag(FLAGS_targeted_buy_policy_advantage) == "full_return") {
@@ -214,7 +214,7 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
         local_stats->targeted_buy_telemetry.forced_buys[c_idx][r_idx]++;
         local_stats->targeted_buy_telemetry.forced_sum_adv[c_idx][r_idx] += it->advantage;
       } else {
-        local_stats->targeted_buy_telemetry.unforced_sum_adv[c_idx][r_idx] += advantage;
+        local_stats->targeted_buy_telemetry.unforced_sum_adv[c_idx][r_idx] += it->gae_advantage;
       }
     }
   }
@@ -250,6 +250,7 @@ void FinalizeEpisodeReturnsAndGae(PpoSimContext* ctx) {
       for (size_t i = 0; i + 1 < n_p; ++i) {
         const auto& t_buy = (*trajectory)[player_trans_indices[p][i]];
         if (t_buy.round >= 1 && t_buy.round <= 6 && !t_buy.mask_policy_loss &&
+            !t_buy.off_policy_sampled &&
             open_spiel::dune_imperium::IsCardOrTechAcquisitionAction(t_buy.action)) {
           const auto& t_after = (*trajectory)[player_trans_indices[p][i + 1]];
           double i_val = 4.0 * (t_buy.mc_return - t_buy.value);
@@ -398,6 +399,8 @@ int PpoSimulation(uint64_t master, uint64_t episode_id, const Game& game,
       ValidateParityCapturePostStep(&ctx, step);
       SampleCounterfactualSuccessor(&ctx, step);
       CapturePreActionTrackingAndUpdateTrees(&ctx, &step);
+      step.pre_action_round =
+          (ctx.dune_state != nullptr) ? ctx.dune_state->GetCurrentRound() : 0;
 
       ctx.state->ApplyAction(step.action);
       ctx.last_player = step.current_player;

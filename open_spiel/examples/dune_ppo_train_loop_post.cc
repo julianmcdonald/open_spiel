@@ -1,5 +1,9 @@
 #include "dune_ppo_train_run_context.h"
 
+#ifdef OPEN_SPIEL_BUILD_WITH_LIBTORCH
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
+
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -414,6 +418,30 @@ void RunLoopPostPhase(PpoTrainRunContext& ctx, PpoTrainStepState& step) {
   if (step.have_bg) {
     ctx.current_collect = std::move(step.next_collect);
   } else if (update < ctx.target_end_update) {
+    if (ctx.device.is_cuda()) {
+      for (auto& p : ctx.training_model->parameters()) {
+        p.mutable_grad() = torch::Tensor();
+      }
+      c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+    {
+      std::unique_lock<std::shared_mutex> sync_lock(ctx.sync_mutex);
+      if (ctx.inference_model.get() == ctx.training_model.get()) {
+        ctx.inference_model->eval();
+        if (ctx.device.is_cuda() && absl::GetFlag(FLAGS_rollout_amp)) {
+          ctx.inference_model->RefreshBf16InferenceCache();
+        }
+      }
+      if (ctx.device.is_cuda() && !ctx.opponent_models.empty()) {
+        for (auto& opp_m : ctx.opponent_models) {
+          opp_m->to(ctx.device);
+          opp_m->eval();
+          if (absl::GetFlag(FLAGS_rollout_amp)) {
+            opp_m->RefreshBf16InferenceCache();
+          }
+        }
+      }
+    }
     float next_reward_lambda = ComputeRewardLambda(ctx.total_env_steps.load(),
                                                    absl::GetFlag(FLAGS_shaping_start_env_steps),
                                                    absl::GetFlag(FLAGS_shaping_decay_env_steps));

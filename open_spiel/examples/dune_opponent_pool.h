@@ -90,6 +90,19 @@ inline SeatAssignment ComputeMixedPoolSeatAssignment(
   return assignment;
 }
 
+inline int SelectPurchaseExplorationSeat(
+    const SeatAssignment& assignment, int num_players, std::mt19937_64* rng) {
+  std::vector<int> learner_seats;
+  const int limit = std::min(num_players, 4);
+  for (int p = 0; p < limit; ++p) {
+    if (assignment.is_learner_seat[p]) learner_seats.push_back(p);
+  }
+  if (learner_seats.empty()) return -1;
+  if (learner_seats.size() == 1) return learner_seats[0];
+  std::uniform_int_distribution<size_t> dist(0, learner_seats.size() - 1);
+  return learner_seats[dist(*rng)];
+}
+
 // Resolve evaluator for current player given seat assignment.
 inline std::shared_ptr<IGameEvaluator> ResolveEvaluator(
     int current_player,

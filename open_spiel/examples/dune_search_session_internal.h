@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -13,6 +14,9 @@
 #include "dune_batched_evaluator.h"
 #include "dune_compound_turn_search.h"
 #include "dune_evaluator.h"
+#include "dune_ftt_evaluator.h"
+#include "dune_ftt_network.h"
+#include "dune_ftt_search_evaluator.h"
 #include "dune_search_session.h"
 #include "dune_wide_rollout_search.h"
 #include "open_spiel/games/dune_imperium/dune_imperium.h"
@@ -22,20 +26,41 @@ namespace open_spiel {
 struct DuneAdaptiveRolloutSession::Impl {
   torch::Device device;
   std::shared_ptr<SharedDunePolicyValueNetImpl> model;
+  std::shared_ptr<dune_ftt::DuneFttActorImpl> ftt_actor;
   std::unique_ptr<std::shared_mutex> mutex;
+  std::vector<std::shared_ptr<dune_ftt::FttRolloutSlotPool>> ftt_slot_pools;
   std::vector<std::shared_ptr<BatchedEvaluator>> coordinators;
+  std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>> ftt_coordinators;
   std::vector<std::shared_ptr<BatchedNNEvaluator>> evaluators;
   dune_imperium::TurnSearchTree tree;
 
   std::shared_ptr<SharedDunePolicyValueNetImpl> rollout_model;
+  std::shared_ptr<dune_ftt::DuneFttActorImpl> rollout_ftt_actor;
   std::unique_ptr<std::shared_mutex> rollout_mutex;
+  std::vector<std::shared_ptr<dune_ftt::FttRolloutSlotPool>> rollout_ftt_slot_pools;
   std::vector<std::shared_ptr<BatchedEvaluator>> rollout_coordinators;
+  std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>> rollout_ftt_coordinators;
   std::vector<std::shared_ptr<BatchedNNEvaluator>> rollout_evaluators;
+  std::deque<std::unique_ptr<dune_imperium::ResumableSHPonderState>> ponder_cache;
+
+  std::unique_ptr<State> ftt_root_replay_state;
+  std::vector<Action> ftt_root_replay_history;
+  Player ftt_root_warmed_player = kInvalidPlayer;
+  bool ftt_root_warmed_valid = false;
+
+  void SyncFttRootHistory(const State& state, Player hero_player);
+  void ClearFttRootHistory();
 
   explicit Impl(torch::Device dev) : device(dev) {}
 };
 
 namespace dune_search_session_internal {
+
+inline std::string MakePonderCacheKey(
+    const dune_imperium::DuneImperiumState& dune_state, Player p) {
+  return std::to_string(p) + "|" + dune_state.ObservationString(p) + "|" +
+         dune_state.PublicCardKnowledgeDigest();
+}
 
 std::string LocalPhaseToString(dune_imperium::GamePhase phase);
 
@@ -73,7 +98,9 @@ std::vector<int> BuildSessionWarmupSizes(int target_batch_size,
 void InitCudaSuperhumanPriors(std::array<double, 12>& ms_per_round,
                               double& ms_ema,
                               int rollout_num_blocks,
-                              bool& initialized_flag);
+                              bool& initialized_flag,
+                              bool enable_fp8_trunk = false,
+                              bool is_ftt = false);
 
 struct BranchRemResult {
   double weighted_rem = 0.0;
@@ -177,6 +204,14 @@ struct AdaptiveRolloutDispatchParams {
   double intrigue_belief_age_combat_slope = 0.25;
   double intrigue_belief_age_endgame_slope = 0.30;
   double intrigue_belief_close_pass_combat_penalty = -1.20;
+  bool enable_three_arm_stage2 = false;
+  double three_arm_max_s1_gap = 0.08;
+  double three_arm_prune_se = 1.5;
+  int stage2_early_stop_min_worlds = 320;
+  double min_override_margin = 0.15;
+  double min_override_t_stat = 1.25;
+  double stage1_futility_stop_margin = -1e9;
+  int stage1_futility_min_worlds = 12;
   dune_imperium::SearchV2TuningConfig search_v2_tuning{};
 };
 
@@ -224,6 +259,22 @@ void RunAdaptiveV2SingleRolloutSearch(
     const std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
     DuneSearchResult& result);
 
+struct V1RolloutConfigs {
+  int effective_top_k = 0;
+  bool include_all_buys = false;
+  int eff_inflight = 96;
+  bool eff_unbiased_s2 = false;
+  bool eff_rescue_abilities = false;
+  dune_imperium::MacroSpaceConfig macro_cfg;
+  dune_imperium::EndgamePly2Config ply2_cfg;
+  dune_imperium::IntrigueBeliefConfig belief_cfg;
+  dune_imperium::SHStage2Config sh_s2_cfg;
+};
+
+V1RolloutConfigs BuildV1RolloutConfigs(
+    const State& state,
+    const AdaptiveRolloutDispatchParams& params);
+
 void RunAdaptiveV1RolloutSearch(
     const State& state,
     const AdaptiveRolloutDispatchParams& params,
@@ -233,7 +284,8 @@ void RunAdaptiveV1RolloutSearch(
     const std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
     BatchedNNEvaluator* prior_eval,
     DuneSearchResult& result,
-    Action& out_chosen_second_action);
+    Action& out_chosen_second_action,
+    const dune_imperium::ResumableSHPonderState* resume_ponder = nullptr);
 
 void FinalizeTreeReuseOrFallback(
     dune_imperium::TurnSearchTree* tree,
@@ -265,7 +317,8 @@ void PlanV1SearchBudget(
     DuneSearchResult& result,
     double& target_ms,
     int& ref_rollouts,
-    int rollout_num_blocks = 16);
+    int rollout_num_blocks = 16,
+    bool rollout_is_ftt = false);
 
 }  // namespace dune_search_session_internal
 

@@ -464,6 +464,58 @@ inline void RunUnboundedPairedRolloutTasks(
   }
 }
 
+inline void TryPruneThreeArmStage2(
+    std::vector<size_t>& stage2_cands,
+    const std::vector<std::vector<double>>& per_candidate_rollouts,
+    int r_stage1_done,
+    int s2_done,
+    double prior_penalty_best,
+    double prior_penalty_second,
+    const SHStage2Config& sh_s2_cfg) {
+  if (stage2_cands.size() != 3) return;
+  if (s2_done < std::max(2, sh_s2_cfg.three_arm_min_prune_worlds)) return;
+  const size_t c1 = stage2_cands[1];
+  const size_t c2 = stage2_cands[2];
+  const PairedEbDiffStats diff_stats = ComputePairedEbDiffStats(
+      per_candidate_rollouts[c1].data() + r_stage1_done,
+      per_candidate_rollouts[c2].data() + r_stage1_done,
+      s2_done);
+  const double pen_diff =
+      diff_stats.mean_d - (prior_penalty_best - prior_penalty_second);
+  if (diff_stats.se_eb > 0.0 &&
+      std::abs(pen_diff) >= sh_s2_cfg.three_arm_prune_se * diff_stats.se_eb) {
+    stage2_cands = {0, (pen_diff >= 0.0) ? c1 : c2};
+  }
+}
+
+inline bool ShouldEarlyStopTwoArmStage2(
+    const std::vector<size_t>& stage2_cands,
+    const std::vector<std::vector<double>>& per_candidate_rollouts,
+    int r_stage1_done,
+    int s2_done,
+    double base_s2_margin_est,
+    double prior_penalty_best,
+    size_t second_best_c_idx,
+    double prior_penalty_second,
+    const SHStage2Config& sh_s2_cfg) {
+  const int early_stop_min_worlds =
+      std::max(2, sh_s2_cfg.stage2_early_stop_min_worlds);
+  if (stage2_cands.size() != 2 || s2_done < early_stop_min_worlds) {
+    return false;
+  }
+  const size_t active_cand = stage2_cands[1];
+  const double eff_prior_pen =
+      (active_cand == second_best_c_idx) ? prior_penalty_second : prior_penalty_best;
+  const double s2_margin_est = base_s2_margin_est + eff_prior_pen;
+  const PairedEbDiffStats cur_s2_stats = ComputePairedEbDiffStats(
+      per_candidate_rollouts[active_cand].data() + r_stage1_done,
+      per_candidate_rollouts[0].data() + r_stage1_done,
+      s2_done);
+  return cur_s2_stats.se_eb > 0.0 &&
+         (cur_s2_stats.mean_d + 3.5 * cur_s2_stats.se_eb < s2_margin_est ||
+          cur_s2_stats.mean_d - 4.0 * cur_s2_stats.se_eb > s2_margin_est);
+}
+
 inline int RunSHStage1ClockedWaves(
     const State& state,
     const DuneImperiumState* dune,
@@ -489,7 +541,16 @@ inline int RunSHStage1ClockedWaves(
     const std::vector<Action>& graft_actions,
     double win_speed_tiebreak_eps,
     const EndgamePly2Config* eff_ply2_s1,
-    const IntrigueBeliefConfig* belief_cfg) {
+    const IntrigueBeliefConfig* belief_cfg,
+    int initial_seed_offset = 0) {
+  const int pre_s1 = per_candidate_rollouts.empty()
+      ? 0
+      : static_cast<int>(per_candidate_rollouts[0].size());
+  const int rem_stage1 = std::max(0, r_stage1 - pre_s1);
+  if (rem_stage1 <= 0) {
+    return 0;
+  }
+
   const size_t K = ordered_candidates.size();
   std::vector<size_t> candidate_indices(K);
   std::iota(candidate_indices.begin(), candidate_indices.end(), 0);
@@ -505,7 +566,7 @@ inline int RunSHStage1ClockedWaves(
   if (!full_clock_stage2 || !has_deadline) {
     RunClockedPairedRolloutStage(
         state, dune, search_player, evaluators, ordered_candidates,
-        candidate_indices, r_stage1, /*world_seed_offset=*/0,
+        candidate_indices, rem_stage1, /*world_seed_offset=*/initial_seed_offset,
         decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
         stage1_deadline, active_tree, per_candidate_rollouts,
         new_rollouts_executed, s1_inflight, /*resample_from_infostate=*/true,
@@ -515,13 +576,13 @@ inline int RunSHStage1ClockedWaves(
   }
 
   const int w0 = std::min(
-      r_stage1,
+      rem_stage1,
       (max_time_ms <= 1600.0)
           ? 2
           : ((max_time_ms <= 3500.0) ? 4 : std::clamp(r_stage1 / 2, 4, 32)));
   RunClockedPairedRolloutStage(
       state, dune, search_player, evaluators, ordered_candidates,
-      candidate_indices, w0, /*world_seed_offset=*/0,
+      candidate_indices, w0, /*world_seed_offset=*/initial_seed_offset,
       decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
       final_deadline, active_tree, per_candidate_rollouts,
       new_rollouts_executed, std::min(s1_inflight, w0),
@@ -532,15 +593,16 @@ inline int RunSHStage1ClockedWaves(
   int s1_done = per_candidate_rollouts.empty()
       ? 0
       : static_cast<int>(per_candidate_rollouts[0].size());
-  if (s1_done >= w0) {
+  const int kept_w0 = s1_done - pre_s1;
+  if (kept_w0 >= w0) {
     s1_waves_completed = 1;
   }
-  int s1_seed_offset = w0;
-  if (s1_done >= w0 && s1_done < r_stage1) {
+  int s1_seed_offset = initial_seed_offset + w0;
+  if (kept_w0 >= w0 && s1_done < r_stage1) {
     const double w0_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - s1_t0).count();
     double s1_cur_ms = std::max(
-        0.05, w0_ms / static_cast<double>(K * std::max(1, s1_done)));
+        0.05, w0_ms / static_cast<double>(K * std::max(1, kept_w0)));
     const double s1_stop_frac = (max_time_ms <= 2500.0) ? 0.45 : 0.38;
     while (s1_done < r_stage1) {
       const double s1_el = std::chrono::duration<double, std::milli>(
@@ -615,9 +677,32 @@ inline void RunSHStage2ClockedWaves(
     double win_speed_tiebreak_eps,
     bool ceiling_aware_margin,
     const EndgamePly2Config* eff_ply2_s2,
-    const IntrigueBeliefConfig* belief_cfg) {
+    const IntrigueBeliefConfig* belief_cfg,
+    size_t second_best_c_idx = 0,
+    const SHStage2Config& sh_s2_cfg = {},
+    double prior_penalty_second = 0.0,
+    int initial_seed_offset = -1,
+    const std::vector<size_t>* initial_stage2_cands = nullptr,
+    double s1_ms_per_sim_override = -1.0) {
   const size_t K = ordered_candidates.size();
-  std::vector<size_t> stage2_cands = {0, best_c_idx};
+  const double rem_ms_init = has_deadline
+      ? std::max(0.0, 0.955 * max_time_ms - stage1_elapsed_ms)
+      : 0.0;
+  const bool use_3arm =
+      sh_s2_cfg.enable_three_arm_stage2 &&
+      second_best_c_idx > 0 &&
+      second_best_c_idx != best_c_idx &&
+      (!has_deadline || rem_ms_init >= sh_s2_cfg.three_arm_min_rem_ms);
+  std::vector<size_t> stage2_cands = use_3arm
+      ? std::vector<size_t>{0, best_c_idx, second_best_c_idx}
+      : std::vector<size_t>{0, best_c_idx};
+  if (initial_stage2_cands != nullptr && !initial_stage2_cands->empty()) {
+    stage2_cands = *initial_stage2_cands;
+  }
+  const int already_s2 = per_candidate_rollouts.empty()
+      ? 0
+      : std::max(0, static_cast<int>(per_candidate_rollouts[0].size()) - r_stage1_done);
+  int seed_offset = (initial_seed_offset >= 0) ? initial_seed_offset : r_stage1;
   const int worker_s2_cap =
       128 * std::max<int>(1, static_cast<int>(evaluators.size()));
   const bool caller_small_cap =
@@ -626,24 +711,69 @@ inline void RunSHStage2ClockedWaves(
       worker_s2_cap,
       caller_small_cap ? max_inflight_worlds : std::max(max_inflight_worlds, 128));
   if (!full_clock_stage2 || !has_deadline) {
-    RunClockedPairedRolloutStage(
-        state, dune, search_player, evaluators, ordered_candidates,
-        stage2_cands, r_stage2, /*world_seed_offset=*/r_stage1,
-        decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
-        final_deadline, active_tree, per_candidate_rollouts,
-        new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
-        &second_actions, &graft_actions,
-        win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+    const int rem_s2 = std::max(0, r_stage2 - already_s2);
+    if (rem_s2 <= 0) {
+      return;
+    }
+    if (stage2_cands.size() <= 2) {
+      RunClockedPairedRolloutStage(
+          state, dune, search_player, evaluators, ordered_candidates,
+          stage2_cands, rem_s2, /*world_seed_offset=*/seed_offset,
+          decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
+          final_deadline, active_tree, per_candidate_rollouts,
+          new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
+          &second_actions, &graft_actions,
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+      return;
+    }
+    const int prune_thresh = std::max(2, sh_s2_cfg.three_arm_min_prune_worlds);
+    if (already_s2 < prune_thresh) {
+      const int r_prune_rem = std::min(rem_s2, prune_thresh - already_s2);
+      const int kept_prune = RunClockedPairedRolloutStage(
+          state, dune, search_player, evaluators, ordered_candidates,
+          stage2_cands, r_prune_rem, /*world_seed_offset=*/seed_offset,
+          decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
+          final_deadline, active_tree, per_candidate_rollouts,
+          new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
+          &second_actions, &graft_actions,
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+      seed_offset += r_prune_rem;
+      if (kept_prune < r_prune_rem) {
+        return;
+      }
+    }
+    const int total_s2_now =
+        static_cast<int>(per_candidate_rollouts[0].size()) - r_stage1_done;
+    const int rem_after_prune = r_stage2 - total_s2_now;
+    if (rem_after_prune > 0) {
+      TryPruneThreeArmStage2(
+          stage2_cands, per_candidate_rollouts, r_stage1_done, total_s2_now,
+          prior_penalty_best, prior_penalty_second, sh_s2_cfg);
+      RunClockedPairedRolloutStage(
+          state, dune, search_player, evaluators, ordered_candidates,
+          stage2_cands, rem_after_prune, /*world_seed_offset=*/seed_offset,
+          decision_seed, crn_mode, /*sample_opponent_leader_draft=*/false,
+          final_deadline, active_tree, per_candidate_rollouts,
+          new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
+          &second_actions, &graft_actions,
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+    }
     return;
   }
 
-  stage2_planned_worlds = 0;
-  int seed_offset = r_stage1;
-  double cur_ms_per_sim =
-      stage1_elapsed_ms / std::max(1.0, static_cast<double>(K * r_stage1_done));
-  const double s2_margin_est = ComputeEffectiveOverrideMargin(
+  stage2_planned_worlds = already_s2;
+  double cur_ms_per_sim = (s1_ms_per_sim_override > 0.0)
+      ? s1_ms_per_sim_override
+      : (stage1_elapsed_ms /
+         std::max(1.0, static_cast<double>(K * r_stage1_done)));
+  const double base_s2_margin_est = ComputeEffectiveOverrideMargin(
       min_override_margin, raw_mean_1, win_speed_tiebreak_eps,
-      ceiling_aware_margin) + prior_penalty_best;
+      ceiling_aware_margin);
+  if (stage2_cands.size() == 3) {
+    TryPruneThreeArmStage2(
+        stage2_cands, per_candidate_rollouts, r_stage1_done, already_s2,
+        prior_penalty_best, prior_penalty_second, sh_s2_cfg);
+  }
   while (true) {
     const double total_elapsed_ms =
         std::chrono::duration<double, std::milli>(
@@ -653,16 +783,11 @@ inline void RunSHStage2ClockedWaves(
     if (s2_done_now >= 2 && total_elapsed_ms >= 0.90 * max_time_ms) {
       break;
     }
-    if (s2_done_now >= 320) {
-      const PairedEbDiffStats cur_s2_stats = ComputePairedEbDiffStats(
-          per_candidate_rollouts[best_c_idx].data() + r_stage1_done,
-          per_candidate_rollouts[0].data() + r_stage1_done,
-          s2_done_now);
-      if (cur_s2_stats.se_eb > 0.0 &&
-          (cur_s2_stats.mean_d + 3.5 * cur_s2_stats.se_eb < s2_margin_est ||
-           cur_s2_stats.mean_d - 4.0 * cur_s2_stats.se_eb > s2_margin_est)) {
-        break;
-      }
+    if (ShouldEarlyStopTwoArmStage2(
+            stage2_cands, per_candidate_rollouts, r_stage1_done, s2_done_now,
+            base_s2_margin_est, prior_penalty_best, second_best_c_idx,
+            prior_penalty_second, sh_s2_cfg)) {
+      break;
     }
     const double rem_ms = std::max(0.0, 0.955 * max_time_ms - total_elapsed_ms);
     if (s2_done_now >= 2 && rem_ms < std::max(60.0, 4.5 * cur_ms_per_sim)) {
@@ -674,7 +799,8 @@ inline void RunSHStage2ClockedWaves(
     const int max_wave_w = (s2_done_now == 0) ? 128 : 256;
     const double est_sims = wave_target_ms / std::max(0.05, cur_ms_per_sim);
     const int wave_worlds = std::clamp(
-        static_cast<int>(est_sims / 2.0), 2, max_wave_w);
+        static_cast<int>(est_sims / static_cast<double>(stage2_cands.size())),
+        2, max_wave_w);
     stage2_planned_worlds += wave_worlds;
     const int before_size = static_cast<int>(per_candidate_rollouts[0].size());
     const auto wt0 = std::chrono::steady_clock::now();
@@ -697,7 +823,14 @@ inline void RunSHStage2ClockedWaves(
     }
     if (wt_ms > 0.0) {
       cur_ms_per_sim = 0.25 * cur_ms_per_sim +
-                       0.75 * (wt_ms / static_cast<double>(2 * wave_kept));
+                       0.75 * (wt_ms / static_cast<double>(stage2_cands.size() * wave_kept));
+    }
+    if (stage2_cands.size() == 3) {
+      const int s2_done_after =
+          static_cast<int>(per_candidate_rollouts[0].size()) - r_stage1_done;
+      TryPruneThreeArmStage2(
+          stage2_cands, per_candidate_rollouts, r_stage1_done, s2_done_after,
+          prior_penalty_best, prior_penalty_second, sh_s2_cfg);
     }
   }
 }

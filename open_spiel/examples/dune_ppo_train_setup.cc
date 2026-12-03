@@ -720,6 +720,13 @@ std::optional<int> RunSetupPreloopPhase(PpoTrainRunContext& ctx) {
   ctx.reward_lambda = ComputeRewardLambda(ctx.total_env_steps.load(),
                                           absl::GetFlag(FLAGS_shaping_start_env_steps),
                                           absl::GetFlag(FLAGS_shaping_decay_env_steps));
+  if (ctx.inference_model.get() == ctx.training_model.get()) {
+    std::unique_lock<std::shared_mutex> sync_lock(ctx.sync_mutex);
+    ctx.inference_model->eval();
+    if (ctx.device.is_cuda() && absl::GetFlag(FLAGS_rollout_amp)) {
+      ctx.inference_model->RefreshBf16InferenceCache();
+    }
+  }
   if (!absl::GetFlag(FLAGS_r755_gate1_output).empty()) {
     RunR755Gate1Audit(
         ctx.game.get(), ctx.evaluator, ctx.obs_size, ctx.master, ctx.rollout_games,
@@ -741,6 +748,33 @@ std::optional<int> RunSetupPreloopPhase(PpoTrainRunContext& ctx) {
   }
 
   if (absl::GetFlag(FLAGS_diagnostics_only)) {
+    {
+      std::unique_lock<std::shared_mutex> sync_lock(ctx.sync_mutex);
+      if (ctx.inference_model.get() == ctx.training_model.get()) {
+        ctx.training_model->DisableBf16InferenceCache();
+        ctx.training_model->train();
+        if (ctx.device.is_cuda()) {
+          if (auto be = std::dynamic_pointer_cast<open_spiel::BatchedEvaluator>(ctx.evaluator)) {
+            be->InvalidateCudaGraphs();
+          }
+        }
+      }
+      if (ctx.device.is_cuda() && !ctx.opponent_models.empty()) {
+        for (auto& opp_m : ctx.opponent_models) {
+          opp_m->DisableBf16InferenceCache();
+          opp_m->to(torch::kCPU);
+        }
+        for (auto& opp_eval : ctx.opponent_evaluators) {
+          if (auto be = std::dynamic_pointer_cast<open_spiel::BatchedEvaluator>(opp_eval)) {
+            be->InvalidateCudaGraphs();
+          }
+        }
+      }
+    }
+    if (ctx.device.is_cuda() &&
+        (ctx.inference_model.get() == ctx.training_model.get() || !ctx.opponent_models.empty())) {
+      c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     open_spiel::PpoUpdateStats stats =
         (absl::GetFlag(FLAGS_separate_actor_critic) && ctx.training_critic != nullptr)
             ? open_spiel::TrainPpoUpdateSeparate(

@@ -223,6 +223,25 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
   ctx.enable_scorer = absl::GetFlag(FLAGS_enable_semantic_scorer);
   ctx.enable_zone_enc = absl::GetFlag(FLAGS_enable_zone_encoder);
   ctx.sem_schema = absl::GetFlag(FLAGS_semantic_descriptor_schema);
+  const int cat_bins = absl::GetFlag(FLAGS_categorical_value_bins);
+  const double cat_min = absl::GetFlag(FLAGS_categorical_value_min);
+  const double cat_max = absl::GetFlag(FLAGS_categorical_value_max);
+  const double cat_sigma_ratio = absl::GetFlag(FLAGS_categorical_value_sigma_ratio);
+  const double cat_init_sigma = absl::GetFlag(FLAGS_categorical_value_init_sigma);
+  if (cat_bins < 0 || cat_bins == 1) {
+    SpielFatalError("--categorical_value_bins must be 0 (scalar) or >= 2 (categorical).");
+  }
+  if (cat_bins > 0) {
+    if (!(cat_max > cat_min) || !(cat_sigma_ratio > 0.0) || !(cat_init_sigma > 0.0)) {
+      SpielFatalError(
+          "Categorical value head requires categorical_value_max > categorical_value_min, "
+          "sigma_ratio > 0, and init_sigma > 0.");
+    }
+    if (absl::GetFlag(FLAGS_nonlinear_value_head)) {
+      SpielFatalError(
+          "--categorical_value_bins > 0 cannot be combined with --nonlinear_value_head=true.");
+    }
+  }
   if (dune_imperium::IsFullPublicInformationStateSize(ctx.obs_size) && !ctx.enable_scorer) {
     SpielFatalError("Full public information actor requires --enable_semantic_scorer=true");
   }
@@ -237,42 +256,64 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
         absl::GetFlag(FLAGS_market_appendix_mode),
         ctx.sem_schema));
   }
+  const bool share_inference_model =
+      !absl::GetFlag(FLAGS_pipeline) &&
+      !absl::GetFlag(FLAGS_separate_actor_critic) &&
+      !ctx.numerical_parity;
   ctx.training_model = std::make_shared<open_spiel::SharedDunePolicyValueNetImpl>(
       ctx.obs_size, absl::GetFlag(FLAGS_hidden_dim), ctx.action_size,
       absl::GetFlag(FLAGS_num_blocks), absl::GetFlag(FLAGS_nonlinear_value_head),
       /*with_aux_heads=*/false, /*head_init_seed=*/0,
       ctx.enable_scorer, ctx.enable_zone_enc, ctx.sem_schema);
-  ctx.inference_model = std::make_shared<open_spiel::SharedDunePolicyValueNetImpl>(
-      ctx.obs_size, absl::GetFlag(FLAGS_hidden_dim), ctx.action_size,
-      absl::GetFlag(FLAGS_num_blocks), absl::GetFlag(FLAGS_nonlinear_value_head),
-      /*with_aux_heads=*/false, /*head_init_seed=*/0,
-      ctx.enable_scorer, ctx.enable_zone_enc, ctx.sem_schema);
+  if (share_inference_model) {
+    ctx.inference_model = ctx.training_model;
+  } else {
+    ctx.inference_model = std::make_shared<open_spiel::SharedDunePolicyValueNetImpl>(
+        ctx.obs_size, absl::GetFlag(FLAGS_hidden_dim), ctx.action_size,
+        absl::GetFlag(FLAGS_num_blocks), absl::GetFlag(FLAGS_nonlinear_value_head),
+        /*with_aux_heads=*/false, /*head_init_seed=*/0,
+        ctx.enable_scorer, ctx.enable_zone_enc, ctx.sem_schema);
+  }
   if (!ctx.sem_schema.empty()) {
     ctx.training_model->SetSemanticDescriptorSchema(ctx.sem_schema);
-    ctx.inference_model->SetSemanticDescriptorSchema(ctx.sem_schema);
+    if (!share_inference_model) {
+      ctx.inference_model->SetSemanticDescriptorSchema(ctx.sem_schema);
+    }
     if (absl::GetFlag(FLAGS_slot_indexed_out_layer_f)) {
       if (ctx.training_model->semantic_scorer_) {
         ctx.training_model->semantic_scorer_->EnableF(true);
       }
-      if (ctx.inference_model->semantic_scorer_) {
+      if (!share_inference_model && ctx.inference_model->semantic_scorer_) {
         ctx.inference_model->semantic_scorer_->EnableF(true);
       }
     }
   }
   ctx.training_model->to(ctx.device);
-  ctx.inference_model->to(ctx.device);
+  if (!share_inference_model) {
+    ctx.inference_model->to(ctx.device);
+  }
+  if (cat_bins > 0) {
+    ctx.training_model->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    if (!share_inference_model) {
+      ctx.inference_model->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    }
+  }
 
   const std::string m_mode_str = absl::GetFlag(FLAGS_market_appendix_mode);
   if (m_mode_str != "none") {
     auto parsed_mode = dune_imperium::ParseMarketAppendixMode(m_mode_str);
     ctx.training_model->market_appendix_mode_ = parsed_mode;
-    ctx.inference_model->market_appendix_mode_ = parsed_mode;
+    if (!share_inference_model) {
+      ctx.inference_model->market_appendix_mode_ = parsed_mode;
+    }
   }
 
   ctx.resolved_target_deck_pool_semantics =
       dune_imperium::ParseDeckPoolSemanticsOrDie(absl::GetFlag(FLAGS_deck_pool_semantics));
   ctx.training_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
-  ctx.inference_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
+  if (!share_inference_model) {
+    ctx.inference_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
+  }
 
   ctx.ema_model = nullptr;
   ctx.ema_updates_absorbed = 0;
@@ -294,6 +335,9 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
       }
     }
     ctx.ema_model->to(ctx.device);
+    if (cat_bins > 0) {
+      ctx.ema_model->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    }
     if (m_mode_str != "none") {
       ctx.ema_model->market_appendix_mode_ = ctx.training_model->market_appendix_mode_;
     }
@@ -334,6 +378,10 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
         absl::GetFlag(FLAGS_num_blocks), absl::GetFlag(FLAGS_nonlinear_value_head));
     ctx.training_critic->to(ctx.device);
     ctx.inference_critic->to(ctx.device);
+    if (cat_bins > 0) {
+      ctx.training_critic->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+      ctx.inference_critic->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    }
     ctx.training_critic->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
     ctx.inference_critic->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
   }
@@ -344,6 +392,9 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
         absl::GetFlag(FLAGS_num_blocks), absl::GetFlag(FLAGS_nonlinear_value_head),
         /*with_aux_heads=*/false, /*head_init_seed=*/0, ctx.enable_scorer);
     ctx.collection_model->to(ctx.device);
+    if (cat_bins > 0) {
+      ctx.collection_model->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    }
     ctx.collection_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
   }
 
@@ -406,7 +457,9 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
   }
 
   ctx.training_model->train();
-  ctx.inference_model->eval();
+  if (ctx.inference_model.get() != ctx.training_model.get()) {
+    ctx.inference_model->eval();
+  }
 
   ctx.optimizer = MakeOptimizer(ctx.training_model);
   if (absl::GetFlag(FLAGS_separate_actor_critic) && ctx.training_critic != nullptr) {
@@ -426,6 +479,9 @@ std::optional<int> RunStartupPhase(PpoTrainRunContext& ctx, int argc, char** arg
       }
     }
     ctx.anchor_model->to(ctx.device);
+    if (cat_bins > 0) {
+      ctx.anchor_model->EnableCategoricalValueHead(cat_bins, cat_min, cat_max);
+    }
     ctx.anchor_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
   }
 

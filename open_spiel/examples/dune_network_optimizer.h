@@ -70,6 +70,13 @@ inline std::unique_ptr<torch::optim::AdamW> MakeDuneOptimizer(
     }
   }
 
+  std::vector<torch::Tensor> cat_value_params_set;
+  if (model->use_categorical_value_head_ && model->cat_value_head) {
+    for (auto& p : model->cat_value_head->parameters()) {
+      cat_value_params_set.push_back(p);
+    }
+  }
+
   auto policy_params_set = model->policy_head->parameters();
   std::vector<torch::Tensor> aux_params_set;
   if (model->has_aux_heads_) {
@@ -94,10 +101,15 @@ inline std::unique_ptr<torch::optim::AdamW> MakeDuneOptimizer(
     for (auto& f_param : f_params_set) {
       if (param.is_same(f_param)) { is_f = true; break; }
     }
+    bool is_cat_value = false;
+    for (auto& cv_param : cat_value_params_set) {
+      if (param.is_same(cv_param)) { is_cat_value = true; break; }
+    }
     if (is_policy) policy_params.push_back(param);
     else if (is_aux) aux_head_params.push_back(param);
     else if (is_new_block) new_block_params.push_back(param);
     else if (is_f) { /* Handled below: appended to higher-rate group */ }
+    else if (is_cat_value) { /* Handled below: appended to end of other_params */ }
     else other_params.push_back(param);
   }
 
@@ -109,6 +121,9 @@ inline std::unique_ptr<torch::optim::AdamW> MakeDuneOptimizer(
     for (auto& p : f_params_set) {
       other_params.push_back(p);
     }
+  }
+  for (auto& p : cat_value_params_set) {
+    other_params.push_back(p);
   }
 
   std::vector<torch::optim::OptimizerParamGroup> groups;
@@ -670,6 +685,125 @@ inline bool TryMigrateU31400ThreeGroupLayout(
   return true;
 }
 
+inline bool TryMigrateMissingCatValueHead(
+    const std::shared_ptr<SharedDunePolicyValueNetImpl>& model,
+    torch::optim::AdamW& optimizer,
+    const std::string& path,
+    torch::Device device,
+    double lr,
+    int64_t ckpt_input_dim,
+    int64_t target_input_dim,
+    bool requires_width_or_block_migration) {
+  auto cat_params = model->cat_value_head->parameters();
+  auto is_cat_param = [&](const torch::Tensor& p) -> bool {
+    for (const auto& cp : cat_params) {
+      if (p.is_same(cp)) return true;
+    }
+    return false;
+  };
+  const int64_t target_hidden_dim = model->input_layer->weight.size(0);
+  auto make_src_tensor = [&](const torch::Tensor& p) -> torch::Tensor {
+    if (p.unsafeGetTensorImpl() == model->input_layer->weight.unsafeGetTensorImpl() &&
+        ckpt_input_dim != target_input_dim) {
+      return torch::zeros(
+          {target_hidden_dim, ckpt_input_dim},
+          torch::TensorOptions().dtype(p.dtype()).device(device).requires_grad(true));
+    }
+    return torch::zeros_like(
+        p, torch::TensorOptions().dtype(p.dtype()).device(device).requires_grad(true));
+  };
+
+  std::vector<torch::optim::OptimizerParamGroup> src_groups;
+  src_groups.reserve(optimizer.param_groups().size());
+  for (size_t g = 0; g < optimizer.param_groups().size(); ++g) {
+    std::vector<torch::Tensor> group_params;
+    for (const auto& p : optimizer.param_groups()[g].params()) {
+      if (!is_cat_param(p)) {
+        group_params.push_back(make_src_tensor(p));
+      }
+    }
+    src_groups.emplace_back(std::move(group_params));
+  }
+
+  torch::optim::AdamW src_optimizer(src_groups, torch::optim::AdamWOptions(lr).eps(1e-5));
+  try {
+    torch::load(src_optimizer, path, device);
+  } catch (const std::exception& e) {
+    if (requires_width_or_block_migration) {
+      SpielFatalError(absl::StrCat(
+          "LoadOptimizerCheckpointMigrating: Failed to load source optimizer for categorical value head migration: ",
+          e.what()));
+    }
+    return false;
+  }
+
+  int moved = 0;
+  optimizer.state().clear();
+  for (size_t g = 0; g < optimizer.param_groups().size(); ++g) {
+    size_t src_i = 0;
+    for (size_t i = 0; i < optimizer.param_groups()[g].params().size(); ++i) {
+      const auto& dst_p = optimizer.param_groups()[g].params()[i];
+      if (is_cat_param(dst_p)) {
+        continue;
+      }
+      const auto& src_p = src_optimizer.param_groups()[g].params()[src_i++];
+      auto state_it = src_optimizer.state().find(src_p.unsafeGetTensorImpl());
+      if (state_it == src_optimizer.state().end()) {
+        continue;
+      }
+      auto* src_adam_state = dynamic_cast<torch::optim::AdamWParamState*>(state_it->second.get());
+      if (src_adam_state &&
+          dst_p.unsafeGetTensorImpl() == model->input_layer->weight.unsafeGetTensorImpl() &&
+          ckpt_input_dim != target_input_dim) {
+        auto new_state = std::make_unique<torch::optim::AdamWParamState>();
+        new_state->step(src_adam_state->step());
+        const int64_t copy_cols = std::min(ckpt_input_dim, target_input_dim);
+        if (src_adam_state->exp_avg().defined()) {
+          torch::Tensor new_exp_avg = torch::zeros(
+              {target_hidden_dim, target_input_dim},
+              src_adam_state->exp_avg().options().device(device));
+          new_exp_avg.slice(1, 0, copy_cols).copy_(src_adam_state->exp_avg().slice(1, 0, copy_cols));
+          new_state->exp_avg(new_exp_avg);
+        }
+        if (src_adam_state->exp_avg_sq().defined()) {
+          torch::Tensor new_exp_avg_sq = torch::zeros(
+              {target_hidden_dim, target_input_dim},
+              src_adam_state->exp_avg_sq().options().device(device));
+          new_exp_avg_sq.slice(1, 0, copy_cols).copy_(src_adam_state->exp_avg_sq().slice(1, 0, copy_cols));
+          new_state->exp_avg_sq(new_exp_avg_sq);
+        }
+        if (src_adam_state->max_exp_avg_sq().defined()) {
+          torch::Tensor new_max = torch::zeros(
+              {target_hidden_dim, target_input_dim},
+              src_adam_state->max_exp_avg_sq().options().device(device));
+          new_max.slice(1, 0, copy_cols).copy_(src_adam_state->max_exp_avg_sq().slice(1, 0, copy_cols));
+          new_state->max_exp_avg_sq(new_max);
+        }
+        optimizer.state()[dst_p.unsafeGetTensorImpl()] = std::move(new_state);
+      } else {
+        if (src_adam_state) {
+          if (src_adam_state->exp_avg().defined() && src_adam_state->exp_avg().device() != device) {
+            src_adam_state->exp_avg(src_adam_state->exp_avg().to(device));
+          }
+          if (src_adam_state->exp_avg_sq().defined() && src_adam_state->exp_avg_sq().device() != device) {
+            src_adam_state->exp_avg_sq(src_adam_state->exp_avg_sq().to(device));
+          }
+          if (src_adam_state->max_exp_avg_sq().defined() && src_adam_state->max_exp_avg_sq().device() != device) {
+            src_adam_state->max_exp_avg_sq(src_adam_state->max_exp_avg_sq().to(device));
+          }
+        }
+        optimizer.state()[dst_p.unsafeGetTensorImpl()] = std::move(state_it->second);
+      }
+      ++moved;
+    }
+  }
+
+  ZeroDynamicSlotPolicyHeadMoments(optimizer, model);
+  std::cout << "[MIGRATION] Migrated scalar optimizer checkpoint into categorical-value-head optimizer: moved "
+            << moved << " parameter states, leaving cat_value_head fresh." << std::endl;
+  return true;
+}
+
 }  // namespace optimizer_migration_internal
 
 inline bool LoadOptimizerCheckpointMigrating(
@@ -786,6 +920,39 @@ inline bool LoadOptimizerCheckpointMigrating(
     return optimizer_migration_internal::TryMigrateSameGroupsAcrossInputDim(
         model, optimizer, path, device, ckpt_input_dim, target_input_dim,
         requires_width_or_block_migration);
+  }
+
+  if (groups_match && model->use_categorical_value_head_ && model->cat_value_head) {
+    auto cat_params = model->cat_value_head->parameters();
+    if (!cat_params.empty()) {
+      auto is_cat_param = [&](const torch::Tensor& p) -> bool {
+        for (const auto& cp : cat_params) {
+          if (p.is_same(cp)) return true;
+        }
+        return false;
+      };
+      bool cat_counts_match = true;
+      size_t total_removed = 0;
+      for (size_t g = 0; g < ckpt_num_groups; ++g) {
+        size_t non_cat = 0;
+        for (const auto& p : optimizer.param_groups()[g].params()) {
+          if (is_cat_param(p)) {
+            ++total_removed;
+          } else {
+            ++non_cat;
+          }
+        }
+        if (static_cast<int64_t>(non_cat) != group_param_counts[g]) {
+          cat_counts_match = false;
+          break;
+        }
+      }
+      if (cat_counts_match && total_removed == cat_params.size()) {
+        return optimizer_migration_internal::TryMigrateMissingCatValueHead(
+            model, optimizer, path, device, lr, ckpt_input_dim, target_input_dim,
+            requires_width_or_block_migration);
+      }
+    }
   }
 
   const int dst_num_blocks = static_cast<int>(model->res_blocks.size());

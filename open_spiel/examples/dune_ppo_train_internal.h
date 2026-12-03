@@ -448,7 +448,24 @@ std::string ComputeCurrentPrePrecisionConfigFingerprint();
 std::string ComputeConfigFingerprint();
 std::string GetSearchLabelFingerprint(const std::string& search_label_dir);
 
+extern std::string g_categorical_value_transition_source_fingerprint;
+extern int64_t g_categorical_value_transition_source_update;
+extern std::string g_entropy_transition_source_fingerprint;
+extern int64_t g_entropy_transition_source_update;
+
+void LoadModelCheckpointWithCategoricalSupport(
+    std::shared_ptr<SharedDunePolicyValueNetImpl> model,
+    const std::string& path,
+    torch::Device device,
+    bool allow_transition,
+    double init_sigma,
+    bool allow_skip_semantic_scorer = false);
+
 // --- Transitions (dune_ppo_train_transitions.cc) ---
+std::string ValidateAndComputeCategoricalValueTransitionFingerprint(
+    const std::string& manifest_path, const std::string& current_config_fingerprint);
+std::string ValidateAndComputeEntropyTransitionFingerprint(
+    const std::string& manifest_path, const std::string& current_config_fingerprint);
 std::string ValidateAndComputeRewardTransitionFingerprint(
     const std::string& manifest_path, const std::string& current_config_fingerprint);
 std::string ValidateAndComputeGaeTransitionFingerprint(

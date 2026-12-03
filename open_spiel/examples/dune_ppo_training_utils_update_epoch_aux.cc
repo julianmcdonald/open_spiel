@@ -354,29 +354,38 @@ void RunMicrobatchPpoForwardBackward(
             outputs.logits, device);
       }
 
-      torch::Tensor new_values = outputs.values.squeeze(1);
       torch::Tensor sub_val_loss;
-      if (ctx.clip_value_loss) {
-        acc_val_clip_frac +=
-            ((new_values - sub_old_vals).abs() > ctx.clip_epsilon)
-                .to(torch::kFloat32)
-                .sum()
-                .detach() /
-            static_cast<float>(mb.mb_len);
-        torch::Tensor value_loss_unclipped =
-            (new_values - sub_returns).pow(2);
-        torch::Tensor value_clipped =
-            sub_old_vals +
-            (new_values - sub_old_vals).clamp(-ctx.clip_epsilon, ctx.clip_epsilon);
-        torch::Tensor value_loss_clipped =
-            (value_clipped - sub_returns).pow(2);
-        sub_val_loss =
-            0.5f * torch::max(value_loss_unclipped, value_loss_clipped).sum() /
-            static_cast<float>(mb.mb_len);
+      if (model->use_categorical_value_head_ &&
+          outputs.cat_value_logits.defined()) {
+        torch::Tensor ce_per_row = hl_gauss::ComputeHlGaussCrossEntropyLoss(
+            outputs.cat_value_logits, sub_returns, model->cat_value_bins_,
+            model->cat_value_min_, model->cat_value_max_,
+            ctx.categorical_value_sigma_ratio);
+        sub_val_loss = ce_per_row.sum() / static_cast<float>(mb.mb_len);
       } else {
-        sub_val_loss =
-            0.5f * (new_values - sub_returns).pow(2).sum() /
-            static_cast<float>(mb.mb_len);
+        torch::Tensor new_values = outputs.values.squeeze(1);
+        if (ctx.clip_value_loss) {
+          acc_val_clip_frac +=
+              ((new_values - sub_old_vals).abs() > ctx.clip_epsilon)
+                  .to(torch::kFloat32)
+                  .sum()
+                  .detach() /
+              static_cast<float>(mb.mb_len);
+          torch::Tensor value_loss_unclipped =
+              (new_values - sub_returns).pow(2);
+          torch::Tensor value_clipped =
+              sub_old_vals +
+              (new_values - sub_old_vals).clamp(-ctx.clip_epsilon, ctx.clip_epsilon);
+          torch::Tensor value_loss_clipped =
+              (value_clipped - sub_returns).pow(2);
+          sub_val_loss =
+              0.5f * torch::max(value_loss_unclipped, value_loss_clipped).sum() /
+              static_cast<float>(mb.mb_len);
+        } else {
+          sub_val_loss =
+              0.5f * (new_values - sub_returns).pow(2).sum() /
+              static_cast<float>(mb.mb_len);
+        }
       }
       acc_val_loss += sub_val_loss.detach().to(torch::kFloat32);
 

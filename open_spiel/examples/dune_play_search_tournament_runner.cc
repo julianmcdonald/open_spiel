@@ -51,6 +51,11 @@ CompoundSearchDecisionResult SearchDecision(
     double max_time_ms = -1.0) {
   const int eff_rollouts =
       (effective_rollouts_override > 0) ? effective_rollouts_override : o.rollouts;
+  SHStage2Config sh_s2_cfg;
+  sh_s2_cfg.enable_three_arm_stage2 = o.enable_three_arm_stage2;
+  sh_s2_cfg.three_arm_max_s1_gap = o.three_arm_max_s1_gap;
+  sh_s2_cfg.three_arm_prune_se = o.three_arm_prune_se;
+  sh_s2_cfg.stage2_early_stop_min_worlds = o.stage2_early_stop_min_worlds;
   if (o.mode == Mode::kShSuperhuman) {
     return SuccessiveHalvingRolloutSearchDecision(
         state, seat, tree, evaluators, eff_rollouts, kOverrideMargin, seed,
@@ -60,7 +65,11 @@ CompoundSearchDecisionResult SearchDecision(
         /*full_clock_stage2=*/(max_time_ms > 0.0),
         o.prior_log_ratio_weight, o.stage1_high_conf_prior_skip,
         /*precomputed_raw_prior=*/nullptr, o.all_buy_candidates,
-        o.win_speed_tiebreak_eps, o.ceiling_aware_margin);
+        o.win_speed_tiebreak_eps, o.ceiling_aware_margin,
+        /*macro_cfg=*/{}, /*forced_include_action=*/kInvalidAction,
+        /*prior_eval_override=*/nullptr, /*ply2_cfg=*/nullptr,
+        /*belief_cfg=*/nullptr, /*rescue_optional_abilities=*/false,
+        sh_s2_cfg);
   }
   if (o.mode == Mode::kShAdaptive || o.mode == Mode::kShAdaptiveLeader ||
       o.mode == Mode::kFullShAdaptiveLeader) {
@@ -71,7 +80,11 @@ CompoundSearchDecisionResult SearchDecision(
         /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
         o.prior_log_ratio_weight, o.stage1_high_conf_prior_skip,
         /*precomputed_raw_prior=*/nullptr, o.all_buy_candidates,
-        o.win_speed_tiebreak_eps, o.ceiling_aware_margin);
+        o.win_speed_tiebreak_eps, o.ceiling_aware_margin,
+        /*macro_cfg=*/{}, /*forced_include_action=*/kInvalidAction,
+        /*prior_eval_override=*/nullptr, /*ply2_cfg=*/nullptr,
+        /*belief_cfg=*/nullptr, /*rescue_optional_abilities=*/false,
+        sh_s2_cfg);
   }
   if (o.mode == Mode::kAdaptive || o.mode == Mode::kAdaptiveLeader) {
     return AdaptiveRolloutSearchDecision(
@@ -428,6 +441,16 @@ json::Object BaseRecord(const Options& o, const std::string& kind) {
           {"leader_rollouts", o.leader_rollouts}};
   if (o.kl_policy_tau > 0.0) rec["kl_policy_tau"] = o.kl_policy_tau;
   if (o.game_clock_ms > 0.0) rec["game_clock_ms"] = o.game_clock_ms;
+  if (o.enable_fp8_trunk) rec["enable_fp8_trunk"] = o.enable_fp8_trunk;
+  if (o.enable_fast_greedy) rec["enable_fast_greedy"] = o.enable_fast_greedy;
+  if (o.enable_three_arm_stage2) {
+    rec["enable_three_arm_stage2"] = o.enable_three_arm_stage2;
+    rec["three_arm_max_s1_gap"] = o.three_arm_max_s1_gap;
+    rec["three_arm_prune_se"] = o.three_arm_prune_se;
+  }
+  if (o.stage2_early_stop_min_worlds != 320) {
+    rec["stage2_early_stop_min_worlds"] = o.stage2_early_stop_min_worlds;
+  }
   return rec;
 }
 

@@ -81,6 +81,30 @@ struct PpoTransition {
   int round = 0;
 };
 
+inline void ApplyBackwardGaeStep(
+    PpoTransition* t,
+    float reward,
+    double gamma,
+    double gae_lambda,
+    bool two_timescale_gae,
+    bool decoupled_critic_mc_target,
+    float* last_value,
+    float* last_gae,
+    int* last_round) {
+  const double eff_lambda =
+      (two_timescale_gae && (*last_round < 0 || t->round == *last_round))
+          ? 1.0
+          : gae_lambda;
+  const float delta = reward + static_cast<float>(gamma) * (*last_value) - t->value;
+  const float advantage = delta + static_cast<float>(gamma * eff_lambda) * (*last_gae);
+  t->advantage = advantage;
+  t->gae_advantage = advantage;
+  t->return_value = decoupled_critic_mc_target ? t->mc_return : (advantage + t->value);
+  *last_value = t->value;
+  *last_gae = advantage;
+  *last_round = t->round;
+}
+
 inline bool IsAcquisitionAction(Action a) {
   if (a >= dune_imperium::kActionBuyImperiumRow0 && a < dune_imperium::kActionBuyImperiumRow0 + 8) return true;
   if (a >= dune_imperium::kActionBuyHelenaReserve0 && a < dune_imperium::kActionBuyHelenaReserve0 + 8) return true;
@@ -90,6 +114,27 @@ inline bool IsAcquisitionAction(Action a) {
   if (a >= dune_imperium::kActionTleilaxuAcquire0 && a < dune_imperium::kActionTleilaxuAcquireSkip) return true;
   if (a >= dune_imperium::kActionTechAcquireWithSolari0 && a < dune_imperium::kActionTechAcquireWithSolariSkip) return true;
   return false;
+}
+
+inline bool IsPurchaseSkipAction(Action a) {
+  return a == dune_imperium::kActionEndTurn ||
+         a == dune_imperium::kActionTechAcquireSkip ||
+         a == dune_imperium::kActionTleilaxuAcquireSkip ||
+         a == dune_imperium::kActionTechAcquireWithSolariSkip;
+}
+
+inline std::vector<Action> BuildPurchaseExplorationCandidates(
+    const std::vector<Action>& legal_actions) {
+  std::vector<Action> candidates;
+  for (Action a : legal_actions) {
+    if (IsAcquisitionAction(a)) candidates.push_back(a);
+  }
+  if (candidates.empty()) return {};
+  for (Action a : legal_actions) {
+    if (IsPurchaseSkipAction(a)) candidates.push_back(a);
+  }
+  if (candidates.size() < 2) return {};
+  return candidates;
 }
 
 DuneDecisionRole ClassifyTransitionDecisionRole(const PpoTransition& t);

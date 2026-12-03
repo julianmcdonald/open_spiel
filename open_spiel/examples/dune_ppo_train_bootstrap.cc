@@ -44,10 +44,14 @@ void RunBootstrapInit(PpoTrainRunContext& ctx) {
   }
 
   try {
-    LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+    const bool allow_cat_trans = absl::GetFlag(FLAGS_allow_categorical_value_transition);
+    const double cat_init_sigma = absl::GetFlag(FLAGS_categorical_value_init_sigma);
+    LoadModelCheckpointWithCategoricalSupport(
+        ctx.training_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
     ctx.training_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
     if (ctx.anchor_model) {
-      LoadModelCheckpoint(ctx.anchor_model, model_path, ctx.device);
+      LoadModelCheckpointWithCategoricalSupport(
+          ctx.anchor_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
       ctx.anchor_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
       ctx.anchor_model->eval();
       for (auto& p : ctx.anchor_model->parameters()) {
@@ -165,6 +169,15 @@ void RunBootstrapInit(PpoTrainRunContext& ctx) {
     }
   }
   manifest_obj["enable_zone_encoder"] = ctx.training_model->enable_zone_encoder_;
+  if (ctx.training_model->use_categorical_value_head_ &&
+      ctx.training_model->cat_value_bins_ > 0) {
+    manifest_obj["categorical_value_bins"] =
+        static_cast<int64_t>(ctx.training_model->cat_value_bins_);
+    manifest_obj["categorical_value_min"] = ctx.training_model->cat_value_min_;
+    manifest_obj["categorical_value_max"] = ctx.training_model->cat_value_max_;
+    manifest_obj["categorical_value_sigma_ratio"] =
+        absl::GetFlag(FLAGS_categorical_value_sigma_ratio);
+  }
   manifest_obj["legacy_migration_provenance"] = "Synthesized via init_mode=bootstrap";
   manifest_obj["random_leader_draft"] = absl::GetFlag(FLAGS_random_leader_draft);
 
@@ -421,10 +434,14 @@ void RunStudyInit(PpoTrainRunContext& ctx) {
   if (!std::filesystem::exists(model_path)) {
     SpielFatalError("Model file not found for study: " + model_path);
   }
-  LoadModelCheckpoint(ctx.training_model, model_path, ctx.device);
+  const bool allow_cat_trans = absl::GetFlag(FLAGS_allow_categorical_value_transition);
+  const double cat_init_sigma = absl::GetFlag(FLAGS_categorical_value_init_sigma);
+  LoadModelCheckpointWithCategoricalSupport(
+      ctx.training_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
   ctx.training_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
   if (ctx.anchor_model) {
-    LoadModelCheckpoint(ctx.anchor_model, model_path, ctx.device);
+    LoadModelCheckpointWithCategoricalSupport(
+        ctx.anchor_model, model_path, ctx.device, allow_cat_trans, cat_init_sigma);
     ctx.anchor_model->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
     ctx.anchor_model->eval();
     for (auto& p : ctx.anchor_model->parameters()) p.set_requires_grad(false);
@@ -436,7 +453,8 @@ void RunStudyInit(PpoTrainRunContext& ctx) {
     if (!std::filesystem::exists(critic_path)) {
       SpielFatalError("Critic file not found for study: " + critic_path);
     }
-    LoadModelCheckpoint(ctx.training_critic, critic_path, ctx.device);
+    LoadModelCheckpointWithCategoricalSupport(
+        ctx.training_critic, critic_path, ctx.device, allow_cat_trans, cat_init_sigma);
     ctx.training_critic->deck_pool_semantics_ = ctx.resolved_target_deck_pool_semantics;
 
     for (auto& item : ctx.training_model->named_parameters()) {

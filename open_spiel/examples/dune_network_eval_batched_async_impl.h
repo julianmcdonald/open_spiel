@@ -366,6 +366,22 @@ inline void BatchedEvaluator::RunnerAsync() {
         if (HandleBudgetRejection(batch)) {
             continue;
         }
+        {
+            const uint64_t target_graph_gen = graph_generation_.load(std::memory_order_acquire);
+            if (local_graph_gen != target_graph_gen) {
+                if (pending_slot >= 0) {
+                    finish_slot(slots[pending_slot]);
+                    pending_slot = -1;
+                }
+                for (AsyncBatchSlot& s : slots) {
+                    if (s.stream) s.stream->synchronize();
+                    s.captured_graphs.clear();
+                    s.graph_pool = at::cuda::graph_pool_handle();
+                    s.captured_graphs.resize(target_batch_size_ + 1);
+                }
+                local_graph_gen = target_graph_gen;
+            }
+        }
         const int slot_index = next_slot;
         AsyncBatchSlot& slot = slots[slot_index];
         if (slot.pending) finish_slot(slot);

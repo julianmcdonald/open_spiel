@@ -1,6 +1,7 @@
 #include "open_spiel/examples/dune_wide_rollout_search.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -10,8 +11,12 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include <ATen/Parallel.h>
 
+#include "open_spiel/examples/dune_ftt_network.h"
+#include "open_spiel/examples/dune_ftt_search_evaluator.h"
 #include "open_spiel/examples/dune_network.h"
 #include "open_spiel/examples/dune_search_session.h"
 #include "open_spiel/examples/dune_search_session_internal.h"
@@ -2590,6 +2595,9 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
     // q_raw = 2.15, q_cand = 2.25 -> diff = +0.10 (< 0.15 raw margin, > 0.045 ceiling-aware margin)
     std::vector<double> endgame_diffs(24, 0.10);
 
+    SHStage2Config raw_margin_15_cfg;
+    raw_margin_15_cfg.min_override_margin = 0.15;
+
     DeterministicWorldTableState s_locked(
         game, actions, /*challenger_action=*/11, /*base_raw_return=*/2.15,
         endgame_diffs);
@@ -2602,7 +2610,10 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
         /*full_clock_stage2=*/false, /*prior_log_ratio_weight=*/0.0,
         /*stage1_high_conf_prior_skip=*/0.0, /*precomputed_raw_prior=*/nullptr,
         /*all_buy_candidates=*/false, /*win_speed_tiebreak_eps=*/0.0,
-        /*ceiling_aware_margin=*/false);
+        /*ceiling_aware_margin=*/false, /*macro_cfg=*/{},
+        /*forced_include_action=*/kInvalidAction, /*prior_eval_override=*/nullptr,
+        /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr,
+        /*rescue_optional_abilities=*/false, raw_margin_15_cfg);
     SPIEL_CHECK_FALSE(res_locked.overridden);
 
     DeterministicWorldTableState s_unlocked(
@@ -2611,7 +2622,16 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
     const auto res_unlocked = SuccessiveHalvingRolloutSearchDecision(
         s_unlocked, /*search_player=*/0, /*turn_tree=*/nullptr, evaluators,
         /*reference_rollouts_per_action=*/8, /*min_override_margin=*/0.15,
-        /*decision_seed=*/42);
+        /*decision_seed=*/42, SearchRolloutCrnMode::kSequential,
+        /*unbiased_stage2_gate=*/false, /*max_time_ms=*/-1.0, /*fixed_top_k=*/0,
+        /*max_inflight_worlds=*/32, /*use_bounded_pool_when_unclocked=*/false,
+        /*full_clock_stage2=*/false, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.0, /*precomputed_raw_prior=*/nullptr,
+        /*all_buy_candidates=*/false, /*win_speed_tiebreak_eps=*/0.0,
+        /*ceiling_aware_margin=*/true, /*macro_cfg=*/{},
+        /*forced_include_action=*/kInvalidAction, /*prior_eval_override=*/nullptr,
+        /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr,
+        /*rescue_optional_abilities=*/false, raw_margin_15_cfg);
     SPIEL_CHECK_TRUE(res_unlocked.overridden);
     SPIEL_CHECK_EQ(res_unlocked.action, 11);
   }
@@ -2623,6 +2643,8 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
     // Stage 1 (0..5) has +1.00 fluke; Stage 2 (6..11) has +0.05 (< 0.15 margin).
     std::vector<double> stage1_fluke(12, 0.05);
     for (int i = 0; i < 6; ++i) stage1_fluke[i] = 1.00;
+    SHStage2Config margin_15_cfg;
+    margin_15_cfg.min_override_margin = 0.15;
 
     DeterministicWorldTableState s_pooled(
         game, actions, /*challenger_action=*/11, /*base_raw_return=*/0.20,
@@ -2631,7 +2653,15 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
         s_pooled, /*search_player=*/0, /*turn_tree=*/nullptr, evaluators,
         /*reference_rollouts_per_action=*/8, /*min_override_margin=*/0.15,
         /*decision_seed=*/42, SearchRolloutCrnMode::kSequential,
-        /*unbiased_stage2_gate=*/false);
+        /*unbiased_stage2_gate=*/false, /*max_time_ms=*/-1.0, /*fixed_top_k=*/0,
+        /*max_inflight_worlds=*/32, /*use_bounded_pool_when_unclocked=*/false,
+        /*full_clock_stage2=*/false, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.0, /*precomputed_raw_prior=*/nullptr,
+        /*all_buy_candidates=*/false, /*win_speed_tiebreak_eps=*/0.0,
+        /*ceiling_aware_margin=*/true, /*macro_cfg=*/{},
+        /*forced_include_action=*/kInvalidAction, /*prior_eval_override=*/nullptr,
+        /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr,
+        /*rescue_optional_abilities=*/false, margin_15_cfg);
     SPIEL_CHECK_TRUE(res_pooled.overridden);
 
     DeterministicWorldTableState s_unbiased(
@@ -2641,7 +2671,15 @@ void WideRolloutAndSessionFixesTest(const std::shared_ptr<const Game>& game) {
         s_unbiased, /*search_player=*/0, /*turn_tree=*/nullptr, evaluators,
         /*reference_rollouts_per_action=*/8, /*min_override_margin=*/0.15,
         /*decision_seed=*/42, SearchRolloutCrnMode::kSequential,
-        /*unbiased_stage2_gate=*/true);
+        /*unbiased_stage2_gate=*/true, /*max_time_ms=*/-1.0, /*fixed_top_k=*/0,
+        /*max_inflight_worlds=*/32, /*use_bounded_pool_when_unclocked=*/false,
+        /*full_clock_stage2=*/false, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.0, /*precomputed_raw_prior=*/nullptr,
+        /*all_buy_candidates=*/false, /*win_speed_tiebreak_eps=*/0.0,
+        /*ceiling_aware_margin=*/true, /*macro_cfg=*/{},
+        /*forced_include_action=*/kInvalidAction, /*prior_eval_override=*/nullptr,
+        /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr,
+        /*rescue_optional_abilities=*/false, margin_15_cfg);
     SPIEL_CHECK_FALSE(res_unbiased.overridden);
     SPIEL_CHECK_EQ(res_unbiased.action, 10);
 
@@ -3374,6 +3412,1019 @@ void Cuda32bPriorAndWaveFloorTest(const std::shared_ptr<const Game>& game) {
   }
 }
 
+class MultiActionWorldTableState : public State {
+ public:
+  MultiActionWorldTableState(
+      std::shared_ptr<const Game> game,
+      std::vector<Action> actions,
+      std::vector<std::vector<double>> per_action_returns,
+      int sleep_ms_per_rollout = 0)
+      : State(game),
+        actions_(std::move(actions)),
+        per_action_returns_(std::move(per_action_returns)),
+        sleep_ms_per_rollout_(sleep_ms_per_rollout),
+        counters_(std::make_shared<std::array<std::atomic<int>, 2048>>()) {
+    for (auto& c : *counters_) c.store(0, std::memory_order_relaxed);
+  }
+
+  Player CurrentPlayer() const override {
+    return phase_ >= 1 ? kTerminalPlayerId : 0;
+  }
+  std::vector<Action> LegalActions() const override {
+    return phase_ == 0 ? actions_ : std::vector<Action>{};
+  }
+  std::string ActionToString(Player, Action action) const override {
+    return std::to_string(action);
+  }
+  std::string ToString() const override { return "MultiActionWorldTableState"; }
+  bool IsTerminal() const override { return phase_ >= 1; }
+  std::vector<double> Returns() const override {
+    double u = 0.0;
+    for (size_t i = 0; i < actions_.size(); ++i) {
+      if (actions_[i] == selected_ && i < per_action_returns_.size() &&
+          !per_action_returns_[i].empty()) {
+        const size_t idx =
+            static_cast<size_t>(std::max(0, world_idx_)) % per_action_returns_[i].size();
+        u = per_action_returns_[i][idx];
+        break;
+      }
+    }
+    return {u, -u, 0.0, 0.0};
+  }
+  std::unique_ptr<State> Clone() const override {
+    return std::make_unique<MultiActionWorldTableState>(*this);
+  }
+
+ protected:
+  void DoApplyAction(Action action) override {
+    if (phase_ == 0) {
+      if (sleep_ms_per_rollout_ > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms_per_rollout_));
+      }
+      selected_ = action;
+      if (action >= 0 && action < 2048) {
+        world_idx_ = (*counters_)[action].fetch_add(1, std::memory_order_relaxed);
+      }
+      phase_ = 1;
+    }
+  }
+
+ private:
+  std::vector<Action> actions_;
+  std::vector<std::vector<double>> per_action_returns_;
+  int sleep_ms_per_rollout_ = 0;
+  std::shared_ptr<std::array<std::atomic<int>, 2048>> counters_;
+  int phase_ = 0;
+  Action selected_ = kInvalidAction;
+  int world_idx_ = 0;
+};
+
+void Stage2ThreeArmAndPlumbingTest(const std::shared_ptr<const Game>& game) {
+  const std::vector<std::shared_ptr<BatchedNNEvaluator>> evaluators = {
+      std::make_shared<FixedPriorEvaluator>()};
+
+  // 1. Default SHStage2Config matches legacy 2-arm Stage 2 bit-for-bit.
+  {
+    const std::vector<Action> actions = {10, 11, 12};
+    // ref=32, K=3 -> total=96, stage1=48 (r_stage1=16), stage2=48 (r_stage2=24).
+    std::vector<std::vector<double>> table(3, std::vector<double>(48, 0.0));
+    for (int r = 0; r < 16; ++r) {
+      table[1][r] = 0.25;
+      table[2][r] = 0.22;
+    }
+    for (int r = 16; r < 48; ++r) {
+      table[1][r] = 0.02;
+      table[2][r] = 0.60;
+    }
+
+    MultiActionWorldTableState s_legacy(game, actions, table);
+    TurnSearchTree tree_legacy;
+    const auto res_legacy = SuccessiveHalvingRolloutSearchDecision(
+        s_legacy, 0, &tree_legacy, evaluators,
+        /*reference_rollouts_per_action=*/32, /*min_override_margin=*/0.15,
+        /*decision_seed=*/101ULL, SearchRolloutCrnMode::kSequential,
+        /*unbiased_stage2_gate=*/true);
+
+    MultiActionWorldTableState s_default_cfg(game, actions, table);
+    TurnSearchTree tree_default_cfg;
+    const SHStage2Config default_cfg{};
+    const auto res_default_cfg = SuccessiveHalvingRolloutSearchDecision(
+        s_default_cfg, 0, &tree_default_cfg, evaluators,
+        /*reference_rollouts_per_action=*/32, /*min_override_margin=*/0.15,
+        /*decision_seed=*/101ULL, SearchRolloutCrnMode::kSequential,
+        /*unbiased_stage2_gate=*/true, /*max_time_ms=*/-1.0, /*fixed_top_k=*/0,
+        /*max_inflight_worlds=*/32, /*use_bounded_pool_when_unclocked=*/false,
+        /*full_clock_stage2=*/false, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.0, /*precomputed_raw_prior=*/nullptr,
+        /*all_buy_candidates=*/false, /*win_speed_tiebreak_eps=*/0.0,
+        /*ceiling_aware_margin=*/true, /*macro_cfg=*/{},
+        /*forced_include_action=*/kInvalidAction, /*prior_eval_override=*/nullptr,
+        /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr,
+        /*rescue_optional_abilities=*/false, default_cfg);
+
+    CheckSameResult(res_legacy, res_default_cfg);
+    CheckSameTree(*tree_legacy.current_node(), *tree_default_cfg.current_node());
+    SPIEL_CHECK_FALSE(res_legacy.overridden);
+    SPIEL_CHECK_EQ(res_legacy.action, 10);
+  }
+
+  // 2. Conditional 3-arm Stage 2 activates when #2 is within three_arm_max_s1_gap
+  //    and recovers true best challenger when Stage 1 mis-ranks #1 and #2.
+  {
+    const std::vector<Action> actions = {10, 11, 12};
+    // ref=32 -> total=96, s1=48 (r_stage1=16), s2=48.
+    std::vector<std::vector<double>> table(3, std::vector<double>(64, 0.0));
+    for (int r = 0; r < 16; ++r) {
+      table[1][r] = 0.30;
+      table[2][r] = 0.26;  // Stage-1 gap = 0.04
+    }
+    for (int r = 16; r < 64; ++r) {
+      table[1][r] = 0.02;
+      table[2][r] = 0.60;  // True Stage-2 winner
+    }
+
+    // Legacy 2-arm drops action 12 and fails Stage-2 confirmation on 11.
+    MultiActionWorldTableState s_2arm(game, actions, table);
+    const auto res_2arm = SuccessiveHalvingRolloutSearchDecision(
+        s_2arm, 0, nullptr, evaluators, 32, 0.15, 202ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true);
+    SPIEL_CHECK_FALSE(res_2arm.overridden);
+    SPIEL_CHECK_EQ(res_2arm.action, 10);
+
+    // Gap too tight (0.02 < 0.04) -> stays 2-arm, does not recover 12.
+    SHStage2Config tight_gap_cfg;
+    tight_gap_cfg.enable_three_arm_stage2 = true;
+    tight_gap_cfg.three_arm_max_s1_gap = 0.02;
+    MultiActionWorldTableState s_tight(game, actions, table);
+    const auto res_tight = SuccessiveHalvingRolloutSearchDecision(
+        s_tight, 0, nullptr, evaluators, 32, 0.15, 202ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        -1.0, 0, 32, false, false, 0.0, 0.0, nullptr, false, 0.0, true, {},
+        kInvalidAction, nullptr, nullptr, nullptr, false, tight_gap_cfg);
+    SPIEL_CHECK_FALSE(res_tight.overridden);
+    SPIEL_CHECK_EQ(res_tight.action, 10);
+    SPIEL_CHECK_EQ(res_tight.candidate_rollout_utilities[2].second.size(), 16u);
+
+    // Gap allows 3-arm (0.08 >= 0.04) -> recovers action 12.
+    SHStage2Config three_arm_cfg;
+    three_arm_cfg.enable_three_arm_stage2 = true;
+    three_arm_cfg.three_arm_max_s1_gap = 0.08;
+    three_arm_cfg.three_arm_min_prune_worlds = 8;
+    three_arm_cfg.three_arm_prune_se = 1.5;
+    MultiActionWorldTableState s_3arm(game, actions, table);
+    const auto res_3arm = SuccessiveHalvingRolloutSearchDecision(
+        s_3arm, 0, nullptr, evaluators, 32, 0.15, 202ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        -1.0, 0, 32, false, false, 0.0, 0.0, nullptr, false, 0.0, true, {},
+        kInvalidAction, nullptr, nullptr, nullptr, false, three_arm_cfg);
+    SPIEL_CHECK_TRUE(res_3arm.overridden);
+    SPIEL_CHECK_EQ(res_3arm.action, 12);
+  }
+
+  // 3. Mid-Stage-2 paired pruning drops clearly inferior 3rd arm after
+  //    three_arm_min_prune_worlds and preserves accurate candidate_utilities.
+  {
+    const std::vector<Action> actions = {10, 11, 12};
+    // ref=48 -> total=144, s1=72 (r_stage1=24), s2=72.
+    // r_prune=8 -> 3*8=24 rollouts, remaining 48/2=24 worlds for finalists {10, 12}.
+    std::vector<std::vector<double>> table(3, std::vector<double>(80, 0.0));
+    for (int r = 0; r < 24; ++r) {
+      table[1][r] = 0.35;
+      table[2][r] = 0.30;  // gap = 0.05 <= 0.10
+    }
+    for (int r = 24; r < 80; ++r) {
+      table[1][r] = 0.01;
+      table[2][r] = 0.80;
+    }
+
+    SHStage2Config prune_cfg;
+    prune_cfg.enable_three_arm_stage2 = true;
+    prune_cfg.three_arm_max_s1_gap = 0.10;
+    prune_cfg.three_arm_min_prune_worlds = 8;
+    prune_cfg.three_arm_prune_se = 1.5;
+
+    MultiActionWorldTableState s_prune(game, actions, table);
+    const auto res_prune = SuccessiveHalvingRolloutSearchDecision(
+        s_prune, 0, nullptr, evaluators, 48, 0.15, 303ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        -1.0, 0, 32, false, false, 0.0, 0.0, nullptr, false, 0.0, true, {},
+        kInvalidAction, nullptr, nullptr, nullptr, false, prune_cfg);
+    SPIEL_CHECK_TRUE(res_prune.overridden);
+    SPIEL_CHECK_EQ(res_prune.action, 12);
+    SPIEL_CHECK_EQ(res_prune.candidate_rollout_utilities[0].second.size(), 56u);
+    SPIEL_CHECK_EQ(res_prune.candidate_rollout_utilities[1].second.size(), 32u);
+    SPIEL_CHECK_EQ(res_prune.candidate_rollout_utilities[2].second.size(), 56u);
+    SPIEL_CHECK_LT(res_prune.candidate_rollout_utilities[1].second.size(),
+                   res_prune.candidate_rollout_utilities[2].second.size());
+    for (size_t i = 0; i < 3; ++i) {
+      double sum = 0.0;
+      for (double v : res_prune.candidate_rollout_utilities[i].second) sum += v;
+      const double expected_mean =
+          sum / static_cast<double>(res_prune.candidate_rollout_utilities[i].second.size());
+      SPIEL_CHECK_FLOAT_NEAR(res_prune.candidate_utilities[i].second, expected_mean, 1e-9);
+    }
+  }
+
+  // 4. stage2_early_stop_min_worlds triggers Stage-2 early stop when lowered.
+  {
+    const std::vector<Action> actions = {10, 11};
+    std::vector<std::vector<double>> table(2, std::vector<double>(256, 0.0));
+    for (int r = 0; r < 256; ++r) {
+      table[1][r] = 1.0;
+    }
+
+    SHStage2Config early_cfg;
+    early_cfg.stage2_early_stop_min_worlds = 8;
+    MultiActionWorldTableState s_fast(game, actions, table, /*sleep_ms_per_rollout=*/25);
+    const auto res_fast = SuccessiveHalvingRolloutSearchDecision(
+        s_fast, 0, nullptr, evaluators, /*reference_rollouts_per_action=*/2,
+        /*min_override_margin=*/0.15, /*decision_seed=*/404ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/1100.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/1,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/true,
+        0.0, 0.0, nullptr, false, 0.0, true, {}, kInvalidAction, nullptr,
+        nullptr, nullptr, false, early_cfg);
+
+    SHStage2Config default_early_cfg;
+    default_early_cfg.stage2_early_stop_min_worlds = 320;
+    MultiActionWorldTableState s_slow(game, actions, table, /*sleep_ms_per_rollout=*/25);
+    const auto res_slow = SuccessiveHalvingRolloutSearchDecision(
+        s_slow, 0, nullptr, evaluators, /*reference_rollouts_per_action=*/2,
+        /*min_override_margin=*/0.15, /*decision_seed=*/404ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/1100.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/1,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/true,
+        0.0, 0.0, nullptr, false, 0.0, true, {}, kInvalidAction, nullptr,
+        nullptr, nullptr, false, default_early_cfg);
+
+    SPIEL_CHECK_TRUE(res_fast.overridden);
+    SPIEL_CHECK_EQ(res_fast.action, 11);
+    SPIEL_CHECK_GE(res_fast.stage2_kept_worlds, 8);
+    SPIEL_CHECK_LT(res_fast.stage2_kept_worlds, res_slow.stage2_kept_worlds);
+  }
+
+  // 5. DuneSearchSessionConfig defaults, FP8 0.72 prior scaling (24b/32b), and
+  //    DuneAdaptiveRolloutSession ApplySessionConfig/GetSessionConfig round-trip.
+  {
+    const auto sh_def = DuneSearchSessionConfig::Superhuman();
+    SPIEL_CHECK_FALSE(sh_def.enable_fp8_trunk);
+    SPIEL_CHECK_FALSE(sh_def.enable_fast_greedy);
+    SPIEL_CHECK_FALSE(sh_def.enable_three_arm_stage2);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.three_arm_max_s1_gap, 0.08, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.three_arm_prune_se, 1.5, 1e-9);
+    SPIEL_CHECK_EQ(sh_def.stage2_early_stop_min_worlds, 320);
+
+    std::array<double, 12> ms16_fp8{};
+    double ema16_fp8 = 0.0;
+    bool init16_fp8 = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ms16_fp8, ema16_fp8, 16, init16_fp8, /*enable_fp8_trunk=*/true);
+    SPIEL_CHECK_FLOAT_NEAR(ema16_fp8, 4.0, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(ms16_fp8[0], 8.5, 1e-9);
+
+    std::array<double, 12> ms24_fp8{};
+    double ema24_fp8 = 0.0;
+    bool init24_fp8 = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ms24_fp8, ema24_fp8, 24, init24_fp8, /*enable_fp8_trunk=*/true);
+    SPIEL_CHECK_FLOAT_NEAR(ema24_fp8, 6.0 * 0.72, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(ms24_fp8[0], 8.5 * 1.5 * 0.72, 1e-9);
+
+    std::array<double, 12> ms32_fp8{};
+    double ema32_fp8 = 0.0;
+    bool init32_fp8 = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ms32_fp8, ema32_fp8, 32, init32_fp8, /*enable_fp8_trunk=*/true);
+    SPIEL_CHECK_FLOAT_NEAR(ema32_fp8, 8.6 * 0.72, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(ms32_fp8[0], 26.5 * 0.72, 1e-9);
+
+    const auto temp_dir = std::filesystem::temp_directory_path() /
+        ("dune_stage2_3arm_session_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_dir);
+    const int previous_cpu_threads = at::get_num_threads();
+    at::set_num_threads(1);
+    try {
+      const auto checkpoint = (temp_dir / "tiny.pt").string();
+      auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+          kLegacyInformationStateSize, /*hidden_dim=*/16,
+          kNumDistinctPlayerActions, /*num_blocks=*/1);
+      {
+        torch::NoGradGuard no_grad;
+        for (auto& parameter : model->parameters()) parameter.zero_();
+      }
+      torch::save(model, checkpoint);
+      {
+        const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+        std::ofstream metadata(temp_dir / "tiny.json");
+        metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+                 << ",\"hidden_dim\":16,\"num_blocks\":1,"
+                 << "\"market_appendix_mode\":\"none\","
+                 << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+                 << "\"enable_semantic_scorer\":false}\n";
+      }
+
+      DuneAdaptiveRolloutSession session(
+          checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+          /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+          /*target_batch_size=*/16, /*seed=*/20261128ULL,
+          /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+          /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+
+      DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+      cfg.enable_fp8_trunk = true;
+      cfg.enable_fast_greedy = true;
+      cfg.enable_three_arm_stage2 = true;
+      cfg.three_arm_max_s1_gap = 0.12;
+      cfg.three_arm_prune_se = 2.0;
+      cfg.stage2_early_stop_min_worlds = 64;
+      session.ApplySessionConfig(cfg);
+
+      SPIEL_CHECK_TRUE(session.enable_fp8_trunk());
+      SPIEL_CHECK_TRUE(session.enable_fast_greedy());
+      SPIEL_CHECK_TRUE(session.enable_three_arm_stage2());
+      SPIEL_CHECK_FLOAT_NEAR(session.three_arm_max_s1_gap(), 0.12, 1e-9);
+      SPIEL_CHECK_FLOAT_NEAR(session.three_arm_prune_se(), 2.0, 1e-9);
+      SPIEL_CHECK_EQ(session.stage2_early_stop_min_worlds(), 64);
+
+      const DuneSearchSessionConfig roundtrip = session.GetSessionConfig();
+      SPIEL_CHECK_TRUE(roundtrip.enable_fp8_trunk);
+      SPIEL_CHECK_TRUE(roundtrip.enable_fast_greedy);
+      SPIEL_CHECK_TRUE(roundtrip.enable_three_arm_stage2);
+      SPIEL_CHECK_FLOAT_NEAR(roundtrip.three_arm_max_s1_gap, 0.12, 1e-9);
+      SPIEL_CHECK_FLOAT_NEAR(roundtrip.three_arm_prune_se, 2.0, 1e-9);
+      SPIEL_CHECK_EQ(roundtrip.stage2_early_stop_min_worlds, 64);
+
+      auto state = game->NewInitialState();
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      for (int steps = 0;; ++steps) {
+        SPIEL_CHECK_LT(steps, 1000);
+        if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns) break;
+        state->ApplyAction(state->IsChanceNode() ? state->ChanceOutcomes().front().first
+                                                 : state->LegalActions().front());
+      }
+      session.set_reserve_ms(0.0);
+      const auto res = session.Search(*state, 5000.0);
+      session.DiscardPendingAction();
+      SPIEL_CHECK_GT(res.simulations_completed, 0);
+    } catch (...) {
+      at::set_num_threads(previous_cpu_threads);
+      std::filesystem::remove_all(temp_dir);
+      throw;
+    }
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+  }
+}
+
+void OverrideGateThresholdConfigTest(const std::shared_ptr<const Game>& game) {
+  const std::vector<std::shared_ptr<BatchedNNEvaluator>> evaluators = {
+      std::make_shared<FixedPriorEvaluator>()};
+
+  // 1. Verify production defaults in SHStage2Config and DuneSearchSessionConfig.
+  {
+    const SHStage2Config sh_def{};
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.min_override_margin, 0.05, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.min_override_t_stat, 1.00, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.stage1_futility_stop_margin, -1e9, 1.0);
+    SPIEL_CHECK_EQ(sh_def.stage1_futility_min_worlds, 12);
+
+    const auto sess_def = DuneSearchSessionConfig::Superhuman();
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.min_override_margin, 0.05, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.min_override_t_stat, 1.00, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.stage1_futility_stop_margin, -1e9, 1.0);
+    SPIEL_CHECK_EQ(sess_def.stage1_futility_min_worlds, 12);
+  }
+
+  // 2. Stage-2 override gate sensitivity to (min_override_margin, min_override_t_stat).
+  // K=2, ref=32 -> r_stage1=24, r_stage2=24.
+  // Stage 2: 12 worlds at +0.4375 and 12 worlds at -0.21875 -> mean_d = +0.109375, t_stat ~ 1.587.
+  const std::vector<Action> actions = {10, 11};
+  std::vector<std::vector<double>> table(2, std::vector<double>(48, 0.0));
+  for (int r = 0; r < 24; ++r) {
+    table[1][r] = 0.109375;
+  }
+  for (int r = 24; r < 36; ++r) {
+    table[1][r] = 0.4375;
+  }
+  for (int r = 36; r < 48; ++r) {
+    table[1][r] = -0.21875;
+  }
+
+  auto run_gate = [&](double pos_margin, double cfg_margin, double cfg_t_stat) {
+    MultiActionWorldTableState s(game, actions, table);
+    SHStage2Config cfg;
+    cfg.min_override_margin = cfg_margin;
+    cfg.min_override_t_stat = cfg_t_stat;
+    return SuccessiveHalvingRolloutSearchDecision(
+        s, 0, nullptr, evaluators, /*reference_rollouts_per_action=*/32,
+        pos_margin, /*decision_seed=*/505ULL, SearchRolloutCrnMode::kSequential,
+        /*unbiased_stage2_gate=*/true, /*max_time_ms=*/-1.0, /*fixed_top_k=*/0,
+        /*max_inflight_worlds=*/32, /*use_bounded_pool_when_unclocked=*/false,
+        /*full_clock_stage2=*/false, 0.0, 0.0, nullptr, false, 0.0, true, {},
+        kInvalidAction, nullptr, nullptr, nullptr, false, cfg);
+  };
+
+  // Default (0.15, 1.25): margin 0.109375 < 0.15 -> NO override.
+  const auto res_default = run_gate(0.15, 0.15, 1.25);
+  SPIEL_CHECK_FALSE(res_default.overridden);
+  SPIEL_CHECK_EQ(res_default.action, 10);
+
+  // Relaxed margin (0.08) but stricter t_stat (1.75): t ~ 1.587 < 1.75 -> NO override.
+  const auto res_high_t = run_gate(0.15, 0.08, 1.75);
+  SPIEL_CHECK_FALSE(res_high_t.overridden);
+  SPIEL_CHECK_EQ(res_high_t.action, 10);
+
+  // (0.10, 1.50): both satisfied -> OVERRIDE.
+  const auto res_mid = run_gate(0.15, 0.10, 1.50);
+  SPIEL_CHECK_TRUE(res_mid.overridden);
+  SPIEL_CHECK_EQ(res_mid.action, 11);
+
+  // (0.08, 1.25) via cfg and positional margin: both satisfied -> OVERRIDE.
+  const auto res_low_cfg = run_gate(0.15, 0.08, 1.25);
+  SPIEL_CHECK_TRUE(res_low_cfg.overridden);
+  SPIEL_CHECK_EQ(res_low_cfg.action, 11);
+
+  const auto res_low_pos = run_gate(0.08, 0.15, 1.25);
+  SPIEL_CHECK_TRUE(res_low_pos.overridden);
+  SPIEL_CHECK_EQ(res_low_pos.action, 11);
+}
+
+void Stage1FutilityStopTest(const std::shared_ptr<const Game>& game) {
+  const std::vector<std::shared_ptr<BatchedNNEvaluator>> evaluators = {
+      std::make_shared<FixedPriorEvaluator>()};
+
+  // 1. On full_clock_stage2=true with max_time_ms >= 5000.0 and Stage-1 challenger
+  //    trailing raw by -0.20 (<= -0.15):
+  //    - sentinel -1e9 proceeds to Stage 2
+  //    - -0.15 with min_worlds=12 stops after Stage 1 with stage1_futility_stop
+  //    - -0.15 with min_worlds=30 (> r_stage1_done=24) proceeds to Stage 2
+  const std::vector<Action> actions = {10, 11};
+  std::vector<std::vector<double>> table(2, std::vector<double>(48, 0.0));
+  for (int r = 0; r < 48; ++r) {
+    table[1][r] = -0.20;
+  }
+
+  auto run_futility = [&](double stop_margin, int min_worlds) {
+    MultiActionWorldTableState s(game, actions, table);
+    SHStage2Config cfg;
+    cfg.stage2_early_stop_min_worlds = 8;
+    cfg.stage1_futility_stop_margin = stop_margin;
+    cfg.stage1_futility_min_worlds = min_worlds;
+    return SuccessiveHalvingRolloutSearchDecision(
+        s, 0, nullptr, evaluators, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/606ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/5500.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/8,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/true,
+        0.0, 0.0, nullptr, false, 0.0, true, {}, kInvalidAction, nullptr,
+        nullptr, nullptr, false, cfg);
+  };
+
+  const auto res_no_stop = run_futility(-1e9, 12);
+  SPIEL_CHECK_GT(res_no_stop.stage2_rollouts_executed, 0);
+  SPIEL_CHECK_NE(res_no_stop.termination_reason, "stage1_futility_stop");
+
+  const auto res_stop = run_futility(-0.15, 12);
+  SPIEL_CHECK_EQ(res_stop.termination_reason, "stage1_futility_stop");
+  SPIEL_CHECK_EQ(res_stop.stage2_rollouts_executed, 0);
+  SPIEL_CHECK_EQ(res_stop.stage2_planned_worlds, 0);
+  SPIEL_CHECK_EQ(res_stop.stage2_kept_worlds, 0);
+  SPIEL_CHECK_FLOAT_NEAR(res_stop.stage2_elapsed_ms, 0.0, 1e-9);
+  SPIEL_CHECK_FALSE(res_stop.overridden);
+  SPIEL_CHECK_EQ(res_stop.action, 10);
+
+  const auto res_min_worlds_guard = run_futility(-0.15, 30);
+  SPIEL_CHECK_GT(res_min_worlds_guard.stage2_rollouts_executed, 0);
+  SPIEL_CHECK_NE(res_min_worlds_guard.termination_reason, "stage1_futility_stop");
+
+  // 2. DuneAdaptiveRolloutSession ApplySessionConfig/GetSessionConfig & setter round-trip.
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_futility_session_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const auto checkpoint = (temp_dir / "tiny.pt").string();
+    auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+        kLegacyInformationStateSize, /*hidden_dim=*/16,
+        kNumDistinctPlayerActions, /*num_blocks=*/1);
+    {
+      torch::NoGradGuard no_grad;
+      for (auto& parameter : model->parameters()) parameter.zero_();
+    }
+    torch::save(model, checkpoint);
+    {
+      const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+      std::ofstream metadata(temp_dir / "tiny.json");
+      metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+               << ",\"hidden_dim\":16,\"num_blocks\":1,"
+               << "\"market_appendix_mode\":\"none\","
+               << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+               << "\"enable_semantic_scorer\":false}\n";
+    }
+
+    DuneAdaptiveRolloutSession session(
+        checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261129ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+
+    DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+    cfg.min_override_margin = 0.08;
+    cfg.min_override_t_stat = 1.60;
+    cfg.stage1_futility_stop_margin = -0.25;
+    cfg.stage1_futility_min_worlds = 16;
+    session.ApplySessionConfig(cfg);
+
+    SPIEL_CHECK_FLOAT_NEAR(session.min_override_margin(), 0.08, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.min_override_t_stat(), 1.60, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.stage1_futility_stop_margin(), -0.25, 1e-9);
+    SPIEL_CHECK_EQ(session.stage1_futility_min_worlds(), 16);
+
+    const DuneSearchSessionConfig roundtrip = session.GetSessionConfig();
+    SPIEL_CHECK_FLOAT_NEAR(roundtrip.min_override_margin, 0.08, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(roundtrip.min_override_t_stat, 1.60, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(roundtrip.stage1_futility_stop_margin, -0.25, 1e-9);
+    SPIEL_CHECK_EQ(roundtrip.stage1_futility_min_worlds, 16);
+
+    session.set_min_override_margin(-0.5);
+    session.set_min_override_t_stat(-1.0);
+    session.set_stage1_futility_stop_margin(-0.10);
+    session.set_stage1_futility_min_worlds(1);
+    SPIEL_CHECK_FLOAT_NEAR(session.min_override_margin(), 0.0, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.min_override_t_stat(), 0.0, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.stage1_futility_stop_margin(), -0.10, 1e-9);
+    SPIEL_CHECK_EQ(session.stage1_futility_min_worlds(), 2);
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
+void ResumablePonderCacheAndKeyParityTest(const std::shared_ptr<const Game>& game) {
+  auto state = game->NewInitialState();
+  auto* dune = static_cast<DuneImperiumState*>(state.get());
+  for (int steps = 0;; ++steps) {
+    SPIEL_CHECK_LT(steps, 1000);
+    if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns) break;
+    state->ApplyAction(state->IsChanceNode() ? state->ChanceOutcomes().front().first
+                                             : state->LegalActions().front());
+  }
+  dune->SetCurrentPlayerForTesting(0);
+  dune->SetPlayerAgentsRemainingForTesting(0, 2);
+  dune->SetPlayerTroopsInGarrisonForTesting(0, 1);
+  dune->SetPlayerHandForTesting(0, {kCardReconnaissance});
+  dune->SetPlayerDrawDeckForTesting(0, {kCardConvincingArgument, kCardDagger});
+
+  state->ApplyAction(kActionSelectAgentCard0 + kCardReconnaissance);
+  state->ApplyAction(kActionAgentSpaceArrakeen);
+  state->ApplyAction(kActionAgentRewardCardDraw);
+  SPIEL_CHECK_TRUE(state->IsChanceNode());
+  SPIEL_CHECK_EQ(dune->pending_player_draw_player(), 0);
+
+  const auto outcomes = state->ChanceOutcomes();
+  SPIEL_CHECK_GE(outcomes.size(), 2u);
+  const Action c1 = outcomes[0].first;
+  const Action c2 = outcomes[1].first;
+  SPIEL_CHECK_NE(c1, c2);
+
+  auto probe_state = state->Clone();
+  probe_state->ApplyAction(c1);
+  SPIEL_CHECK_FALSE(probe_state->IsChanceNode());
+  SPIEL_CHECK_EQ(probe_state->CurrentPlayer(), 0);
+  SPIEL_CHECK_GE(probe_state->LegalActions().size(), 2u);
+
+  auto steam_state = state->Clone();
+  steam_state->ApplyAction(c2);
+  auto* steam_d = static_cast<DuneImperiumState*>(steam_state.get());
+  {
+    auto hand = steam_d->GetPlayerHandForTesting(0);
+    auto it = std::find(hand.begin(), hand.end(), static_cast<int>(c2));
+    SPIEL_CHECK_TRUE(it != hand.end());
+    *it = static_cast<int>(c1);
+    steam_d->SetPlayerHandForTesting(0, hand);
+
+    auto deck = steam_d->GetPlayerDrawDeckForTesting(0);
+    auto dit = std::find(deck.begin(), deck.end(), static_cast<int>(c1));
+    SPIEL_CHECK_TRUE(dit != deck.end());
+    *dit = static_cast<int>(c2);
+    steam_d->SetPlayerDrawDeckForTesting(0, deck);
+  }
+  const auto* probe_d = static_cast<const DuneImperiumState*>(probe_state.get());
+  SPIEL_CHECK_TRUE(probe_state->History() != steam_state->History());
+  SPIEL_CHECK_EQ(probe_d->ObservationString(0), steam_d->ObservationString(0));
+  SPIEL_CHECK_EQ(probe_d->PublicCardKnowledgeDigest(),
+                 steam_d->PublicCardKnowledgeDigest());
+
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_ponder_cache_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const auto checkpoint = (temp_dir / "tiny.pt").string();
+    auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+        kLegacyInformationStateSize, /*hidden_dim=*/16,
+        kNumDistinctPlayerActions, /*num_blocks=*/1);
+    {
+      torch::NoGradGuard no_grad;
+      for (auto& parameter : model->parameters()) parameter.zero_();
+    }
+    torch::save(model, checkpoint);
+    {
+      const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+      std::ofstream metadata(temp_dir / "tiny.json");
+      metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+               << ",\"hidden_dim\":16,\"num_blocks\":1,"
+               << "\"market_appendix_mode\":\"none\","
+               << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+               << "\"enable_semantic_scorer\":false}\n";
+    }
+
+    DuneAdaptiveRolloutSession session(
+        checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/8, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261129ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+    session.set_reserve_ms(0.0);
+
+    PonderStepResult chunk;
+    int prev_s1 = 0;
+    for (int iter = 0; iter < 64 && !chunk.stage1_finished; ++iter) {
+      chunk = session.PonderStep(*probe_state, 200.0);
+      SPIEL_CHECK_EQ(session.ponder_cache_size(), 1u);
+      SPIEL_CHECK_GT(chunk.simulations_added, 0);
+      SPIEL_CHECK_GT(chunk.s1_worlds_done, prev_s1);
+      prev_s1 = chunk.s1_worlds_done;
+    }
+    SPIEL_CHECK_TRUE(chunk.stage1_finished);
+    if (!chunk.done) {
+      const auto s2_chunk = session.PonderStep(*probe_state, 200.0);
+      SPIEL_CHECK_GT(s2_chunk.s2_worlds_done, 0);
+    }
+
+    const auto res = session.Search(*steam_state, 2000.0);
+    SPIEL_CHECK_EQ(session.ponder_cache_size(), 0u);
+    SPIEL_CHECK_FALSE(res.used_fallback);
+    SPIEL_CHECK_GT(res.diagnostics.inherited_root_visits, 0);
+    session.DiscardPendingAction();
+
+    const auto re_ponder1 = session.PonderStep(*probe_state, 200.0);
+    SPIEL_CHECK_GT(re_ponder1.simulations_added, 0);
+    SPIEL_CHECK_EQ(session.ponder_cache_size(), 1u);
+    session.ClearPonderCache();
+    SPIEL_CHECK_EQ(session.ponder_cache_size(), 0u);
+
+    const auto re_ponder2 = session.PonderStep(*probe_state, 200.0);
+    SPIEL_CHECK_GT(re_ponder2.simulations_added, 0);
+    SPIEL_CHECK_EQ(session.ponder_cache_size(), 1u);
+    session.ResetSession("test");
+    SPIEL_CHECK_EQ(session.ponder_cache_size(), 0u);
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
+void FttCheckpointSessionAndEvaluatorTest(
+    const std::shared_ptr<const Game>& game) {
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_ftt_search_test_" + std::to_string(getpid()) + "_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    dune_ftt::FttConfig cfg;
+    cfg.d_model = 64;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.ffn_mult = 2;
+    cfg.entity_embed_dim = 16;
+    cfg.temporal_window = 8;
+    cfg.use_privileged_critic = false;
+    cfg.enable_q_head = false;
+
+    auto actor = std::make_shared<dune_ftt::DuneFttActorImpl>(cfg);
+    const std::string ckpt_path = (temp_dir / "tiny_ftt.pt").string();
+    dune_ftt::SaveFttCheckpoint(ckpt_path, actor, nullptr, nullptr, cfg);
+    SPIEL_CHECK_TRUE(dune_ftt::IsFttCheckpoint(ckpt_path));
+
+    auto state = game->NewInitialState();
+    while (state->IsChanceNode()) {
+      auto outs = state->ChanceOutcomes();
+      SPIEL_CHECK_FALSE(outs.empty());
+      state->ApplyAction(outs.front().first);
+    }
+    SPIEL_CHECK_FALSE(state->IsTerminal());
+    SPIEL_CHECK_GE(state->CurrentPlayer(), 0);
+    const std::vector<Action> legal = state->LegalActions();
+    SPIEL_CHECK_FALSE(legal.empty());
+
+    auto nn_eval = MakeDuneNNEvaluator(ckpt_path, "cpu");
+    SPIEL_CHECK_TRUE(nn_eval != nullptr);
+
+    ActionsAndProbs prior = nn_eval->Prior(*state);
+    SPIEL_CHECK_EQ(prior.size(), legal.size());
+    double prior_sum = 0.0;
+    for (size_t i = 0; i < legal.size(); ++i) {
+      SPIEL_CHECK_EQ(prior[i].first, legal[i]);
+      SPIEL_CHECK_TRUE(std::isfinite(prior[i].second));
+      SPIEL_CHECK_GE(prior[i].second, 0.0);
+      prior_sum += prior[i].second;
+    }
+    SPIEL_CHECK_LT(std::abs(prior_sum - 1.0), 1e-3);
+
+    std::vector<double> vals = nn_eval->Evaluate(*state);
+    SPIEL_CHECK_EQ(vals.size(), 4u);
+    for (double v : vals) {
+      SPIEL_CHECK_TRUE(std::isfinite(v));
+      SPIEL_CHECK_GE(v, -1.001);
+      SPIEL_CHECK_LE(v, 1.001);
+    }
+
+    auto [pa_policy, pa_vals] = nn_eval->PriorAndEvaluate(*state);
+    SPIEL_CHECK_EQ(pa_policy.size(), legal.size());
+    SPIEL_CHECK_EQ(pa_vals.size(), 4u);
+
+    DuneAdaptiveRolloutSession session(
+        ckpt_path, "cpu", /*hidden_dim=*/64, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/2, /*leader_rollouts=*/2,
+        /*target_batch_size=*/4, /*seed=*/20261202ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/false,
+        /*max_inflight_worlds=*/2, /*num_evaluators=*/1);
+    SPIEL_CHECK_TRUE(session.is_ftt());
+
+    PolicyPriorDetails details = session.PriorWithDetails(*state);
+    SPIEL_CHECK_TRUE(details.ok);
+    SPIEL_CHECK_TRUE(details.actions == legal);
+    SPIEL_CHECK_EQ(details.probabilities.size(), legal.size());
+    double details_sum = 0.0;
+    for (float prob : details.probabilities) {
+      SPIEL_CHECK_TRUE(std::isfinite(prob));
+      SPIEL_CHECK_GE(prob, 0.0f);
+      details_sum += prob;
+    }
+    SPIEL_CHECK_LT(std::abs(details_sum - 1.0), 1e-3);
+    SPIEL_CHECK_TRUE(std::isfinite(details.value));
+
+    DuneSearchResult s_res = session.Search(*state, /*remaining_time_ms=*/-1.0);
+    SPIEL_CHECK_NE(s_res.diagnostics.selected_action, kInvalidAction);
+    SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(),
+                               s_res.diagnostics.selected_action) !=
+                     legal.end());
+    session.DiscardPendingAction();
+
+    std::array<double, 12> ftt_ms{};
+    double ftt_ema = 0.0;
+    bool ftt_init = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ftt_ms, ftt_ema, 6, ftt_init, /*enable_fp8_trunk=*/false, /*is_ftt=*/true);
+    SPIEL_CHECK_TRUE(ftt_init);
+    SPIEL_CHECK_GT(ftt_ms[0], 35.0);
+    SPIEL_CHECK_GT(ftt_ema, 11.0);
+
+    // Root KV-Cache Warm-Up Parity:
+    // 1) Non-trivial temporal divergence check at a deep decision state S_0.
+    std::unique_ptr<State> s0 = game->NewInitialState();
+    std::array<int, 4> player_decisions = {0, 0, 0, 0};
+    Player hero = kInvalidPlayer;
+    for (int step_idx = 0; step_idx < 500; ++step_idx) {
+      SPIEL_CHECK_FALSE(s0->IsTerminal());
+      if (s0->IsChanceNode()) {
+        const auto outs = s0->ChanceOutcomes();
+        SPIEL_CHECK_FALSE(outs.empty());
+        s0->ApplyAction(outs.front().first);
+        continue;
+      }
+      const Player cur = s0->CurrentPlayer();
+      const auto cur_legal = s0->LegalActions();
+      SPIEL_CHECK_GE(cur, 0);
+      SPIEL_CHECK_LT(cur, 4);
+      SPIEL_CHECK_FALSE(cur_legal.empty());
+      if (player_decisions[cur] >= 4 && cur_legal.size() >= 2) {
+        hero = cur;
+        break;
+      }
+      player_decisions[cur] += 1;
+      s0->ApplyAction(cur_legal.front());
+    }
+    SPIEL_CHECK_NE(hero, kInvalidPlayer);
+
+    std::shared_ptr<dune_ftt::DuneFttActorImpl> seq_actor;
+    dune_ftt::FttConfig seq_cfg;
+    dune_ftt::LoadFttCheckpoint(ckpt_path, &seq_actor, nullptr, nullptr,
+                                &seq_cfg, torch::kCPU);
+    SPIEL_CHECK_TRUE(seq_actor != nullptr);
+    seq_actor->eval();
+    seq_actor->PrepareInferenceCache(torch::kFloat32);
+
+    struct SeqGroundTruth {
+      std::vector<float> probs;
+      float value = 0.0f;
+    };
+    const torch::Tensor zero_slot = torch::zeros(
+        {1}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+
+    auto eval_single_step = [&](const dune_imperium::DuneImperiumState& ds,
+                                Player p,
+                                const std::vector<Action>& legal_acts,
+                                dune_ftt::FttKvCache& kv_cache,
+                                bool advance_pos) -> SeqGroundTruth {
+      torch::NoGradGuard no_grad;
+      dune_ftt::FttStepInput step;
+      dune_semantic::CandidateActionData cands;
+      std::vector<float> v5_obs;
+      dune_ftt::ExtractFttStepInput(ds, p, legal_acts, &step, &cands, &v5_obs);
+      std::vector<int64_t> field_indices(legal_acts.size());
+      for (size_t k = 0; k < legal_acts.size(); ++k) {
+        field_indices[k] = static_cast<int64_t>(
+            dune_ftt::MapActionToFieldIndex(ds, p, legal_acts[k], step));
+      }
+      dune_ftt::FttStepBatch batch = dune_ftt::PackFttStepBatchToDevice(
+          {&step}, torch::kCPU, torch::kFloat32);
+      dune_ftt::FttPackedCandidates cands_dev =
+          dune_ftt::PackFttCandidatesToDevice({&cands}, {field_indices},
+                                              torch::kCPU, torch::kFloat32);
+      dune_ftt::FttActorStepOutput out = seq_actor->ForwardStep(
+          batch, cands_dev, kv_cache, zero_slot, advance_pos);
+      SeqGroundTruth res;
+      torch::Tensor v_cpu =
+          out.v_pub.to(torch::kCPU, torch::kFloat32).contiguous();
+      res.value = v_cpu.numel() > 0 ? v_cpu.data_ptr<float>()[0] : 0.0f;
+      if (out.cand_logits.defined() && out.cand_logits.numel() > 0) {
+        torch::Tensor logits_cpu =
+            out.cand_logits.to(torch::kCPU, torch::kFloat32).contiguous();
+        const float* ptr = logits_cpu.data_ptr<float>();
+        std::vector<float> logits(ptr, ptr + logits_cpu.numel());
+        dune_ftt::FttLogitsToProbs(logits, &res.probs);
+      }
+      return res;
+    };
+
+    auto compute_seq_ground_truth = [&](const State& target) -> SeqGroundTruth {
+      dune_ftt::FttKvCache kv_cache;
+      kv_cache.Allocate(1, seq_cfg, torch::kCPU, torch::kFloat32);
+      kv_cache.ResetAll();
+
+      const Player target_player = target.CurrentPlayer();
+      std::unique_ptr<State> replay = game->NewInitialState();
+      for (Action a : target.History()) {
+        if (!replay->IsChanceNode() &&
+            replay->CurrentPlayer() == target_player) {
+          const auto* ds = dynamic_cast<const dune_imperium::DuneImperiumState*>(
+              replay.get());
+          SPIEL_CHECK_TRUE(ds != nullptr);
+          (void)eval_single_step(*ds, target_player, {}, kv_cache,
+                                 /*advance_pos=*/true);
+        }
+        replay->ApplyAction(a);
+      }
+      const auto* target_ds =
+          dynamic_cast<const dune_imperium::DuneImperiumState*>(&target);
+      SPIEL_CHECK_TRUE(target_ds != nullptr);
+      return eval_single_step(*target_ds, target_player, target.LegalActions(),
+                              kv_cache, /*advance_pos=*/false);
+    };
+
+    auto max_abs_prob_diff_d = [](const std::vector<float>& lhs,
+                                  const std::vector<double>& rhs) -> double {
+      SPIEL_CHECK_EQ(lhs.size(), rhs.size());
+      double max_d = 0.0;
+      for (size_t i = 0; i < lhs.size(); ++i) {
+        max_d = std::max(max_d, std::abs(static_cast<double>(lhs[i]) - rhs[i]));
+      }
+      return max_d;
+    };
+    auto max_abs_prob_diff_f = [](const std::vector<float>& lhs,
+                                  const std::vector<float>& rhs) -> double {
+      SPIEL_CHECK_EQ(lhs.size(), rhs.size());
+      double max_d = 0.0;
+      for (size_t i = 0; i < lhs.size(); ++i) {
+        max_d =
+            std::max(max_d, std::abs(static_cast<double>(lhs[i] - rhs[i])));
+      }
+      return max_d;
+    };
+
+    const SeqGroundTruth seq_0 = compute_seq_ground_truth(*s0);
+    dune_ftt::FttKvCache cold_cache;
+    cold_cache.Allocate(1, seq_cfg, torch::kCPU, torch::kFloat32);
+    cold_cache.ResetAll();
+    const auto* s0_ds =
+        dynamic_cast<const dune_imperium::DuneImperiumState*>(s0.get());
+    SPIEL_CHECK_TRUE(s0_ds != nullptr);
+    const SeqGroundTruth cold_0 = eval_single_step(
+        *s0_ds, hero, s0->LegalActions(), cold_cache, /*advance_pos=*/false);
+    const double cold_prob_diff =
+        max_abs_prob_diff_f(seq_0.probs, cold_0.probs);
+    const double cold_val_diff =
+        std::abs(static_cast<double>(seq_0.value - cold_0.value));
+    SPIEL_CHECK_TRUE(cold_prob_diff > 1e-5 || cold_val_diff > 1e-5);
+
+    // 2) Root parity at S_0 for PriorWithDetails and Search.
+    const PolicyPriorDetails details_0 = session.PriorWithDetails(*s0);
+    SPIEL_CHECK_TRUE(details_0.ok);
+    SPIEL_CHECK_LT(max_abs_prob_diff_f(seq_0.probs, details_0.probabilities),
+                   1e-3);
+    SPIEL_CHECK_LT(
+        std::abs(static_cast<double>(seq_0.value - details_0.value)), 1e-3);
+
+    const DuneSearchResult s_res_0 =
+        session.Search(*s0, /*remaining_time_ms=*/-1.0);
+    session.DiscardPendingAction();
+    SPIEL_CHECK_LT(
+        max_abs_prob_diff_d(seq_0.probs, s_res_0.diagnostics.raw_priors), 1e-3);
+    SPIEL_CHECK_LT(
+        std::abs(static_cast<double>(seq_0.value) -
+                 s_res_0.diagnostics.root_value),
+        1e-3);
+
+    // 3) Incremental fast-path (S_1) and rewind parity (S_1_alt).
+    auto advance_to_next_hero_decision =
+        [&](const State& base, Action first_action) -> std::unique_ptr<State> {
+      std::unique_ptr<State> next = base.Clone();
+      next->ApplyAction(first_action);
+      for (int step_idx = 0; step_idx < 100; ++step_idx) {
+        if (next->IsTerminal()) {
+          return nullptr;
+        }
+        if (next->IsChanceNode()) {
+          const auto outs = next->ChanceOutcomes();
+          if (outs.empty()) return nullptr;
+          next->ApplyAction(outs.front().first);
+          continue;
+        }
+        const auto leg = next->LegalActions();
+        if (leg.empty()) return nullptr;
+        if (next->CurrentPlayer() == hero && leg.size() >= 2) {
+          return next;
+        }
+        next->ApplyAction(leg.front());
+      }
+      return nullptr;
+    };
+
+    std::unique_ptr<State> s1;
+    std::unique_ptr<State> s1_alt;
+    for (Action cand_act : s0->LegalActions()) {
+      std::unique_ptr<State> reached =
+          advance_to_next_hero_decision(*s0, cand_act);
+      if (!reached) continue;
+      if (!s1) {
+        s1 = std::move(reached);
+      } else {
+        s1_alt = std::move(reached);
+        break;
+      }
+    }
+    SPIEL_CHECK_TRUE(s1 != nullptr);
+    SPIEL_CHECK_TRUE(s1_alt != nullptr);
+
+    const SeqGroundTruth seq_1 = compute_seq_ground_truth(*s1);
+    const DuneSearchResult s_res_1 =
+        session.Search(*s1, /*remaining_time_ms=*/-1.0);
+    session.DiscardPendingAction();
+    SPIEL_CHECK_LT(
+        max_abs_prob_diff_d(seq_1.probs, s_res_1.diagnostics.raw_priors), 1e-3);
+    SPIEL_CHECK_LT(
+        std::abs(static_cast<double>(seq_1.value) -
+                 s_res_1.diagnostics.root_value),
+        1e-3);
+
+    const SeqGroundTruth seq_1_alt = compute_seq_ground_truth(*s1_alt);
+    const DuneSearchResult s_res_1_alt =
+        session.Search(*s1_alt, /*remaining_time_ms=*/-1.0);
+    session.DiscardPendingAction();
+    SPIEL_CHECK_LT(
+        max_abs_prob_diff_d(seq_1_alt.probs,
+                            s_res_1_alt.diagnostics.raw_priors),
+        1e-3);
+    SPIEL_CHECK_LT(
+        std::abs(static_cast<double>(seq_1_alt.value) -
+                 s_res_1_alt.diagnostics.root_value),
+        1e-3);
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
 }  // namespace
 }  // namespace dune_imperium
 }  // namespace open_spiel
@@ -3391,6 +4442,14 @@ int main(int argc, char** argv) {
   const auto game = open_spiel::LoadGame("dune_imperium");
   if (argc > 1 && std::string(argv[1]) == "play-time-fixes") {
     WideRolloutAndSessionFixesTest(game);
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "ponder") {
+    ResumablePonderCacheAndKeyParityTest(game);
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "ftt-search") {
+    FttCheckpointSessionAndEvaluatorTest(game);
     return 0;
   }
   NativeLegacyDelegationTest(game);
@@ -3429,5 +4488,15 @@ int main(int argc, char** argv) {
   OptionalAbilityRescueTest(game);
   std::cout << "[RUNNING] Cuda32bPriorAndWaveFloorTest" << std::endl;
   Cuda32bPriorAndWaveFloorTest(game);
+  std::cout << "[RUNNING] Stage2ThreeArmAndPlumbingTest" << std::endl;
+  Stage2ThreeArmAndPlumbingTest(game);
+  std::cout << "[RUNNING] OverrideGateThresholdConfigTest" << std::endl;
+  OverrideGateThresholdConfigTest(game);
+  std::cout << "[RUNNING] Stage1FutilityStopTest" << std::endl;
+  Stage1FutilityStopTest(game);
+  std::cout << "[RUNNING] ResumablePonderCacheAndKeyParityTest" << std::endl;
+  ResumablePonderCacheAndKeyParityTest(game);
+  std::cout << "[RUNNING] FttCheckpointSessionAndEvaluatorTest" << std::endl;
+  FttCheckpointSessionAndEvaluatorTest(game);
   std::cout << "[ALL TESTS PASSED]" << std::endl;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 #include <vector>
 #include <cmath>
 #include <limits>
@@ -9,6 +10,7 @@
 #include "open_spiel/algorithms/mcts.h"
 #include "dune_network.h"
 #include "dune_evaluator.h"
+#include "dune_ftt_search_evaluator.h"
 
 namespace open_spiel {
 
@@ -65,6 +67,22 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
     }
   }
 
+  BatchedNNEvaluator(
+      std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator> ftt_eval,
+      std::shared_ptr<dune_ftt::FttRolloutSlotPool> ftt_slot_pool,
+      float logit_cap = 10.0f,
+      bool forward_active_rollouts = true)
+      : batched_eval_(nullptr),
+        ftt_eval_(std::move(ftt_eval)),
+        ftt_slot_pool_(std::move(ftt_slot_pool)),
+        logit_cap_(logit_cap),
+        obs_size_(dune_imperium::kFullPublicInformationV5StateSize),
+        market_mode_(dune_imperium::MarketAppendixMode::kFullPublicInformationV5),
+        forward_active_rollouts_(forward_active_rollouts) {}
+
+  bool IsFtt() const { return ftt_eval_ != nullptr; }
+  dune_ftt::FttRolloutSlotPool* FttSlotPool() const { return ftt_slot_pool_.get(); }
+
   std::vector<float> GetConsumedObservation(const State& state, Player player) const {
     return ModelObservation(state, player);
   }
@@ -89,6 +107,9 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
     if (forward_active_rollouts_ && batched_eval_) {
       batched_eval_->AdjustActiveRollouts(delta);
     }
+    if (forward_active_rollouts_ && ftt_eval_) {
+      ftt_eval_->AdjustActiveRollouts(delta);
+    }
   }
 
   void SetFastGreedyEnabled(bool enabled) { enable_fast_greedy_ = enabled; }
@@ -97,6 +118,22 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
   std::vector<double> Evaluate(const State& state) override {
     int num_players = state.NumPlayers();
     std::vector<double> values(num_players, 0.0);
+    if (ftt_eval_ != nullptr) {
+      const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+      if (dune == nullptr) {
+        return std::vector<double>(state.NumPlayers(), 0.0);
+      }
+      g_total_network_evaluations.fetch_add(num_players, std::memory_order_relaxed);
+      for (int p = 0; p < num_players; ++p) {
+        auto res = dune_ftt::EvaluateStateWithPool(
+            *ftt_eval_, *ftt_slot_pool_, *dune, p, {},
+            /*allow_stateful_rollout=*/false);
+        double val = res.ok ? static_cast<double>(res.value) : 0.0;
+        DuneNNEvaluator::RecordLeafValue(val);
+        values[p] = val;
+      }
+      return values;
+    }
     std::vector<std::vector<float>> observations;
     observations.reserve(num_players);
     for (int p = 0; p < num_players; ++p) {
@@ -113,7 +150,20 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
   }
 
   double EvaluatePlayerValue(const State& state, Player player) {
-    if (!batched_eval_) return 0.0;
+    if (!batched_eval_ && !ftt_eval_) return 0.0;
+    if (ftt_eval_ != nullptr) {
+      const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+      if (dune == nullptr) {
+        return 0.0;
+      }
+      g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
+      auto res = dune_ftt::EvaluateStateWithPool(
+          *ftt_eval_, *ftt_slot_pool_, *dune, player, {},
+          /*allow_stateful_rollout=*/false);
+      double val = res.ok ? static_cast<double>(res.value) : 0.0;
+      DuneNNEvaluator::RecordLeafValue(val);
+      return val;
+    }
     thread_local std::vector<std::vector<float>> tls_obs(1);
     FillModelObservation(state, player, &tls_obs[0]);
     g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
@@ -125,12 +175,31 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
 
   open_spiel::CompactEvalResult PriorWithDetails(
       const State& state, const std::vector<Action>& legal_actions) {
-    if (!batched_eval_ || state.IsTerminal() || legal_actions.empty()) {
+    if ((!batched_eval_ && !ftt_eval_) || state.IsTerminal() || legal_actions.empty()) {
       return {};
     }
     Player current_player = state.CurrentPlayer();
     if (current_player < 0 || current_player >= state.NumPlayers()) {
       return {};
+    }
+    if (ftt_eval_ != nullptr) {
+      const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+      if (dune == nullptr) {
+        return {};
+      }
+      g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
+      auto res = dune_ftt::EvaluateStateWithPool(
+          *ftt_eval_, *ftt_slot_pool_, *dune, current_player, legal_actions,
+          /*allow_stateful_rollout=*/true);
+      if (!res.ok) {
+        return {};
+      }
+      open_spiel::CompactEvalResult out;
+      out.actions = legal_actions;
+      dune_ftt::FttLogitsToProbs(res.logits, &out.probabilities);
+      out.value = res.value;
+      out.ok = true;
+      return out;
     }
     thread_local std::vector<float> tls_obs;
     FillModelObservation(state, current_player, &tls_obs);
@@ -148,6 +217,30 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
   Action GreedyActionWithLegals(
       const State& state, const std::vector<Action>& legal_actions) {
     if (legal_actions.empty()) return kInvalidAction;
+    if (ftt_eval_ != nullptr) {
+      if (state.IsTerminal()) return legal_actions.front();
+      Player current_player = state.CurrentPlayer();
+      if (current_player < 0 || current_player >= state.NumPlayers()) return legal_actions.front();
+      const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+      if (dune == nullptr) return legal_actions.front();
+      g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
+      auto res = dune_ftt::EvaluateStateWithPool(
+          *ftt_eval_, *ftt_slot_pool_, *dune, current_player, legal_actions,
+          /*allow_stateful_rollout=*/true);
+      if (!res.ok || res.logits.empty()) {
+        return legal_actions.front();
+      }
+      const size_t n = std::min(legal_actions.size(), res.logits.size());
+      size_t best_idx = 0;
+      float best_logit = res.logits[0];
+      for (size_t idx = 1; idx < n; ++idx) {
+        if (res.logits[idx] > best_logit) {
+          best_logit = res.logits[idx];
+          best_idx = idx;
+        }
+      }
+      return legal_actions[best_idx];
+    }
     if (batched_eval_ != nullptr && enable_fast_greedy_) {
       if (state.IsTerminal()) return legal_actions.front();
       Player current_player = state.CurrentPlayer();
@@ -213,7 +306,7 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
 
   ActionsAndProbs PriorWithLegals(
       const State& state, const std::vector<Action>& legal_actions) {
-    if (!batched_eval_) {
+    if (!batched_eval_ && !ftt_eval_) {
       return Prior(state);
     }
     open_spiel::CompactEvalResult result = PriorWithDetails(state, legal_actions);
@@ -251,6 +344,36 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
     }
     Player current_player = state.CurrentPlayer();
     if (current_player < 0 || current_player >= num_players) {
+      return {policy, values};
+    }
+
+    if (ftt_eval_ != nullptr) {
+      const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+      if (dune == nullptr) {
+        return {policy, values};
+      }
+      std::vector<Action> legal_actions = state.LegalActions();
+      open_spiel::CompactEvalResult compact = PriorWithDetails(state, legal_actions);
+      double cp_val = compact.ok ? static_cast<double>(compact.value) : 0.0;
+      values[current_player] = cp_val;
+      DuneNNEvaluator::RecordLeafValue(cp_val);
+      if (compact.ok) {
+        const size_t n = std::min(compact.actions.size(), compact.probabilities.size());
+        policy.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          policy.push_back({compact.actions[i], compact.probabilities[i]});
+        }
+      }
+      for (int p = 0; p < num_players; ++p) {
+        if (p == current_player) continue;
+        g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
+        auto res = dune_ftt::EvaluateStateWithPool(
+            *ftt_eval_, *ftt_slot_pool_, *dune, p, {},
+            /*allow_stateful_rollout=*/false);
+        double val = res.ok ? static_cast<double>(res.value) : 0.0;
+        values[p] = val;
+        DuneNNEvaluator::RecordLeafValue(val);
+      }
       return {policy, values};
     }
 
@@ -314,6 +437,8 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
   }
 
   std::shared_ptr<open_spiel::BatchedEvaluator> batched_eval_;
+  std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator> ftt_eval_;
+  std::shared_ptr<dune_ftt::FttRolloutSlotPool> ftt_slot_pool_;
   float logit_cap_;
   int64_t obs_size_;
   dune_imperium::MarketAppendixMode market_mode_{dune_imperium::MarketAppendixMode::kNone};
