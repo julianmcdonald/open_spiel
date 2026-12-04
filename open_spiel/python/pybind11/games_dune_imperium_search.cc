@@ -255,9 +255,15 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
            py::arg("enable_fp8_trunk") = false,
            py::arg("search_v2") = false)
       .def("search", &open_spiel::DuneAdaptiveRolloutSession::Search,
-           py::arg("state"), py::arg("remaining_time_ms") = -1.0)
+           py::arg("state"), py::arg("remaining_time_ms") = -1.0,
+           py::call_guard<py::gil_scoped_release>())
       .def("ponder_step", &open_spiel::DuneAdaptiveRolloutSession::PonderStep,
-           py::arg("state"), py::arg("chunk_ms") = 250.0)
+           py::arg("state"), py::arg("chunk_ms") = 250.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("request_cancel", &open_spiel::DuneAdaptiveRolloutSession::RequestCancel)
+      .def("clear_cancel", &open_spiel::DuneAdaptiveRolloutSession::ClearCancel)
+      .def_property_readonly("cancel_requested",
+                             &open_spiel::DuneAdaptiveRolloutSession::cancel_requested)
       .def("clear_ponder_cache", &open_spiel::DuneAdaptiveRolloutSession::ClearPonderCache)
       .def("ponder_cache_size", &open_spiel::DuneAdaptiveRolloutSession::ponder_cache_size)
       .def("evaluate_action_pair_terminal",

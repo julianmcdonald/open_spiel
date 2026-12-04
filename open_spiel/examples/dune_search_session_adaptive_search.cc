@@ -319,6 +319,7 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.search_v2_tuning = search_v2_tuning_;
   params.search_v2_tuning.s2_inflight_cap =
       std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
+  params.cancel_flag = &cancel_requested_;
   return params;
 }
 
@@ -532,7 +533,15 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
   bool is_leader = (dune_state.phase() == dune_imperium::GamePhase::kLeaderDraft ||
                     dune_state.phase() == dune_imperium::GamePhase::kLeaderOfferChance);
 
-  if (legal.size() <= 1) {
+  if (cancel_requested_.load(std::memory_order_relaxed)) {
+    result.diagnostics.selected_action = raw_action;
+    result.diagnostics.mcts_proposed_action = raw_action;
+    result.used_fallback = true;
+    result.fallback_reason = "cancelled";
+    result.diagnostics.fallback_reason = "cancelled";
+    result.diagnostics.termination_reason = "cancelled";
+    result.policy = raw_prior;
+  } else if (legal.size() <= 1) {
     result.diagnostics.selected_action = raw_action;
     result.diagnostics.mcts_proposed_action = raw_action;
     result.used_fallback = true;
@@ -601,12 +610,13 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
     result.diagnostics.hard_time_limit_ms = target_ms;
     result.diagnostics.soft_time_limit_ms = remaining_time_ms;
 
-    if (deadline_reached) {
+    if (deadline_reached || cancel_requested_.load(std::memory_order_relaxed)) {
+      const bool cancelled = cancel_requested_.load(std::memory_order_relaxed);
       result.diagnostics.selected_action = raw_action;
       result.diagnostics.mcts_proposed_action = raw_action;
       result.used_fallback = true;
-      result.fallback_reason = "live_deadline_reached";
-      result.diagnostics.fallback_reason = "live_deadline_reached";
+      result.fallback_reason = cancelled ? "cancelled" : "live_deadline_reached";
+      result.diagnostics.fallback_reason = result.fallback_reason;
       result.diagnostics.termination_reason = result.diagnostics.fallback_reason;
       result.policy = raw_prior;
     } else {
@@ -631,7 +641,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           state, p, legal, raw_prior, ActiveRolloutEvaluators(),
           effective_leader_rollouts, leader_deadline_ms, leader_inflight,
           leader_seed, use_event_keyed_crn_, win_speed_tiebreak_eps_,
-          ceiling_aware_margin_, remaining_time_ms, search_v2_, result);
+          ceiling_aware_margin_, remaining_time_ms, search_v2_, result,
+          &cancel_requested_);
     }
   } else {
     const double eff_reserve_ms = (remaining_time_ms >= 0.0)
@@ -698,7 +709,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
         } else if (!search_v2_ && superhuman_mode_ && remaining_time_ms >= 0.0 && ref_rollouts < 4) {
           live_deadline_starved = (remaining_time_ms <= 50.0 || available_after_reserve_ms <= 0.0);
         }
-        if (search_v2_ || remaining_time_ms < 0.0 || ref_rollouts >= 4) {
+        if (!cancel_requested_.load(std::memory_order_relaxed) &&
+            (search_v2_ || remaining_time_ms < 0.0 || ref_rollouts >= 4)) {
           ran_high_stakes = true;
           const uint64_t decision_seed =
               dune_seed::DeriveSeed(seed_, static_cast<uint64_t>(p), search_seed_counter_++);
@@ -726,7 +738,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
                   ActiveRolloutEvaluators(), joint_cands, result,
                   cached_followups_valid, chosen_c_idx, chosen_first,
                   chosen_graft, chosen_second, chosen_q, chosen_visits);
-              if (cached_followups_valid) {
+              if (cached_followups_valid &&
+                  !cancel_requested_.load(std::memory_order_relaxed)) {
                 cached_joint_followup_round_ = dune_state.GetCurrentRound();
                 cached_joint_followup_player_ = p;
                 cached_joint_followups_.clear();
@@ -768,7 +781,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
                 std::any_of(legal.begin(), legal.end(),
                             dune_imperium::IsSelectAgentCardAction);
             if (enable_macro_space_candidates_ && is_select_card_step &&
-                chosen_second_action != kInvalidAction) {
+                chosen_second_action != kInvalidAction &&
+                !cancel_requested_.load(std::memory_order_relaxed)) {
               pending_macro_space_hint_ = chosen_second_action;
             }
           }
@@ -786,6 +800,17 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           live_deadline_starved, remaining_time_ms, available_after_reserve_ms,
           result);
     }
+  }
+
+  if (cancel_requested_.load(std::memory_order_relaxed)) {
+    result.diagnostics.selected_action = raw_action;
+    result.diagnostics.mcts_proposed_action = raw_action;
+    result.diagnostics.mcts_overrode_raw = false;
+    result.policy = raw_prior;
+    result.used_fallback = true;
+    result.fallback_reason = "cancelled";
+    result.diagnostics.fallback_reason = "cancelled";
+    result.diagnostics.termination_reason = "cancelled";
   }
 
   int covered = 0;

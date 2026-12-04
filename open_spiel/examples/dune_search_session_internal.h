@@ -2,6 +2,7 @@
 #define OPEN_SPIEL_EXAMPLES_DUNE_SEARCH_SESSION_INTERNAL_H_
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -213,6 +214,7 @@ struct AdaptiveRolloutDispatchParams {
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
   dune_imperium::SearchV2TuningConfig search_v2_tuning{};
+  const std::atomic<bool>* cancel_flag = nullptr;
 };
 
 void RunAdaptiveLeaderRolloutSearch(
@@ -230,7 +232,8 @@ void RunAdaptiveLeaderRolloutSearch(
     bool ceiling_aware_margin,
     double remaining_time_ms,
     bool search_v2,
-    DuneSearchResult& result);
+    DuneSearchResult& result,
+    const std::atomic<bool>* cancel_flag = nullptr);
 
 void RunAdaptiveV2JointRolloutSearch(
     const State& state,

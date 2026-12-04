@@ -2,6 +2,7 @@
 #define OPEN_SPIEL_EXAMPLES_DUNE_SEARCH_SESSION_H_
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <memory>
@@ -370,6 +371,9 @@ class DuneAdaptiveRolloutSession {
 
   DuneSearchResult Search(const State& state, double remaining_time_ms = -1.0);
   PonderStepResult PonderStep(const State& state, double chunk_ms = 250.0);
+  void RequestCancel() { cancel_requested_.store(true, std::memory_order_relaxed); }
+  void ClearCancel() { cancel_requested_.store(false, std::memory_order_relaxed); }
+  bool cancel_requested() const { return cancel_requested_.load(std::memory_order_relaxed); }
   void ClearPonderCache();
   size_t ponder_cache_size() const;
   PairedActionEvaluationResult EvaluateActionPairTerminal(
@@ -597,6 +601,7 @@ class DuneAdaptiveRolloutSession {
 
   std::unique_ptr<State> last_search_state_;
   DuneSearchResult last_search_result_;
+  std::atomic<bool> cancel_requested_{false};
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

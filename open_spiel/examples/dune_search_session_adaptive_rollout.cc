@@ -315,7 +315,8 @@ void RunAdaptiveLeaderRolloutSearch(
     bool ceiling_aware_margin,
     double remaining_time_ms,
     bool search_v2,
-    DuneSearchResult& result) {
+    DuneSearchResult& result,
+    const std::atomic<bool>* cancel_flag) {
   const int num_cands = std::max(1, static_cast<int>(legal.size()));
   const auto c_res = dune_imperium::LeaderPickRolloutSearchDecision(
       state, p, evaluators, effective_leader_rollouts, 0.10, leader_seed,
@@ -324,7 +325,7 @@ void RunAdaptiveLeaderRolloutSearch(
       /*sample_opponent_leader_draft=*/false,
       /*max_time_ms=*/leader_deadline_ms, leader_inflight,
       /*precomputed_raw_prior=*/&raw_prior, win_speed_tiebreak_eps,
-      ceiling_aware_margin);
+      ceiling_aware_margin, cancel_flag);
   result.diagnostics.selected_action = c_res.action;
   result.diagnostics.mcts_proposed_action = c_res.action;
   result.diagnostics.mcts_overrode_raw = c_res.overridden;
@@ -536,7 +537,8 @@ void RunAdaptiveV1RolloutSearch(
             cfgs.macro_cfg, params.forced_include_action,
             /*prior_eval_override=*/prior_eval, &cfgs.ply2_cfg,
             cfgs.belief_cfg.enabled ? &cfgs.belief_cfg : nullptr,
-            cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg, resume_ponder)
+            cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg, resume_ponder,
+            params.cancel_flag)
       : dune_imperium::AdaptiveRolloutSearchDecision(
             state, params.player, tree, evaluators, params.ref_rollouts,
             params.min_override_margin, params.decision_seed,
@@ -545,7 +547,7 @@ void RunAdaptiveV1RolloutSearch(
                  : dune_imperium::SearchRolloutCrnMode::kSequential),
             params.target_ms, cfgs.eff_inflight,
             /*precomputed_raw_prior=*/&raw_prior, params.win_speed_tiebreak_eps,
-            params.ceiling_aware_margin);
+            params.ceiling_aware_margin, params.cancel_flag);
 
   out_chosen_second_action = c_res.chosen_second_action;
   result.diagnostics.selected_action = c_res.action;

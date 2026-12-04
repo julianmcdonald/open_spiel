@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -68,7 +69,8 @@ inline CompoundSearchDecisionResult PairedPriorSortedRolloutSearchDecision(
     bool resample_from_infostate = true,
     bool use_bounded_pool_when_unclocked = false,
     double win_speed_tiebreak_eps = 0.0,
-    bool ceiling_aware_margin = true) {
+    bool ceiling_aware_margin = true,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   if (turn_tree != nullptr) turn_tree->BindPublicCardKnowledge(state);
   if (ordered_candidates.empty()) {
     return {kInvalidAction, false, 0.0, 0.0, 0, 0, {}, {}};
@@ -92,6 +94,17 @@ inline CompoundSearchDecisionResult PairedPriorSortedRolloutSearchDecision(
   const size_t K = ordered_candidates.size();
 
   std::vector<std::vector<double>> per_candidate_rollouts(K);
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    return BuildCompoundSearchResult(
+        raw_action, false, 0.0, 0.0,
+        prior_rollouts_reused, /*new_rollouts_executed=*/0,
+        ordered_candidates, std::vector<double>(K, 0.0), per_candidate_rollouts,
+        rollouts_per_action, /*stage1_kept_worlds=*/0,
+        /*stage2_planned_worlds=*/0, /*stage2_kept_worlds=*/0,
+        /*stage1_rollouts_executed=*/0, /*stage2_rollouts_executed=*/0,
+        /*stage1_elapsed_ms=*/0.0, /*stage2_elapsed_ms=*/0.0,
+        "cancelled");
+  }
   for (size_t c_idx = 0; c_idx < K; ++c_idx) {
     per_candidate_rollouts[c_idx].reserve(rollouts_per_action);
   }
@@ -178,7 +191,7 @@ inline CompoundSearchDecisionResult PairedPriorSortedRolloutSearchDecision(
         rollouts_per_action, decision_seed, crn_mode,
         sample_opponent_leader_draft, max_time_ms, max_inflight_worlds,
         resample_from_infostate, win_speed_tiebreak_eps, s1_t0, active_tree,
-        per_candidate_rollouts, new_rollouts_executed);
+        per_candidate_rollouts, new_rollouts_executed, cancel_flag);
   }
   const auto s1_t1 = std::chrono::steady_clock::now();
   const double stage1_elapsed_ms =
@@ -236,6 +249,14 @@ inline CompoundSearchDecisionResult PairedPriorSortedRolloutSearchDecision(
     candidate_means[c_idx] = (r_completed > 0) ? (sum / r_completed) : 0.0;
   }
 
+  const bool was_cancelled =
+      (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed));
+  if (was_cancelled) {
+    best_action = raw_action;
+    best_mean_u = raw_mean_u;
+    overridden = false;
+  }
+
   return BuildCompoundSearchResult(
       best_action, overridden, raw_mean_u, best_mean_u,
       prior_rollouts_reused, new_rollouts_executed,
@@ -244,7 +265,9 @@ inline CompoundSearchDecisionResult PairedPriorSortedRolloutSearchDecision(
       /*stage2_planned_worlds=*/0, /*stage2_kept_worlds=*/0,
       /*stage1_rollouts_executed=*/0, /*stage2_rollouts_executed=*/0,
       stage1_elapsed_ms, /*stage2_elapsed_ms=*/0.0,
-      (r_completed < 2) ? "stage1_starved" : (overridden ? "override" : "gate_failed"));
+      was_cancelled ? "cancelled"
+                    : ((r_completed < 2) ? "stage1_starved"
+                                         : (overridden ? "override" : "gate_failed")));
 }
 
 inline CompoundSearchDecisionResult LeaderPickRolloutSearchDecision(
@@ -260,12 +283,19 @@ inline CompoundSearchDecisionResult LeaderPickRolloutSearchDecision(
     int max_inflight_worlds = 32,
     const ActionsAndProbs* precomputed_raw_prior = nullptr,
     double win_speed_tiebreak_eps = 0.0,
-    bool ceiling_aware_margin = true) {
+    bool ceiling_aware_margin = true,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   const auto legal = state.LegalActions();
   if (legal.empty()) return {kInvalidAction, false, 0.0, 0.0, 0, 0, {}, {}};
   if (legal.size() == 1) return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
   if (evaluators.empty()) {
     return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
+  }
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    CompoundSearchDecisionResult res;
+    res.action = legal.front();
+    res.termination_reason = "cancelled";
+    return res;
   }
 
   const ActionsAndProbs raw_prior =
@@ -285,7 +315,7 @@ inline CompoundSearchDecisionResult LeaderPickRolloutSearchDecision(
       /*min_t_stat=*/1.0, decision_seed, crn_mode, sample_opponent_leader_draft,
       max_time_ms, max_inflight_worlds, /*resample_from_infostate=*/true,
       /*use_bounded_pool_when_unclocked=*/false, win_speed_tiebreak_eps,
-      ceiling_aware_margin);
+      ceiling_aware_margin, cancel_flag);
 }
 
 inline CompoundSearchDecisionResult AdaptiveRolloutSearchDecision(
@@ -301,12 +331,19 @@ inline CompoundSearchDecisionResult AdaptiveRolloutSearchDecision(
     int max_inflight_worlds = 32,
     const ActionsAndProbs* precomputed_raw_prior = nullptr,
     double win_speed_tiebreak_eps = 0.0,
-    bool ceiling_aware_margin = true) {
+    bool ceiling_aware_margin = true,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   const auto legal = state.LegalActions();
   if (legal.empty()) return {kInvalidAction, false, 0.0, 0.0, 0, 0, {}, {}};
   if (legal.size() == 1) return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
   if (evaluators.empty()) {
     return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
+  }
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    CompoundSearchDecisionResult res;
+    res.action = legal.front();
+    res.termination_reason = "cancelled";
+    return res;
   }
 
   const ActionsAndProbs raw_prior =
@@ -340,7 +377,7 @@ inline CompoundSearchDecisionResult AdaptiveRolloutSearchDecision(
       rollouts_per_action, min_override_margin, /*min_t_stat=*/1.0, decision_seed,
       crn_mode, /*sample_opponent_leader_draft=*/false, max_time_ms, max_inflight_worlds,
       /*resample_from_infostate=*/true, /*use_bounded_pool_when_unclocked=*/false,
-      win_speed_tiebreak_eps, ceiling_aware_margin);
+      win_speed_tiebreak_eps, ceiling_aware_margin, cancel_flag);
 }
 
 struct SHCandidateSetup {
@@ -840,7 +877,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
     const IntrigueBeliefConfig* belief_cfg = nullptr,
     bool rescue_optional_abilities = false,
     const SHStage2Config& sh_s2_cfg = {},
-    const ResumableSHPonderState* resume_state = nullptr) {
+    const ResumableSHPonderState* resume_state = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   if (turn_tree != nullptr) turn_tree->BindPublicCardKnowledge(state);
   if (fixed_top_k == 1) {
     SpielFatalError("SuccessiveHalvingRolloutSearchDecision: fixed_top_k cannot be 1 (requires at least 2 candidates).");
@@ -850,6 +888,12 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
   if (legal.size() == 1) return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
   if (evaluators.empty()) {
     return {legal.front(), false, 0.0, 0.0, 0, 0, {}, {}};
+  }
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    CompoundSearchDecisionResult res;
+    res.action = legal.front();
+    res.termination_reason = "cancelled";
+    return res;
   }
 
   const ActionsAndProbs raw_prior =
@@ -962,6 +1006,18 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
   int s2_seed_start = r_stage1;
   double s1_ms_per_sim_override = -1.0;
 
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    return BuildCompoundSearchResult(
+        raw_action, false, 0.0, 0.0,
+        prior_rollouts_reused, /*new_rollouts_executed=*/0,
+        ordered_candidates, std::vector<double>(K, 0.0), per_candidate_rollouts,
+        r_stage1, /*stage1_kept_worlds=*/0,
+        /*stage2_planned_worlds=*/0, /*stage2_kept_worlds=*/0,
+        /*stage1_rollouts_executed=*/0, /*stage2_rollouts_executed=*/0,
+        /*stage1_elapsed_ms=*/0.0, /*stage2_elapsed_ms=*/0.0,
+        "cancelled", graft_actions[0], second_actions[0]);
+  }
+
   if (can_resume && resume_state->s1_finished && resume_state->early_stopped) {
     r_stage1_done = resume_state->s1_worlds_done;
     s1_means = ComputeSHStage1Means(per_candidate_rollouts, r_stage1_done);
@@ -1025,7 +1081,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s1, belief_cfg);
+              eff_ply2_s1, belief_cfg, cancel_flag);
         }
       }
     } else {
@@ -1036,7 +1092,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
           final_deadline, s1_t0, max_inflight_worlds, active_tree,
           per_candidate_rollouts, new_rollouts_executed, second_actions,
           graft_actions, win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg,
-          s1_seed_offset_init);
+          s1_seed_offset_init, cancel_flag);
     }
 
     const auto s1_t1 = std::chrono::steady_clock::now();
@@ -1048,6 +1104,20 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         ? 0
         : static_cast<int>(per_candidate_rollouts[0].size());
     stage1_kept_worlds = r_stage1_done;
+
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+      const SHStage1Means cancelled_means =
+          ComputeSHStage1Means(per_candidate_rollouts, r_stage1_done);
+      return BuildCompoundSearchResult(
+          raw_action, false, cancelled_means.raw_mean_1, cancelled_means.raw_mean_1,
+          prior_rollouts_reused, new_rollouts_executed,
+          ordered_candidates, cancelled_means.mean_1, per_candidate_rollouts,
+          stage1_planned_worlds, stage1_kept_worlds,
+          /*stage2_planned_worlds=*/0, /*stage2_kept_worlds=*/0,
+          stage1_rollouts_executed, /*stage2_rollouts_executed=*/0,
+          stage1_elapsed_ms, /*stage2_elapsed_ms=*/0.0,
+          "cancelled", graft_actions[0], second_actions[0]);
+    }
 
     if (r_stage1_done < 2) {
       double raw_mean = (r_stage1_done > 0) ? per_candidate_rollouts[0][0] : 0.0;
@@ -1106,6 +1176,18 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
   const double raw_mean_1 = s1_means.raw_mean_1;
   const std::vector<double>& mean_1 = s1_means.mean_1;
 
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    return BuildCompoundSearchResult(
+        raw_action, false, raw_mean_1, raw_mean_1,
+        prior_rollouts_reused, new_rollouts_executed,
+        ordered_candidates, mean_1, per_candidate_rollouts,
+        stage1_planned_worlds, stage1_kept_worlds,
+        /*stage2_planned_worlds=*/0, /*stage2_kept_worlds=*/0,
+        stage1_rollouts_executed, /*stage2_rollouts_executed=*/0,
+        stage1_elapsed_ms, /*stage2_elapsed_ms=*/0.0,
+        "cancelled", graft_actions[0], second_actions[0]);
+  }
+
   const double effective_min_override_margin = std::max(
       0.0, (min_override_margin != 0.15) ? min_override_margin
                                          : sh_s2_cfg.min_override_margin);
@@ -1151,7 +1233,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg);
+              eff_ply2_s2, belief_cfg, cancel_flag);
         }
       } else {
         const int r_stage2_3 = std::max(2, stage2_budget / 3);
@@ -1168,7 +1250,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg);
+              eff_ply2_s2, belief_cfg, cancel_flag);
           cur_seed += r_prune_rem;
         }
         const int s2_after_prune =
@@ -1184,7 +1266,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         } else {
           r_rem = std::max(0, r_stage2_3 - s2_after_prune);
         }
-        if (r_rem > 0) {
+        if (r_rem > 0 &&
+            !(cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
           RunClockedPairedRolloutStage(
               state, dune, search_player, evaluators, ordered_candidates,
               stage2_cands, r_rem, /*world_seed_offset=*/cur_seed,
@@ -1193,7 +1276,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg);
+              eff_ply2_s2, belief_cfg, cancel_flag);
         }
         stage2_planned_worlds = s2_after_prune + r_rem;
       }
@@ -1208,7 +1291,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
             per_candidate_rollouts, new_rollouts_executed,
             std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
             &second_actions, &graft_actions, win_speed_tiebreak_eps,
-            eff_ply2_s2, belief_cfg);
+            eff_ply2_s2, belief_cfg, cancel_flag);
       } else {
         RunUnboundedPairedRolloutTasks(
             state, dune, search_player, evaluators, ordered_candidates,
@@ -1231,7 +1314,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
             per_candidate_rollouts, new_rollouts_executed,
             std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
             &second_actions, &graft_actions, win_speed_tiebreak_eps,
-            eff_ply2_s2, belief_cfg);
+            eff_ply2_s2, belief_cfg, cancel_flag);
       } else {
         RunUnboundedPairedRolloutTasks(
             state, dune, search_player, evaluators, ordered_candidates,
@@ -1251,7 +1334,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
       } else {
         r_rem = std::max(0, r_stage2_3 - r_prune);
       }
-      if (r_rem > 0) {
+      if (r_rem > 0 &&
+          !(cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
         if (can_resume) {
           RunClockedPairedRolloutStage(
               state, dune, search_player, evaluators, ordered_candidates,
@@ -1261,7 +1345,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg);
+              eff_ply2_s2, belief_cfg, cancel_flag);
         } else {
           RunUnboundedPairedRolloutTasks(
               state, dune, search_player, evaluators, ordered_candidates,
@@ -1289,7 +1373,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         ceiling_aware_margin, eff_ply2_s2, belief_cfg,
         activate_3arm ? second_best_c_idx : 0, sh_s2_cfg,
         activate_3arm ? prior_penalty[second_best_c_idx] : 0.0,
-        s2_seed_start, init_s2_cands, s1_ms_per_sim_override);
+        s2_seed_start, init_s2_cands, s1_ms_per_sim_override, cancel_flag);
   }
 
   const auto s2_t1 = std::chrono::steady_clock::now();
@@ -1313,6 +1397,26 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
     }
     return means;
   };
+
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    const int R_tot = static_cast<int>(per_candidate_rollouts[0].size());
+    double raw_sum = 0.0;
+    for (int r = 0; r < R_tot; ++r) {
+      raw_sum += per_candidate_rollouts[0][r];
+    }
+    const double raw_mean_tot = (R_tot > 0) ? (raw_sum / R_tot) : 0.0;
+    std::vector<double> candidate_means = compute_all_candidate_means();
+    candidate_means[0] = raw_mean_tot;
+    return BuildCompoundSearchResult(
+        raw_action, false, raw_mean_tot, raw_mean_tot,
+        prior_rollouts_reused, new_rollouts_executed,
+        ordered_candidates, candidate_means, per_candidate_rollouts,
+        stage1_planned_worlds, stage1_kept_worlds,
+        stage2_planned_worlds, stage2_kept_worlds,
+        stage1_rollouts_executed, stage2_rollouts_executed,
+        stage1_elapsed_ms, stage2_elapsed_ms,
+        "cancelled", graft_actions[0], second_actions[0]);
+  }
 
   if (r_stage2_done < 2) {
     const int R_tot = static_cast<int>(per_candidate_rollouts[0].size());

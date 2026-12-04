@@ -2,6 +2,7 @@
 #define OPEN_SPIEL_EXAMPLES_DUNE_WIDE_ROLLOUT_HELPERS_H_
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -137,9 +138,13 @@ inline int RunClockedPairedRolloutStage(
     const std::vector<Action>* graft_actions = nullptr,
     double win_speed_tiebreak_eps = 0.0,
     const EndgamePly2Config* ply2_cfg = nullptr,
-    const IntrigueBeliefConfig* belief_cfg = nullptr) {
+    const IntrigueBeliefConfig* belief_cfg = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   const size_t num_cands = candidate_indices.size();
-  if (planned_worlds <= 0 || num_cands == 0) return 0;
+  if (planned_worlds <= 0 || num_cands == 0 ||
+      (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
+    return 0;
+  }
   const int W = std::max(1, max_inflight_worlds);
 
   auto shared = std::make_shared<ClockedStageSharedState>(planned_worlds, num_cands);
@@ -167,7 +172,8 @@ inline int RunClockedPairedRolloutStage(
         return shared->active_worlds < W || shared->any_aborted.load(std::memory_order_relaxed);
       });
       if (shared->any_aborted.load(std::memory_order_relaxed) ||
-          std::chrono::steady_clock::now() >= stage_deadline_tp) {
+          std::chrono::steady_clock::now() >= stage_deadline_tp ||
+          (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
         if (in_initial_burst) {
           for (int rem_w = w; rem_w < initial_burst_worlds; ++rem_w) {
             for (size_t slot = 0; slot < num_cands; ++slot) {
@@ -238,8 +244,14 @@ inline int RunClockedPairedRolloutStage(
         futures.push_back(SearchRolloutThreadPool::Instance().Submit(
             [shared, s_ptr, sim_state = std::move(sim_state), search_player, active_evaluator,
              s_seed, crn_mode, sample_opponent_leader_draft, stage_deadline_tp,
-             win_speed_tiebreak_eps, ply2_cfg, w, slot]() mutable {
+             win_speed_tiebreak_eps, ply2_cfg, cancel_flag, w, slot]() mutable {
               SlotReleaseGuard guard{shared, w, active_evaluator, false};
+              if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+                shared->trajs[w][slot].aborted_by_deadline = true;
+                shared->any_aborted.store(true, std::memory_order_relaxed);
+                guard.normal_finish = true;
+                return;
+              }
               shared->trajs[w][slot] = SimulateRolloutWithTurnTrajectory(
                   s_ptr, search_player, active_evaluator, s_seed,
                   SearchTruncationMode::kTerminal, crn_mode,
@@ -542,12 +554,14 @@ inline int RunSHStage1ClockedWaves(
     double win_speed_tiebreak_eps,
     const EndgamePly2Config* eff_ply2_s1,
     const IntrigueBeliefConfig* belief_cfg,
-    int initial_seed_offset = 0) {
+    int initial_seed_offset = 0,
+    const std::atomic<bool>* cancel_flag = nullptr) {
   const int pre_s1 = per_candidate_rollouts.empty()
       ? 0
       : static_cast<int>(per_candidate_rollouts[0].size());
   const int rem_stage1 = std::max(0, r_stage1 - pre_s1);
-  if (rem_stage1 <= 0) {
+  if (rem_stage1 <= 0 ||
+      (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
     return 0;
   }
 
@@ -571,7 +585,7 @@ inline int RunSHStage1ClockedWaves(
         stage1_deadline, active_tree, per_candidate_rollouts,
         new_rollouts_executed, s1_inflight, /*resample_from_infostate=*/true,
         &second_actions, &graft_actions,
-        win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg);
+        win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
     return s1_waves_completed;
   }
 
@@ -588,7 +602,7 @@ inline int RunSHStage1ClockedWaves(
       new_rollouts_executed, std::min(s1_inflight, w0),
       /*resample_from_infostate=*/true,
       &second_actions, &graft_actions,
-      win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg);
+      win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
 
   int s1_done = per_candidate_rollouts.empty()
       ? 0
@@ -605,6 +619,9 @@ inline int RunSHStage1ClockedWaves(
         0.05, w0_ms / static_cast<double>(K * std::max(1, kept_w0)));
     const double s1_stop_frac = (max_time_ms <= 2500.0) ? 0.45 : 0.38;
     while (s1_done < r_stage1) {
+      if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+        break;
+      }
       const double s1_el = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - start_time).count();
       if (s1_el >= s1_stop_frac * max_time_ms ||
@@ -629,7 +646,7 @@ inline int RunSHStage1ClockedWaves(
           new_rollouts_executed, std::min(s1_inflight, next_w),
           /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg);
+          win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
       s1_done = static_cast<int>(per_candidate_rollouts[0].size());
       const int kept_s1 = s1_done - before_s1;
       const double s1_wt_ms = std::chrono::duration<double, std::milli>(
@@ -683,7 +700,11 @@ inline void RunSHStage2ClockedWaves(
     double prior_penalty_second = 0.0,
     int initial_seed_offset = -1,
     const std::vector<size_t>* initial_stage2_cands = nullptr,
-    double s1_ms_per_sim_override = -1.0) {
+    double s1_ms_per_sim_override = -1.0,
+    const std::atomic<bool>* cancel_flag = nullptr) {
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    return;
+  }
   const size_t K = ordered_candidates.size();
   const double rem_ms_init = has_deadline
       ? std::max(0.0, 0.955 * max_time_ms - stage1_elapsed_ms)
@@ -723,7 +744,7 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
       return;
     }
     const int prune_thresh = std::max(2, sh_s2_cfg.three_arm_min_prune_worlds);
@@ -736,9 +757,10 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
       seed_offset += r_prune_rem;
-      if (kept_prune < r_prune_rem) {
+      if (kept_prune < r_prune_rem ||
+          (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
         return;
       }
     }
@@ -756,7 +778,7 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
     }
     return;
   }
@@ -775,6 +797,9 @@ inline void RunSHStage2ClockedWaves(
         prior_penalty_best, prior_penalty_second, sh_s2_cfg);
   }
   while (true) {
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+      break;
+    }
     const double total_elapsed_ms =
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start_time).count();
@@ -812,7 +837,7 @@ inline void RunSHStage2ClockedWaves(
         new_rollouts_executed, std::min(s2_inflight, wave_worlds),
         /*resample_from_infostate=*/true,
         &second_actions, &graft_actions,
-        win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+        win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
     const int wave_kept =
         static_cast<int>(per_candidate_rollouts[0].size()) - before_size;
     const double wt_ms = std::chrono::duration<double, std::milli>(
@@ -852,7 +877,11 @@ inline void RunPairedDecisionClockedWaves(
     std::chrono::steady_clock::time_point s1_t0,
     TurnSearchTree* active_tree,
     std::vector<std::vector<double>>& per_candidate_rollouts,
-    int& new_rollouts_executed) {
+    int& new_rollouts_executed,
+    const std::atomic<bool>* cancel_flag = nullptr) {
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+    return;
+  }
   const size_t K = ordered_candidates.size();
   const auto deadline_tp = (max_time_ms > 0.0)
       ? (s1_t0 +
@@ -873,7 +902,8 @@ inline void RunPairedDecisionClockedWaves(
       deadline_tp, active_tree, per_candidate_rollouts,
       new_rollouts_executed, max_inflight_worlds,
       resample_from_infostate, /*second_actions=*/nullptr,
-      /*graft_actions=*/nullptr, win_speed_tiebreak_eps);
+      /*graft_actions=*/nullptr, win_speed_tiebreak_eps,
+      /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr, cancel_flag);
   seed_offset += first_wave;
 
   if (max_time_ms > 0.0 && !per_candidate_rollouts.empty()) {
@@ -884,6 +914,9 @@ inline void RunPairedDecisionClockedWaves(
         ? (w_ms / static_cast<double>(K * done_w))
         : 10.0;
     while (done_w >= first_wave) {
+      if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+        break;
+      }
       const double total_elapsed_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - s1_t0).count();
       if (total_elapsed_ms >= 0.88 * max_time_ms) break;
@@ -904,7 +937,8 @@ inline void RunPairedDecisionClockedWaves(
           deadline_tp, active_tree, per_candidate_rollouts,
           new_rollouts_executed, max_inflight_worlds,
           resample_from_infostate, /*second_actions=*/nullptr,
-          /*graft_actions=*/nullptr, win_speed_tiebreak_eps);
+          /*graft_actions=*/nullptr, win_speed_tiebreak_eps,
+          /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr, cancel_flag);
       const int kept_w = static_cast<int>(per_candidate_rollouts[0].size()) - before_w;
       const double wt_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - wt0).count();
