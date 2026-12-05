@@ -15,6 +15,8 @@
 namespace open_spiel {
 namespace dune_ftt {
 
+inline constexpr int64_t kFttFutureReadoutDim = 5;
+
 struct FttConfig {
   int64_t d_model = 256;
   int64_t num_layers = 6;
@@ -31,6 +33,7 @@ struct FttConfig {
   int64_t categorical_value_bins = 0;  // 0 = legacy scalar tanh(value_out), >=2 = HL-Gauss
   float categorical_value_min = -1.0f;
   float categorical_value_max = 1.0f;
+  int64_t future_readout_dim = 0;  // 0 = disabled, 5 = public future-readout aux head
   std::string schema_version = "dune_ftt_v1";
 };
 
@@ -58,6 +61,19 @@ struct RotaryEmbeddingImpl : torch::nn::Module {
 };
 TORCH_MODULE(RotaryEmbedding);
 
+struct FttFp8WeightCache {
+  torch::Tensor w_fp8_nk_;
+  torch::Tensor w_fp8_t_;
+  torch::Tensor w_scale_;
+  bool ready_ = false;
+
+  void Prepare(const torch::Tensor& w_2d);
+  bool RefreshInPlace(const torch::Tensor& w_2d);
+  void Invalidate();
+  torch::Tensor Forward(const torch::Tensor& x,
+                        const torch::Tensor& bf16_w) const;
+};
+
 struct SwiGluFfnImpl : torch::nn::Module {
   torch::nn::Linear w_gate{nullptr};
   torch::nn::Linear w_up{nullptr};
@@ -66,11 +82,15 @@ struct SwiGluFfnImpl : torch::nn::Module {
   // Non-registered inference cache (does not affect checkpoint state).
   torch::Tensor cached_gate_up_w_;
   torch::Tensor cached_down_w_;
+  FttFp8WeightCache cached_gate_up_fp8_;
+  FttFp8WeightCache cached_down_fp8_;
+  bool infer_cache_use_fp8_ = false;
   bool infer_cache_valid_ = false;
 
   SwiGluFfnImpl(int64_t d_model, int64_t ffn_dim);
-  void PrepareInferenceCache(torch::ScalarType dtype);
-  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype);
+  void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
+  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
+                                    bool use_fp8 = false);
   void InvalidateInferenceCache();
   torch::Tensor forward(const torch::Tensor& x);
 };
@@ -147,16 +167,20 @@ struct TemporalCausalAttentionImpl : torch::nn::Module {
   // Non-registered inference cache (does not affect checkpoint state).
   torch::Tensor cached_qkv_w_;
   torch::Tensor cached_o_w_;
+  FttFp8WeightCache cached_qkv_fp8_;
+  FttFp8WeightCache cached_o_fp8_;
   torch::Tensor cached_cos_f32_;
   torch::Tensor cached_sin_f32_;
+  bool infer_cache_use_fp8_ = false;
   bool infer_cache_valid_ = false;
 
   TemporalCausalAttentionImpl(int64_t d_model, int64_t num_heads,
                               int64_t temporal_window,
                               int64_t max_rope_len = 512);
 
-  void PrepareInferenceCache(torch::ScalarType dtype);
-  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype);
+  void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
+  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
+                                    bool use_fp8 = false);
   void InvalidateInferenceCache();
 
   // x: [B, T, F, D], episode_ids: [B, T] int64 -> [B, T, F, D]
@@ -188,11 +212,15 @@ struct CrossFieldAttentionImpl : torch::nn::Module {
   // Non-registered inference cache (does not affect checkpoint state).
   torch::Tensor cached_qkv_w_;
   torch::Tensor cached_o_w_;
+  FttFp8WeightCache cached_qkv_fp8_;
+  FttFp8WeightCache cached_o_fp8_;
+  bool infer_cache_use_fp8_ = false;
   bool infer_cache_valid_ = false;
 
   CrossFieldAttentionImpl(int64_t d_model, int64_t num_heads);
-  void PrepareInferenceCache(torch::ScalarType dtype);
-  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype);
+  void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
+  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
+                                    bool use_fp8 = false);
   void InvalidateInferenceCache();
 
   // x: [N, F, D] -> [N, F, D]
@@ -212,8 +240,9 @@ struct FttBlockImpl : torch::nn::Module {
 
   explicit FttBlockImpl(const FttConfig& cfg);
 
-  void PrepareInferenceCache(torch::ScalarType dtype);
-  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype);
+  void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
+  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
+                                    bool use_fp8 = false);
   void InvalidateInferenceCache();
 
   torch::Tensor ForwardSequence(const torch::Tensor& x,
@@ -283,6 +312,8 @@ struct DuneFttFieldEncoderImpl : torch::nn::Module {
   torch::Tensor cached_tech_repr_;
   torch::Tensor cached_tech_repr_18_;
   torch::Tensor cached_space_repr_;
+  torch::Tensor cached_space_scalar_w_;
+  torch::Tensor cached_space_const_bias_;
   torch::Tensor cached_conflict_repr_;
   torch::Tensor cached_field_pos_emb_;
   bool infer_cache_valid_ = false;
@@ -332,6 +363,7 @@ struct FttActorSequenceOutput {
   torch::Tensor v_pub;             // [B, T]
   torch::Tensor hidden_h;          // [B*T, F, D]
   torch::Tensor v_pub_cat_logits;  // [B, T, num_bins] when categorical; undefined when 0
+  torch::Tensor future_readout;    // [B, T, future_readout_dim] when enabled; undefined when 0
 };
 
 struct FttTrunkStepOutput {
@@ -354,6 +386,7 @@ struct DuneFttActorImpl : torch::nn::Module {
   torch::nn::Linear value_out{nullptr};
   torch::nn::Linear cat_value_out{nullptr};
   torch::Tensor cat_value_centers;
+  torch::nn::Linear future_readout_out{nullptr};
   DuneFttActionHead action_head{nullptr};
   torch::Tensor cached_slot_arange_;
 
@@ -363,10 +396,14 @@ struct DuneFttActorImpl : torch::nn::Module {
     return cfg_.categorical_value_bins >= 2;
   }
 
-  void PrepareInferenceCache(torch::ScalarType dtype);
-  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype);
+  bool HasFutureReadoutHead() const { return cfg_.future_readout_dim > 0; }
+
+  void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
+  bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
+                                    bool use_fp8 = false);
   void InvalidateInferenceCache();
-  void ConvertWeightsForInference(torch::ScalarType dtype);
+  void ConvertWeightsForInference(torch::ScalarType dtype,
+                                  bool use_fp8 = false);
 
   FttActorSequenceOutput ForwardSequence(int64_t B, int64_t T,
                                          const FttStepBatch& batch,
@@ -421,6 +458,11 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToCategoricalValue(
     float vmin,
     float vmax,
     double init_sigma = 0.25,
+    torch::Device device = torch::kCPU);
+
+std::shared_ptr<DuneFttActorImpl> ConvertFttActorToFutureReadout(
+    const DuneFttActorImpl& src,
+    int64_t future_readout_dim,
     torch::Device device = torch::kCPU);
 
 // Resolves <path> to {<stem>.pt, <stem>.json}.

@@ -83,6 +83,12 @@ struct DeviceKernelModule {
   CUfunction temp_qkv_rope_fwd_bf16 = nullptr;
   CUfunction temp_qkv_rope_bwd_f32 = nullptr;
   CUfunction temp_qkv_rope_bwd_bf16 = nullptr;
+  CUfunction bf16_amax_blocks = nullptr;
+  CUfunction bf16_to_fp8_e4m3 = nullptr;
+  CUfunction add_rms_norm_bf16 = nullptr;
+  CUfunction action_head_gather_rmsnorm_bf16 = nullptr;
+  CUfunction center_and_cap_logits_bf16 = nullptr;
+  CUfunction center_and_cap_logits_f32 = nullptr;
 };
 
 struct KernelRuntimeState {
@@ -528,73 +534,238 @@ extern "C" __global__ void ftt_kv_rope_attn_bf16_int8kv(
   if (vq_hi < -127) vq_hi = -127;
   if (vq_hi > 127) vq_hi = 127;
 
+  int src0 = (tid & 15) * 2;
+  int src1 = src0 + 1;
+  bool is_hi = (tid >= 16);
+
+  float q0_a = __shfl_sync(0xffffffffu, q_lo, src0);
+  float q0_b = __shfl_sync(0xffffffffu, q_hi, src0);
+  float q0 = is_hi ? q0_b : q0_a;
+  float q1_a = __shfl_sync(0xffffffffu, q_lo, src1);
+  float q1_b = __shfl_sync(0xffffffffu, q_hi, src1);
+  float q1 = is_hi ? q1_b : q1_a;
+
+  int k0_a = __shfl_sync(0xffffffffu, kq_lo, src0);
+  int k0_b = __shfl_sync(0xffffffffu, kq_hi, src0);
+  int k0 = is_hi ? k0_b : k0_a;
+  int k1_a = __shfl_sync(0xffffffffu, kq_lo, src1);
+  int k1_b = __shfl_sync(0xffffffffu, kq_hi, src1);
+  int k1 = is_hi ? k1_b : k1_a;
+
+  int v0_a = __shfl_sync(0xffffffffu, vq_lo, src0);
+  int v0_b = __shfl_sync(0xffffffffu, vq_hi, src0);
+  int v0 = is_hi ? v0_b : v0_a;
+  int v1_a = __shfl_sync(0xffffffffu, vq_lo, src1);
+  int v1_b = __shfl_sync(0xffffffffu, vq_hi, src1);
+  int v1 = is_hi ? v1_b : v1_a;
+
   long long kv_base = ((slot * F + f) * H + h) * W * 64LL;
-  long long write_off = kv_base + w_idx * 64LL;
-  k_cache_i8[write_off + tid] = static_cast<signed char>(kq_lo);
-  k_cache_i8[write_off + tid + 32] = static_cast<signed char>(kq_hi);
-  v_cache_i8[write_off + tid] = static_cast<signed char>(vq_lo);
-  v_cache_i8[write_off + tid + 32] = static_cast<signed char>(vq_hi);
+  int nv_i = static_cast<int>(nv);
+  int w_i = static_cast<int>(w_idx);
+  unsigned short* k_s16 = reinterpret_cast<unsigned short*>(k_cache_i8 + kv_base);
+  unsigned short* v_s16 = reinterpret_cast<unsigned short*>(v_cache_i8 + kv_base);
+  unsigned short pk = static_cast<unsigned short>(
+      (static_cast<unsigned int>(k0) & 0xffu) |
+      ((static_cast<unsigned int>(k1) & 0xffu) << 8));
+  unsigned short pv = static_cast<unsigned short>(
+      (static_cast<unsigned int>(v0) & 0xffu) |
+      ((static_cast<unsigned int>(v1) & 0xffu) << 8));
+  k_s16[w_i * 32 + tid] = pk;
+  v_s16[w_i * 32 + tid] = pv;
 
   long long scale_base = ((slot * F + f) * H + h) * W;
   if (tid == 0) {
-    k_scale_bf16[scale_base + w_idx] = k_sc_bf;
-    v_scale_bf16[scale_base + w_idx] = v_sc_bf;
+    k_scale_bf16[scale_base + w_i] = k_sc_bf;
+    v_scale_bf16[scale_base + w_i] = v_sc_bf;
   }
   __syncwarp();
 
-  const float attn_scale = 0.125f;
-  float m = 0.0f;
-  float l = 0.0f;
-  float acc_lo = 0.0f;
-  float acc_hi = 0.0f;
+  float q0_s = q0 * 0.125f;
+  float q1_s = q1 * 0.125f;
 
-  for (long long w = 0; w < nv; ++w) {
-    float kw_lo, kw_hi, vw_lo, vw_hi, ks, vs;
-    if (w == w_idx) {
-      kw_lo = static_cast<float>(kq_lo);
-      kw_hi = static_cast<float>(kq_hi);
-      vw_lo = static_cast<float>(vq_lo);
-      vw_hi = static_cast<float>(vq_hi);
-      ks = k_sc;
-      vs = v_sc;
-    } else {
-      long long r_off = kv_base + w * 64LL;
-      kw_lo = static_cast<float>(k_cache_i8[r_off + tid]);
-      kw_hi = static_cast<float>(k_cache_i8[r_off + tid + 32]);
-      vw_lo = static_cast<float>(v_cache_i8[r_off + tid]);
-      vw_hi = static_cast<float>(v_cache_i8[r_off + tid + 32]);
-      ks = bf16_to_f32(k_scale_bf16[scale_base + w]);
-      vs = bf16_to_f32(v_scale_bf16[scale_base + w]);
+  if (nv_i <= 64) {
+    float ks0 = (tid < nv_i)
+                    ? ((tid == w_i) ? k_sc
+                                    : bf16_to_f32(k_scale_bf16[scale_base + tid]))
+                    : 0.0f;
+    float ks1 = (tid + 32 < nv_i)
+                    ? ((tid + 32 == w_i)
+                           ? k_sc
+                           : bf16_to_f32(k_scale_bf16[scale_base + tid + 32]))
+                    : 0.0f;
+    float vs0 = (tid < nv_i)
+                    ? ((tid == w_i) ? v_sc
+                                    : bf16_to_f32(v_scale_bf16[scale_base + tid]))
+                    : 0.0f;
+    float vs1 = (tid + 32 < nv_i)
+                    ? ((tid + 32 == w_i)
+                           ? v_sc
+                           : bf16_to_f32(v_scale_bf16[scale_base + tid + 32]))
+                    : 0.0f;
+
+    float m = -1e30f;
+    float s_lo = -1e30f;
+    float s_hi = -1e30f;
+
+    for (int w = 0; w + 3 < nv_i; w += 4) {
+      unsigned short p0 = k_s16[(w + 0) * 32 + tid];
+      unsigned short p1 = k_s16[(w + 1) * 32 + tid];
+      unsigned short p2 = k_s16[(w + 2) * 32 + tid];
+      unsigned short p3 = k_s16[(w + 3) * 32 + tid];
+
+      float kw0_0 = static_cast<float>(static_cast<signed char>(p0 & 0xffu));
+      float kw1_0 = static_cast<float>(static_cast<signed char>(p0 >> 8));
+      float kw0_1 = static_cast<float>(static_cast<signed char>(p1 & 0xffu));
+      float kw1_1 = static_cast<float>(static_cast<signed char>(p1 >> 8));
+      float kw0_2 = static_cast<float>(static_cast<signed char>(p2 & 0xffu));
+      float kw1_2 = static_cast<float>(static_cast<signed char>(p2 >> 8));
+      float kw0_3 = static_cast<float>(static_cast<signed char>(p3 & 0xffu));
+      float kw1_3 = static_cast<float>(static_cast<signed char>(p3 >> 8));
+
+      float d0 = q0_s * kw0_0 + q1_s * kw1_0;
+      float d1 = q0_s * kw0_1 + q1_s * kw1_1;
+      float d2 = q0_s * kw0_2 + q1_s * kw1_2;
+      float d3 = q0_s * kw0_3 + q1_s * kw1_3;
+
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, off);
+      }
+
+      float ks_src = (w < 32) ? ks0 : ks1;
+      int lane_base = w & 31;
+      float sc0 = d0 * __shfl_sync(0xffffffffu, ks_src, lane_base + 0);
+      float sc1 = d1 * __shfl_sync(0xffffffffu, ks_src, lane_base + 1);
+      float sc2 = d2 * __shfl_sync(0xffffffffu, ks_src, lane_base + 2);
+      float sc3 = d3 * __shfl_sync(0xffffffffu, ks_src, lane_base + 3);
+
+      m = fmaxf(m, fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3)));
+      if (w < 32) {
+        if (tid == lane_base + 0) s_lo = sc0;
+        else if (tid == lane_base + 1) s_lo = sc1;
+        else if (tid == lane_base + 2) s_lo = sc2;
+        else if (tid == lane_base + 3) s_lo = sc3;
+      } else {
+        if (tid == lane_base + 0) s_hi = sc0;
+        else if (tid == lane_base + 1) s_hi = sc1;
+        else if (tid == lane_base + 2) s_hi = sc2;
+        else if (tid == lane_base + 3) s_hi = sc3;
+      }
     }
 
-    float dot_raw = q_lo * kw_lo + q_hi * kw_hi;
-    dot_raw += __shfl_xor_sync(0xffffffffu, dot_raw, 16);
-    dot_raw += __shfl_xor_sync(0xffffffffu, dot_raw, 8);
-    dot_raw += __shfl_xor_sync(0xffffffffu, dot_raw, 4);
-    dot_raw += __shfl_xor_sync(0xffffffffu, dot_raw, 2);
-    dot_raw += __shfl_xor_sync(0xffffffffu, dot_raw, 1);
-
-    float score = dot_raw * ks * attn_scale;
-    if (w == 0) {
-      m = score;
-      l = 1.0f;
-      acc_lo = vs * vw_lo;
-      acc_hi = vs * vw_hi;
-    } else {
-      float m_new = fmaxf(m, score);
-      float alpha = expf(m - m_new);
-      float p_w = expf(score - m_new);
-      l = l * alpha + p_w;
-      float p_vs = p_w * vs;
-      acc_lo = acc_lo * alpha + p_vs * vw_lo;
-      acc_hi = acc_hi * alpha + p_vs * vw_hi;
-      m = m_new;
+    for (int w = (nv_i & ~3); w < nv_i; ++w) {
+      unsigned short p = k_s16[w * 32 + tid];
+      float kw0 = static_cast<float>(static_cast<signed char>(p & 0xffu));
+      float kw1 = static_cast<float>(static_cast<signed char>(p >> 8));
+      float d = q0_s * kw0 + q1_s * kw1;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        d += __shfl_xor_sync(0xffffffffu, d, off);
+      }
+      int lane_w = w & 31;
+      float ks = __shfl_sync(0xffffffffu, (w < 32) ? ks0 : ks1, lane_w);
+      float sc = d * ks;
+      m = fmaxf(m, sc);
+      if (tid == lane_w) {
+        if (w < 32) s_lo = sc;
+        else s_hi = sc;
+      }
     }
+
+    float p_lo = (tid < nv_i) ? expf(s_lo - m) : 0.0f;
+    float p_hi = (tid + 32 < nv_i) ? expf(s_hi - m) : 0.0f;
+    float l = p_lo + p_hi;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      l += __shfl_xor_sync(0xffffffffu, l, off);
+    }
+    float inv_l = 1.0f / fmaxf(l, 1e-20f);
+    float w_lo = p_lo * inv_l * vs0;
+    float w_hi = p_hi * inv_l * vs1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int w = 0; w + 3 < nv_i; w += 4) {
+      float w_src = (w < 32) ? w_lo : w_hi;
+      int lane_base = w & 31;
+      float wt0 = __shfl_sync(0xffffffffu, w_src, lane_base + 0);
+      float wt1 = __shfl_sync(0xffffffffu, w_src, lane_base + 1);
+      float wt2 = __shfl_sync(0xffffffffu, w_src, lane_base + 2);
+      float wt3 = __shfl_sync(0xffffffffu, w_src, lane_base + 3);
+
+      unsigned short pv0 = v_s16[(w + 0) * 32 + tid];
+      unsigned short pv1 = v_s16[(w + 1) * 32 + tid];
+      unsigned short pv2 = v_s16[(w + 2) * 32 + tid];
+      unsigned short pv3 = v_s16[(w + 3) * 32 + tid];
+
+      acc0 = fmaf(wt0, static_cast<float>(static_cast<signed char>(pv0 & 0xffu)), acc0);
+      acc1 = fmaf(wt0, static_cast<float>(static_cast<signed char>(pv0 >> 8)), acc1);
+      acc0 = fmaf(wt1, static_cast<float>(static_cast<signed char>(pv1 & 0xffu)), acc0);
+      acc1 = fmaf(wt1, static_cast<float>(static_cast<signed char>(pv1 >> 8)), acc1);
+      acc0 = fmaf(wt2, static_cast<float>(static_cast<signed char>(pv2 & 0xffu)), acc0);
+      acc1 = fmaf(wt2, static_cast<float>(static_cast<signed char>(pv2 >> 8)), acc1);
+      acc0 = fmaf(wt3, static_cast<float>(static_cast<signed char>(pv3 & 0xffu)), acc0);
+      acc1 = fmaf(wt3, static_cast<float>(static_cast<signed char>(pv3 >> 8)), acc1);
+    }
+    for (int w = (nv_i & ~3); w < nv_i; ++w) {
+      int lane_w = w & 31;
+      float wt = __shfl_sync(0xffffffffu, (w < 32) ? w_lo : w_hi, lane_w);
+      unsigned short pv_w = v_s16[w * 32 + tid];
+      acc0 = fmaf(wt, static_cast<float>(static_cast<signed char>(pv_w & 0xffu)), acc0);
+      acc1 = fmaf(wt, static_cast<float>(static_cast<signed char>(pv_w >> 8)), acc1);
+    }
+
+    unsigned int packed =
+        static_cast<unsigned int>(f32_to_bf16(acc0)) |
+        (static_cast<unsigned int>(f32_to_bf16(acc1)) << 16);
+    reinterpret_cast<unsigned int*>(out + out_base)[tid] = packed;
+  } else {
+    float m = -1e30f;
+    float l = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int w = 0; w < nv_i; ++w) {
+      unsigned short pk_w = k_s16[w * 32 + tid];
+      unsigned short pv_w = v_s16[w * 32 + tid];
+      float kw0 = static_cast<float>(static_cast<signed char>(pk_w & 0xffu));
+      float kw1 = static_cast<float>(static_cast<signed char>(pk_w >> 8));
+      float vw0 = static_cast<float>(static_cast<signed char>(pv_w & 0xffu));
+      float vw1 = static_cast<float>(static_cast<signed char>(pv_w >> 8));
+      float ks = (w == w_i) ? k_sc : bf16_to_f32(k_scale_bf16[scale_base + w]);
+      float vs = (w == w_i) ? v_sc : bf16_to_f32(v_scale_bf16[scale_base + w]);
+
+      float dot = q0_s * kw0 + q1_s * kw1;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      }
+
+      float score = dot * ks;
+      if (w == 0) {
+        m = score;
+        l = 1.0f;
+        acc0 = vs * vw0;
+        acc1 = vs * vw1;
+      } else {
+        float m_new = fmaxf(m, score);
+        float alpha = expf(m - m_new);
+        float p_w = expf(score - m_new);
+        l = l * alpha + p_w;
+        float p_vs = p_w * vs;
+        acc0 = acc0 * alpha + p_vs * vw0;
+        acc1 = acc1 * alpha + p_vs * vw1;
+        m = m_new;
+      }
+    }
+    float inv_l = 1.0f / fmaxf(l, 1e-20f);
+    unsigned int packed =
+        static_cast<unsigned int>(f32_to_bf16(acc0 * inv_l)) |
+        (static_cast<unsigned int>(f32_to_bf16(acc1 * inv_l)) << 16);
+    reinterpret_cast<unsigned int*>(out + out_base)[tid] = packed;
   }
-
-  float inv_l = 1.0f / l;
-  out[out_base + tid] = f32_to_bf16(acc_lo * inv_l);
-  out[out_base + tid + 32] = f32_to_bf16(acc_hi * inv_l);
 }
 
 extern "C" __global__ void ftt_copy_slots_u32(
@@ -889,6 +1060,484 @@ extern "C" __global__ void ftt_temp_qkv_rope_bwd_bf16(
   ftt_temp_qkv_rope_bwd_impl<unsigned short>(
       dq_rot, dk_rot, dv, cos_bf, sin_bf, dqkv_out, B, T_len, F, H, head_dim);
 }
+
+__device__ __forceinline__ unsigned char f32_to_e4m3_byte(float val) {
+  unsigned int u = __float_as_uint(val);
+  unsigned int sign = (u >> 24) & 0x80u;
+  unsigned int abs_u = u & 0x7fffffffu;
+  if (abs_u > 0x7f800000u) {
+    return static_cast<unsigned char>(sign | 0x7fu);
+  }
+  if (abs_u >= 0x43e00000u) {
+    return static_cast<unsigned char>(sign | 0x7eu);
+  }
+  if (abs_u <= 0x3a800000u) {
+    return static_cast<unsigned char>(sign);
+  }
+  int exp_f32 = static_cast<int>((abs_u >> 23) & 0xffu) - 127;
+  unsigned int mant_f32 = (abs_u & 0x7fffffu) | 0x800000u;
+  if (exp_f32 < -6) {
+    int shift = 14 - exp_f32;
+    unsigned int q = mant_f32 >> shift;
+    unsigned int rem = mant_f32 & ((1u << shift) - 1u);
+    unsigned int half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (q & 1u) != 0u)) {
+      ++q;
+    }
+    return static_cast<unsigned char>(sign | q);
+  }
+  int e_e4m3 = exp_f32 + 7;
+  unsigned int mant3 = (abs_u >> 20) & 0x7u;
+  unsigned int rem = abs_u & 0xfffffu;
+  unsigned int half = 0x80000u;
+  if (rem > half || (rem == half && (mant3 & 1u) != 0u)) {
+    ++mant3;
+    if (mant3 == 8u) {
+      mant3 = 0u;
+      ++e_e4m3;
+    }
+  }
+  unsigned int payload = (static_cast<unsigned int>(e_e4m3) << 3) | mant3;
+  if (payload > 0x7eu) {
+    payload = 0x7eu;
+  }
+  return static_cast<unsigned char>(sign | payload);
+}
+
+__device__ __forceinline__ unsigned short f32x2_to_e4m3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  unsigned short out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(b), "f"(a));
+  return out;
+#else
+  unsigned short lo = static_cast<unsigned short>(f32_to_e4m3_byte(a));
+  unsigned short hi = static_cast<unsigned short>(f32_to_e4m3_byte(b));
+  return static_cast<unsigned short>(lo | (hi << 8));
+#endif
+}
+
+extern "C" __global__ void ftt_bf16_amax_blocks(
+    const uint4* __restrict__ src_u4,
+    float* __restrict__ block_max,
+    long long num_vec8) {
+  float local_max = 0.0f;
+  long long stride = static_cast<long long>(gridDim.x) *
+                     static_cast<long long>(blockDim.x);
+  for (long long i = static_cast<long long>(blockIdx.x) *
+                         static_cast<long long>(blockDim.x) +
+                     static_cast<long long>(threadIdx.x);
+       i < num_vec8; i += stride) {
+    uint4 v = src_u4[i];
+    unsigned int words[4] = {v.x, v.y, v.z, v.w};
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      unsigned short lo = static_cast<unsigned short>(words[k] & 0xffffu);
+      unsigned short hi = static_cast<unsigned short>(words[k] >> 16);
+      local_max = fmaxf(local_max, fabsf(bf16_to_f32(lo)));
+      local_max = fmaxf(local_max, fabsf(bf16_to_f32(hi)));
+    }
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+
+  __shared__ float smem[8];
+  int tid = static_cast<int>(threadIdx.x);
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  if (lane == 0) {
+    smem[warp_id] = local_max;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float v = (lane < 8) ? smem[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    if (tid == 0) {
+      block_max[blockIdx.x] = v;
+    }
+  }
+}
+
+extern "C" __global__ void ftt_bf16_to_fp8_e4m3(
+    const uint4* __restrict__ src_u4,
+    const float* __restrict__ block_max,
+    uint2* __restrict__ dst_u2,
+    float* __restrict__ scale_out,
+    long long num_vec8,
+    int num_blocks_red) {
+  int tid = static_cast<int>(threadIdx.x);
+  float v = (tid < num_blocks_red) ? block_max[tid] : 0.0f;
+  for (int off = 16; off > 0; off >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+  }
+
+  __shared__ float smem[8];
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  if (lane == 0) {
+    smem[warp_id] = v;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float w = (lane < 8) ? smem[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) {
+      w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, off));
+    }
+    if (tid == 0) {
+      smem[0] = w;
+    }
+  }
+  __syncthreads();
+
+  float eff_amax = fmaxf(smem[0], 1e-12f);
+  float inv_scale = 440.0f / eff_amax;
+  if (blockIdx.x == 0 && tid == 0) {
+    *scale_out = eff_amax * (1.0f / 440.0f);
+  }
+
+  long long stride = static_cast<long long>(gridDim.x) *
+                     static_cast<long long>(blockDim.x);
+  for (long long i = static_cast<long long>(blockIdx.x) *
+                         static_cast<long long>(blockDim.x) +
+                     static_cast<long long>(tid);
+       i < num_vec8; i += stride) {
+    uint4 v4 = src_u4[i];
+    float f0 = bf16_to_f32(static_cast<unsigned short>(v4.x & 0xffffu)) * inv_scale;
+    float f1 = bf16_to_f32(static_cast<unsigned short>(v4.x >> 16)) * inv_scale;
+    float f2 = bf16_to_f32(static_cast<unsigned short>(v4.y & 0xffffu)) * inv_scale;
+    float f3 = bf16_to_f32(static_cast<unsigned short>(v4.y >> 16)) * inv_scale;
+    float f4 = bf16_to_f32(static_cast<unsigned short>(v4.z & 0xffffu)) * inv_scale;
+    float f5 = bf16_to_f32(static_cast<unsigned short>(v4.z >> 16)) * inv_scale;
+    float f6 = bf16_to_f32(static_cast<unsigned short>(v4.w & 0xffffu)) * inv_scale;
+    float f7 = bf16_to_f32(static_cast<unsigned short>(v4.w >> 16)) * inv_scale;
+    unsigned short p0 = f32x2_to_e4m3x2(f0, f1);
+    unsigned short p1 = f32x2_to_e4m3x2(f2, f3);
+    unsigned short p2 = f32x2_to_e4m3x2(f4, f5);
+    unsigned short p3 = f32x2_to_e4m3x2(f6, f7);
+    uint2 out_u2;
+    out_u2.x = static_cast<unsigned int>(p0) | (static_cast<unsigned int>(p1) << 16);
+    out_u2.y = static_cast<unsigned int>(p2) | (static_cast<unsigned int>(p3) << 16);
+    dst_u2[i] = out_u2;
+  }
+}
+
+extern "C" __global__ void ftt_add_rms_norm_bf16(
+    unsigned short* residual,
+    const unsigned short* __restrict__ delta,
+    const unsigned short* __restrict__ weight,
+    unsigned short* out_residual,
+    unsigned short* __restrict__ out_normed,
+    long long rows,
+    int D,
+    float eps,
+    int write_residual) {
+  long long r = static_cast<long long>(blockIdx.x);
+  if (r >= rows) {
+    return;
+  }
+  int tid = static_cast<int>(threadIdx.x);
+  long long base = r * static_cast<long long>(D);
+
+  unsigned long long align_mask =
+      reinterpret_cast<unsigned long long>(residual + base) |
+      reinterpret_cast<unsigned long long>(delta + base) |
+      reinterpret_cast<unsigned long long>(weight) |
+      reinterpret_cast<unsigned long long>(out_normed + base) |
+      (write_residual ? reinterpret_cast<unsigned long long>(out_residual + base)
+                      : 0ULL);
+
+  if (D <= 512 && (D & 7) == 0 && (align_mask & 15ULL) == 0ULL) {
+    int num_vec = D >> 3;
+    const uint4* r_u4 = reinterpret_cast<const uint4*>(residual + base);
+    const uint4* d_u4 = reinterpret_cast<const uint4*>(delta + base);
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(weight);
+    uint4* or_u4 =
+        write_residual ? reinterpret_cast<uint4*>(out_residual + base) : nullptr;
+    uint4* on_u4 = reinterpret_cast<uint4*>(out_normed + base);
+
+    float s_vals[2][8];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      int v_idx = c * 32 + tid;
+      if (v_idx < num_vec) {
+        uint4 rv = r_u4[v_idx];
+        uint4 dv = d_u4[v_idx];
+        unsigned int r_w[4] = {rv.x, rv.y, rv.z, rv.w};
+        unsigned int d_w[4] = {dv.x, dv.y, dv.z, dv.w};
+        unsigned int out_w[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float r0 = bf16_to_f32(static_cast<unsigned short>(r_w[k] & 0xffffu));
+          float r1 = bf16_to_f32(static_cast<unsigned short>(r_w[k] >> 16));
+          float d0 = bf16_to_f32(static_cast<unsigned short>(d_w[k] & 0xffffu));
+          float d1 = bf16_to_f32(static_cast<unsigned short>(d_w[k] >> 16));
+          unsigned short s0_bf = f32_to_bf16(r0 + d0);
+          unsigned short s1_bf = f32_to_bf16(r1 + d1);
+          float s0 = bf16_to_f32(s0_bf);
+          float s1 = bf16_to_f32(s1_bf);
+          s_vals[c][2 * k] = s0;
+          s_vals[c][2 * k + 1] = s1;
+          sum_sq += s0 * s0 + s1 * s1;
+          out_w[k] = static_cast<unsigned int>(s0_bf) |
+                     (static_cast<unsigned int>(s1_bf) << 16);
+        }
+        if (write_residual) {
+          uint4 ov;
+          ov.x = out_w[0];
+          ov.y = out_w[1];
+          ov.z = out_w[2];
+          ov.w = out_w[3];
+          or_u4[v_idx] = ov;
+        }
+      }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    }
+    float inv_rms = rsqrtf(sum_sq / static_cast<float>(D) + eps);
+
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      int v_idx = c * 32 + tid;
+      if (v_idx < num_vec) {
+        uint4 wv = w_u4[v_idx];
+        unsigned int w_w[4] = {wv.x, wv.y, wv.z, wv.w};
+        unsigned int out_w[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float w0 = bf16_to_f32(static_cast<unsigned short>(w_w[k] & 0xffffu));
+          float w1 = bf16_to_f32(static_cast<unsigned short>(w_w[k] >> 16));
+          unsigned short n0 = f32_to_bf16(s_vals[c][2 * k] * inv_rms * w0);
+          unsigned short n1 = f32_to_bf16(s_vals[c][2 * k + 1] * inv_rms * w1);
+          out_w[k] = static_cast<unsigned int>(n0) |
+                     (static_cast<unsigned int>(n1) << 16);
+        }
+        uint4 nv;
+        nv.x = out_w[0];
+        nv.y = out_w[1];
+        nv.z = out_w[2];
+        nv.w = out_w[3];
+        on_u4[v_idx] = nv;
+      }
+    }
+    return;
+  }
+
+  float sum_sq = 0.0f;
+  for (int d = tid; d < D; d += 32) {
+    float r_val = bf16_to_f32(residual[base + d]);
+    float d_val = bf16_to_f32(delta[base + d]);
+    unsigned short s_bf = f32_to_bf16(r_val + d_val);
+    float s_val = bf16_to_f32(s_bf);
+    sum_sq += s_val * s_val;
+    if (write_residual) {
+      out_residual[base + d] = s_bf;
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+  }
+  float inv_rms = rsqrtf(sum_sq / static_cast<float>(D) + eps);
+
+  for (int d = tid; d < D; d += 32) {
+    float s_val;
+    if (write_residual) {
+      s_val = bf16_to_f32(out_residual[base + d]);
+    } else {
+      float r_val = bf16_to_f32(residual[base + d]);
+      float d_val = bf16_to_f32(delta[base + d]);
+      s_val = bf16_to_f32(f32_to_bf16(r_val + d_val));
+    }
+    float w_val = bf16_to_f32(weight[d]);
+    out_normed[base + d] = f32_to_bf16(s_val * inv_rms * w_val);
+  }
+}
+
+extern "C" __global__ void ftt_action_head_gather_rmsnorm_bf16(
+    const unsigned short* __restrict__ h,
+    const long long* __restrict__ row_idx,
+    const long long* __restrict__ field_idx,
+    const long long* __restrict__ action_id,
+    const long long* __restrict__ card_id,
+    const long long* __restrict__ space_id,
+    const unsigned short* __restrict__ sem_out,
+    const unsigned short* __restrict__ action_emb_w,
+    const unsigned short* __restrict__ card_emb_w,
+    const unsigned short* __restrict__ space_emb_w,
+    const unsigned short* __restrict__ norm_w,
+    unsigned short* __restrict__ out_normed,
+    long long M,
+    long long N,
+    int F,
+    int D,
+    long long action_space,
+    long long card_vocab,
+    long long space_vocab,
+    float eps) {
+  long long m = static_cast<long long>(blockIdx.x);
+  if (m >= M) {
+    return;
+  }
+
+  long long r = row_idx[m];
+  if (r < 0LL) r = 0LL;
+  if (r >= N) r = N - 1LL;
+
+  long long f = field_idx[m];
+  if (f < 0LL) f = 0LL;
+  if (f >= static_cast<long long>(F)) f = static_cast<long long>(F - 1);
+
+  long long a = action_id[m];
+  if (a < 0LL) a = 0LL;
+  if (a >= action_space) a = action_space - 1LL;
+
+  long long c = card_id[m];
+  if (c < 0LL) c = 0LL;
+  if (c >= card_vocab) c = card_vocab - 1LL;
+
+  long long s = space_id[m];
+  if (s < 0LL) s = 0LL;
+  if (s >= space_vocab) s = space_vocab - 1LL;
+
+  int tid = static_cast<int>(threadIdx.x);
+  long long d_ll = static_cast<long long>(D);
+  long long f_ll = static_cast<long long>(F);
+  long long h_f_off = (r * f_ll + f) * d_ll;
+  long long h_g_off = (r * f_ll + (f_ll - 1LL)) * d_ll;
+  long long m_off = m * d_ll;
+  long long a_off = a * d_ll;
+  long long c_off = c * d_ll;
+  long long s_off = s * d_ll;
+
+  float local_ss = 0.0f;
+  for (int d = tid; d < D; d += 256) {
+    float v0 = bf16_to_f32(h[h_f_off + d]);
+    float v1 = bf16_to_f32(h[h_g_off + d]);
+    float a_e = bf16_to_f32(action_emb_w[a_off + d]);
+    float c_e = bf16_to_f32(card_emb_w[c_off + d]);
+    float s_e = bf16_to_f32(space_emb_w[s_off + d]);
+    float sem = bf16_to_f32(sem_out[m_off + d]);
+    float sum01 = bf16_to_f32(f32_to_bf16(a_e + c_e));
+    float sum012 = bf16_to_f32(f32_to_bf16(sum01 + s_e));
+    float v2 = bf16_to_f32(f32_to_bf16(sum012 + sem));
+    local_ss += v0 * v0 + v1 * v1 + v2 * v2;
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_ss += __shfl_xor_sync(0xffffffffu, local_ss, off);
+  }
+
+  __shared__ float warp_sums[8];
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  if (lane == 0) {
+    warp_sums[warp_id] = local_ss;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float total = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      total += warp_sums[w];
+    }
+    warp_sums[0] = total;
+  }
+  __syncthreads();
+
+  float inv_rms = rsqrtf(warp_sums[0] / static_cast<float>(3 * D) + eps);
+  long long out_base = m * (3LL * d_ll);
+  for (int d = tid; d < D; d += 256) {
+    float v0 = bf16_to_f32(h[h_f_off + d]);
+    float v1 = bf16_to_f32(h[h_g_off + d]);
+    float a_e = bf16_to_f32(action_emb_w[a_off + d]);
+    float c_e = bf16_to_f32(card_emb_w[c_off + d]);
+    float s_e = bf16_to_f32(space_emb_w[s_off + d]);
+    float sem = bf16_to_f32(sem_out[m_off + d]);
+    float sum01 = bf16_to_f32(f32_to_bf16(a_e + c_e));
+    float sum012 = bf16_to_f32(f32_to_bf16(sum01 + s_e));
+    float v2 = bf16_to_f32(f32_to_bf16(sum012 + sem));
+
+    float w0 = bf16_to_f32(norm_w[d]);
+    float w1 = bf16_to_f32(norm_w[d_ll + d]);
+    float w2 = bf16_to_f32(norm_w[2LL * d_ll + d]);
+
+    out_normed[out_base + d] = f32_to_bf16(v0 * inv_rms * w0);
+    out_normed[out_base + d_ll + d] = f32_to_bf16(v1 * inv_rms * w1);
+    out_normed[out_base + 2LL * d_ll + d] = f32_to_bf16(v2 * inv_rms * w2);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void ftt_center_and_cap_logits_impl(
+    const T* __restrict__ raw_logits,
+    const long long* __restrict__ row_offsets,
+    float* __restrict__ out_f32,
+    int num_rows,
+    float logit_cap) {
+  int row = static_cast<int>(blockIdx.x);
+  if (row >= num_rows) {
+    return;
+  }
+  int tid = static_cast<int>(threadIdx.x);
+  long long beg = row_offsets[row];
+  long long end = row_offsets[row + 1];
+  long long cnt = end - beg;
+  if (cnt <= 0LL) {
+    return;
+  }
+
+  float sum = 0.0f;
+  for (long long idx = beg + static_cast<long long>(tid); idx < end;
+       idx += 32LL) {
+    sum += load_elem(raw_logits + idx);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  }
+
+  float mean = sum / static_cast<float>(cnt);
+  bool apply_cap = (logit_cap > 0.0f);
+  for (long long idx = beg + static_cast<long long>(tid); idx < end;
+       idx += 32LL) {
+    float c = load_elem(raw_logits + idx) - mean;
+    if (apply_cap) {
+      c = logit_cap * tanhf(c / logit_cap);
+    }
+    out_f32[idx] = c;
+  }
+}
+
+extern "C" __global__ void ftt_center_and_cap_logits_bf16(
+    const unsigned short* __restrict__ raw_logits,
+    const long long* __restrict__ row_offsets,
+    float* __restrict__ out_f32,
+    int num_rows,
+    float logit_cap) {
+  ftt_center_and_cap_logits_impl<unsigned short>(
+      raw_logits, row_offsets, out_f32, num_rows, logit_cap);
+}
+
+extern "C" __global__ void ftt_center_and_cap_logits_f32(
+    const float* __restrict__ raw_logits,
+    const long long* __restrict__ row_offsets,
+    float* __restrict__ out_f32,
+    int num_rows,
+    float logit_cap) {
+  ftt_center_and_cap_logits_impl<float>(
+      raw_logits, row_offsets, out_f32, num_rows, logit_cap);
+}
 )CUDA";
 
 const DeviceKernelModule& GetOrCompileModule(int device_index) {
@@ -1011,6 +1660,13 @@ const DeviceKernelModule& GetOrCompileModule(int device_index) {
   load_fn(&mod.temp_qkv_rope_fwd_bf16, "ftt_temp_qkv_rope_fwd_bf16");
   load_fn(&mod.temp_qkv_rope_bwd_f32, "ftt_temp_qkv_rope_bwd_f32");
   load_fn(&mod.temp_qkv_rope_bwd_bf16, "ftt_temp_qkv_rope_bwd_bf16");
+  load_fn(&mod.bf16_amax_blocks, "ftt_bf16_amax_blocks");
+  load_fn(&mod.bf16_to_fp8_e4m3, "ftt_bf16_to_fp8_e4m3");
+  load_fn(&mod.add_rms_norm_bf16, "ftt_add_rms_norm_bf16");
+  load_fn(&mod.action_head_gather_rmsnorm_bf16,
+          "ftt_action_head_gather_rmsnorm_bf16");
+  load_fn(&mod.center_and_cap_logits_bf16, "ftt_center_and_cap_logits_bf16");
+  load_fn(&mod.center_and_cap_logits_f32, "ftt_center_and_cap_logits_f32");
 
   auto inserted = state.device_modules.emplace(device_index, mod);
   return inserted.first->second;
@@ -1660,6 +2316,329 @@ void LaunchFttTempQkvPermuteRopeBwdKernel(
       params, nullptr);
   TORCH_CHECK(res == CUDA_SUCCESS,
               "cuLaunchKernel(ftt_temp_qkv_rope_bwd) failed: ",
+              FormatCuError(state.cu, res));
+}
+
+void LaunchFttQuantizeBf16ToFp8Kernel(const torch::Tensor& x_bf16,
+                                      torch::Tensor& x_fp8,
+                                      torch::Tensor& x_scale_f32) {
+  TORCH_CHECK(
+      FttCudaKernelsAvailable(),
+      "LaunchFttQuantizeBf16ToFp8Kernel: FTT CUDA kernels are unavailable");
+  TORCH_CHECK(x_bf16.is_cuda(), "x_bf16 must be a CUDA tensor");
+  TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.is_contiguous(),
+              "x_bf16 must be contiguous bfloat16");
+  const c10::Device dev = x_bf16.device();
+  TORCH_CHECK(x_fp8.device() == dev &&
+                  x_fp8.scalar_type() == torch::kFloat8_e4m3fn &&
+                  x_fp8.is_contiguous() && x_fp8.numel() == x_bf16.numel(),
+              "x_fp8 must be contiguous float8_e4m3fn matching x_bf16 numel/device");
+  TORCH_CHECK(x_scale_f32.device() == dev &&
+                  x_scale_f32.scalar_type() == torch::kFloat32 &&
+                  x_scale_f32.is_contiguous() && x_scale_f32.numel() == 1,
+              "x_scale_f32 must be contiguous float32 with numel == 1 on x_bf16 device");
+
+  const int64_t numel = x_bf16.numel();
+  if (numel == 0) {
+    x_scale_f32.fill_(1e-12f * (1.0f / 440.0f));
+    return;
+  }
+
+  TORCH_CHECK(numel % 8 == 0,
+              "LaunchFttQuantizeBf16ToFp8Kernel requires numel divisible by 8");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x_bf16.data_ptr()) % 16 == 0,
+              "LaunchFttQuantizeBf16ToFp8Kernel requires 16-byte aligned x_bf16");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x_fp8.data_ptr()) % 8 == 0,
+              "LaunchFttQuantizeBf16ToFp8Kernel requires 8-byte aligned x_fp8");
+
+  const int64_t num_vec8 = numel / 8;
+  const int64_t red_blocks = std::min<int64_t>(128, (num_vec8 + 255) / 256);
+  const int64_t quant_blocks =
+      std::min<int64_t>((num_vec8 + 255) / 256, 65535);
+
+  c10::DeviceGuard device_guard(dev);
+  CUstream stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+  const DeviceKernelModule& mod = GetOrCompileModule(dev.index());
+
+  torch::Tensor block_max =
+      torch::empty({red_blocks}, x_bf16.options().dtype(torch::kFloat32));
+
+  const void* src_ptr = x_bf16.data_ptr();
+  void* block_max_ptr = block_max.data_ptr();
+  long long num_vec8_ll = num_vec8;
+  void* params1[] = {&src_ptr, &block_max_ptr, &num_vec8_ll};
+
+  KernelRuntimeState& state = GetRuntimeState();
+  CUresult res = state.cu.cuLaunchKernel(
+      mod.bf16_amax_blocks, static_cast<unsigned int>(red_blocks), 1u, 1u, 256u,
+      1u, 1u, 0u, stream, params1, nullptr);
+  TORCH_CHECK(res == CUDA_SUCCESS,
+              "cuLaunchKernel(ftt_bf16_amax_blocks) failed: ",
+              FormatCuError(state.cu, res));
+
+  const void* block_max_cptr = block_max.data_ptr();
+  void* dst_ptr = x_fp8.data_ptr();
+  void* scale_ptr = x_scale_f32.data_ptr();
+  int num_blocks_red = static_cast<int>(red_blocks);
+  void* params2[] = {&src_ptr,   &block_max_cptr, &dst_ptr,
+                     &scale_ptr, &num_vec8_ll,    &num_blocks_red};
+
+  res = state.cu.cuLaunchKernel(
+      mod.bf16_to_fp8_e4m3, static_cast<unsigned int>(quant_blocks), 1u, 1u,
+      256u, 1u, 1u, 0u, stream, params2, nullptr);
+  TORCH_CHECK(res == CUDA_SUCCESS,
+              "cuLaunchKernel(ftt_bf16_to_fp8_e4m3) failed: ",
+              FormatCuError(state.cu, res));
+}
+
+void LaunchFttAddRmsNormKernel(
+    const torch::Tensor& residual,
+    const torch::Tensor& delta,
+    const torch::Tensor& weight,
+    double eps,
+    torch::Tensor& out_residual,
+    torch::Tensor& out_normed,
+    bool write_residual) {
+  TORCH_CHECK(FttCudaKernelsAvailable(),
+              "LaunchFttAddRmsNormKernel: FTT CUDA kernels are unavailable");
+  TORCH_CHECK(residual.is_cuda(), "residual must be a CUDA tensor");
+  const c10::Device dev = residual.device();
+  TORCH_CHECK(residual.scalar_type() == torch::kBFloat16 &&
+                  residual.dim() >= 1 && residual.is_contiguous(),
+              "residual must be contiguous bfloat16 [..., D]");
+  const int64_t D = residual.size(-1);
+  TORCH_CHECK(D > 0 && D <= std::numeric_limits<int>::max(),
+              "residual D must be positive and fit in int");
+
+  auto check_match = [&](const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(t.device() == dev && t.scalar_type() == torch::kBFloat16 &&
+                    t.is_contiguous() && t.sizes() == residual.sizes(),
+                name,
+                " must be contiguous bfloat16 matching residual shape/device");
+  };
+  check_match(delta, "delta");
+  check_match(out_residual, "out_residual");
+  check_match(out_normed, "out_normed");
+
+  TORCH_CHECK(weight.device() == dev &&
+                  weight.scalar_type() == torch::kBFloat16 &&
+                  weight.dim() == 1 && weight.size(0) == D &&
+                  weight.is_contiguous(),
+              "weight must be contiguous bfloat16 [D] on residual device");
+
+  const int64_t rows = residual.numel() / D;
+  if (rows == 0) {
+    return;
+  }
+  TORCH_CHECK(rows <= std::numeric_limits<unsigned int>::max(),
+              "LaunchFttAddRmsNormKernel gridDimX overflow");
+
+  c10::DeviceGuard device_guard(dev);
+  CUstream stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+  const DeviceKernelModule& mod = GetOrCompileModule(dev.index());
+
+  void* res_ptr = residual.data_ptr();
+  const void* delta_ptr = delta.data_ptr();
+  const void* w_ptr = weight.data_ptr();
+  void* out_res_ptr = out_residual.data_ptr();
+  void* out_norm_ptr = out_normed.data_ptr();
+  long long rows_ll = rows;
+  int d_i = static_cast<int>(D);
+  float eps_f = static_cast<float>(eps);
+  int write_res_i = write_residual ? 1 : 0;
+
+  void* params[] = {&res_ptr,      &delta_ptr, &w_ptr, &out_res_ptr,
+                    &out_norm_ptr, &rows_ll,   &d_i,   &eps_f,
+                    &write_res_i};
+
+  KernelRuntimeState& state = GetRuntimeState();
+  CUresult res = state.cu.cuLaunchKernel(
+      mod.add_rms_norm_bf16, static_cast<unsigned int>(rows), 1u, 1u, 32u, 1u,
+      1u, 0u, stream, params, nullptr);
+  TORCH_CHECK(res == CUDA_SUCCESS,
+              "cuLaunchKernel(ftt_add_rms_norm_bf16) failed: ",
+              FormatCuError(state.cu, res));
+}
+
+void LaunchFttActionHeadGatherRmsNormKernel(
+    const torch::Tensor& h,
+    const torch::Tensor& row_idx,
+    const torch::Tensor& field_idx,
+    const torch::Tensor& action_id,
+    const torch::Tensor& card_id,
+    const torch::Tensor& space_id,
+    const torch::Tensor& sem_out,
+    const torch::Tensor& action_emb_w,
+    const torch::Tensor& card_emb_w,
+    const torch::Tensor& space_emb_w,
+    const torch::Tensor& norm_w,
+    double eps,
+    torch::Tensor& out_normed) {
+  TORCH_CHECK(
+      FttCudaKernelsAvailable(),
+      "LaunchFttActionHeadGatherRmsNormKernel: FTT CUDA kernels are unavailable");
+  TORCH_CHECK(h.is_cuda(), "h must be a CUDA tensor");
+  const c10::Device dev = h.device();
+  TORCH_CHECK(h.scalar_type() == torch::kBFloat16 && h.dim() == 3 &&
+                  h.is_contiguous(),
+              "h must be contiguous bfloat16 [N, F, D]");
+  const int64_t N = h.size(0);
+  const int64_t F = h.size(1);
+  const int64_t D = h.size(2);
+  TORCH_CHECK(F > 0 && F <= std::numeric_limits<int>::max() &&
+                  D > 0 && D <= std::numeric_limits<int>::max(),
+              "h F and D must be positive and fit in int");
+
+  TORCH_CHECK(row_idx.device() == dev &&
+                  row_idx.scalar_type() == torch::kInt64 &&
+                  row_idx.dim() == 1 && row_idx.is_contiguous(),
+              "row_idx must be contiguous int64 [M] on h device");
+  const int64_t M = row_idx.size(0);
+
+  auto check_idx = [&](const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(t.device() == dev && t.scalar_type() == torch::kInt64 &&
+                    t.dim() == 1 && t.size(0) == M && t.is_contiguous(),
+                name, " must be contiguous int64 [M] on h device");
+  };
+  check_idx(field_idx, "field_idx");
+  check_idx(action_id, "action_id");
+  check_idx(card_id, "card_id");
+  check_idx(space_id, "space_id");
+
+  TORCH_CHECK(sem_out.device() == dev &&
+                  sem_out.scalar_type() == torch::kBFloat16 &&
+                  sem_out.dim() == 2 && sem_out.size(0) == M &&
+                  sem_out.size(1) == D && sem_out.is_contiguous(),
+              "sem_out must be contiguous bfloat16 [M, D] on h device");
+
+  auto check_emb = [&](const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(t.device() == dev && t.scalar_type() == torch::kBFloat16 &&
+                    t.dim() == 2 && t.size(0) > 0 && t.size(1) == D &&
+                    t.is_contiguous(),
+                name, " must be contiguous bfloat16 [vocab > 0, D] on h device");
+  };
+  check_emb(action_emb_w, "action_emb_w");
+  check_emb(card_emb_w, "card_emb_w");
+  check_emb(space_emb_w, "space_emb_w");
+
+  TORCH_CHECK(norm_w.device() == dev &&
+                  norm_w.scalar_type() == torch::kBFloat16 &&
+                  norm_w.dim() == 1 && norm_w.size(0) == 3 * D &&
+                  norm_w.is_contiguous(),
+              "norm_w must be contiguous bfloat16 [3*D] on h device");
+  TORCH_CHECK(out_normed.device() == dev &&
+                  out_normed.scalar_type() == torch::kBFloat16 &&
+                  out_normed.dim() == 2 && out_normed.size(0) == M &&
+                  out_normed.size(1) == 3 * D && out_normed.is_contiguous(),
+              "out_normed must be contiguous bfloat16 [M, 3*D] on h device");
+
+  if (M == 0) {
+    return;
+  }
+  TORCH_CHECK(N > 0, "h batch size N must be positive when M > 0");
+  TORCH_CHECK(M <= std::numeric_limits<unsigned int>::max(),
+              "LaunchFttActionHeadGatherRmsNormKernel gridDimX overflow");
+
+  c10::DeviceGuard device_guard(dev);
+  CUstream stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+  const DeviceKernelModule& mod = GetOrCompileModule(dev.index());
+
+  const void* h_ptr = h.data_ptr();
+  const void* row_ptr = row_idx.data_ptr();
+  const void* fld_ptr = field_idx.data_ptr();
+  const void* act_ptr = action_id.data_ptr();
+  const void* card_ptr = card_id.data_ptr();
+  const void* space_ptr = space_id.data_ptr();
+  const void* sem_ptr = sem_out.data_ptr();
+  const void* act_w_ptr = action_emb_w.data_ptr();
+  const void* card_w_ptr = card_emb_w.data_ptr();
+  const void* space_w_ptr = space_emb_w.data_ptr();
+  const void* norm_w_ptr = norm_w.data_ptr();
+  void* out_ptr = out_normed.data_ptr();
+  long long m_ll = M;
+  long long n_ll = N;
+  int f_i = static_cast<int>(F);
+  int d_i = static_cast<int>(D);
+  long long action_space_ll = action_emb_w.size(0);
+  long long card_vocab_ll = card_emb_w.size(0);
+  long long space_vocab_ll = space_emb_w.size(0);
+  float eps_f = static_cast<float>(eps);
+
+  void* params[] = {&h_ptr,           &row_ptr,    &fld_ptr,
+                    &act_ptr,         &card_ptr,   &space_ptr,
+                    &sem_ptr,         &act_w_ptr,  &card_w_ptr,
+                    &space_w_ptr,     &norm_w_ptr, &out_ptr,
+                    &m_ll,            &n_ll,       &f_i,
+                    &d_i,             &action_space_ll,
+                    &card_vocab_ll,   &space_vocab_ll,
+                    &eps_f};
+
+  KernelRuntimeState& state = GetRuntimeState();
+  CUresult res = state.cu.cuLaunchKernel(
+      mod.action_head_gather_rmsnorm_bf16, static_cast<unsigned int>(M), 1u, 1u,
+      256u, 1u, 1u, 0u, stream, params, nullptr);
+  TORCH_CHECK(
+      res == CUDA_SUCCESS,
+      "cuLaunchKernel(ftt_action_head_gather_rmsnorm_bf16) failed: ",
+      FormatCuError(state.cu, res));
+}
+
+void LaunchFttCenterAndCapPackedLogitsKernel(
+    const torch::Tensor& raw_logits,
+    const torch::Tensor& row_offsets,
+    int64_t num_rows,
+    float logit_cap,
+    torch::Tensor& out_f32) {
+  TORCH_CHECK(
+      FttCudaKernelsAvailable(),
+      "LaunchFttCenterAndCapPackedLogitsKernel: FTT CUDA kernels are unavailable");
+  TORCH_CHECK(num_rows >= 0 && num_rows <= std::numeric_limits<int>::max(),
+              "Invalid num_rows for LaunchFttCenterAndCapPackedLogitsKernel");
+  TORCH_CHECK(raw_logits.is_cuda(), "raw_logits must be a CUDA tensor");
+  const c10::Device dev = raw_logits.device();
+  const auto dtype = raw_logits.scalar_type();
+  TORCH_CHECK(dtype == torch::kFloat32 || dtype == torch::kBFloat16,
+              "raw_logits must have float32 or bfloat16 dtype");
+  TORCH_CHECK(raw_logits.dim() == 1 && raw_logits.is_contiguous(),
+              "raw_logits must be contiguous 1D [M]");
+  const int64_t M = raw_logits.size(0);
+
+  TORCH_CHECK(row_offsets.device() == dev &&
+                  row_offsets.scalar_type() == torch::kInt64 &&
+                  row_offsets.dim() == 1 &&
+                  row_offsets.size(0) == num_rows + 1 &&
+                  row_offsets.is_contiguous(),
+              "row_offsets must be contiguous int64 [num_rows + 1] on "
+              "raw_logits device");
+  TORCH_CHECK(out_f32.device() == dev &&
+                  out_f32.scalar_type() == torch::kFloat32 &&
+                  out_f32.dim() == 1 && out_f32.size(0) == M &&
+                  out_f32.is_contiguous(),
+              "out_f32 must be contiguous float32 [M] on raw_logits device");
+
+  if (M == 0 || num_rows == 0) {
+    return;
+  }
+
+  c10::DeviceGuard device_guard(dev);
+  CUstream stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+  const DeviceKernelModule& mod = GetOrCompileModule(dev.index());
+  CUfunction fn = (dtype == torch::kBFloat16) ? mod.center_and_cap_logits_bf16
+                                              : mod.center_and_cap_logits_f32;
+
+  const void* raw_ptr = raw_logits.data_ptr();
+  const void* off_ptr = row_offsets.data_ptr();
+  void* out_ptr = out_f32.data_ptr();
+  int num_rows_i = static_cast<int>(num_rows);
+  float cap_f = logit_cap;
+  void* params[] = {&raw_ptr, &off_ptr, &out_ptr, &num_rows_i, &cap_f};
+
+  KernelRuntimeState& state = GetRuntimeState();
+  CUresult res = state.cu.cuLaunchKernel(
+      fn, static_cast<unsigned int>(num_rows), 1u, 1u, 32u, 1u, 1u, 0u, stream,
+      params, nullptr);
+  TORCH_CHECK(res == CUDA_SUCCESS,
+              "cuLaunchKernel(ftt_center_and_cap_logits) failed: ",
               FormatCuError(state.cu, res));
 }
 

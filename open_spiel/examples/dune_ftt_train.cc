@@ -3,7 +3,7 @@
 // Supports three training modes:
 //   - vrpo:    Value-Regularized Policy Optimization with privileged critic + Q-head
 //   - ppo:     Clipped PPO with two-timescale GAE
-//   - distill: Policy/value distillation from a frozen MLP teacher checkpoint
+//   - distill: Policy/value distillation from a frozen MLP or FTT teacher checkpoint
 
 #include <ATen/autocast_mode.h>
 #include <c10/cuda/CUDAStream.h>
@@ -102,6 +102,8 @@ ABSL_FLAG(int, teacher_mlp_blocks, 32,
           "Fallback residual block count for teacher MLP if sidecar lacks it.");
 ABSL_FLAG(int, teacher_mlp_hidden_dim, 2048,
           "Fallback hidden width for teacher MLP if sidecar lacks it.");
+ABSL_FLAG(std::string, teacher_ftt_ckpt, "",
+          "Frozen FTT teacher checkpoint path for mode=distill.");
 
 ABSL_FLAG(std::string, training_opponent_pool, "",
           "Comma-separated frozen opponent checkpoint paths.");
@@ -127,6 +129,12 @@ ABSL_FLAG(double, logit_cap, 10.0, "Tanh logit cap.");
 ABSL_FLAG(bool, train_amp, true, "Use BF16 autocast during training updates.");
 ABSL_FLAG(bool, rollout_amp, true, "Use BF16 autocast during rollouts.");
 ABSL_FLAG(bool, allow_tf32, true, "Allow TF32 matrix math on CUDA.");
+ABSL_FLAG(bool, trim_padded_chunks, true,
+          "Trim padded sequence length per microbatch and EMA batch to nearest 16-step bucket.");
+ABSL_FLAG(bool, ftt_fp8_rollout, false,
+          "Enable FP8 linear inference cache on FTT rollout evaluators.");
+ABSL_FLAG(bool, ftt_fp8_ema, false,
+          "Enable FP8 linear inference cache during EMA reference prepass.");
 ABSL_FLAG(bool, deterministic, false,
           "Enable deterministic PyTorch/LibTorch algorithms.");
 
@@ -178,6 +186,12 @@ ABSL_FLAG(double, categorical_value_init_sigma, 0.25,
           "Initial Gaussian std for warm-start 0 -> >=2 categorical value head conversion.");
 ABSL_FLAG(bool, allow_categorical_value_transition, false,
           "Allow warm-start conversion from scalar (0 bins) to categorical (>=2 bins) on checkpoint resume.");
+ABSL_FLAG(int, future_readout_dim, 0,
+          "Public future-readout auxiliary head dimension (0=disabled, 5=enabled).");
+ABSL_FLAG(double, future_readout_coef, 0.0,
+          "Loss weight for public future-readout auxiliary head (0=disabled).");
+ABSL_FLAG(bool, allow_future_readout_transition, false,
+          "Allow warm-start addition of public future-readout head (0 -> 5) on checkpoint resume.");
 ABSL_FLAG(bool, use_cpu, false, "Force CPU execution even when CUDA exists.");
 
 namespace {
@@ -261,6 +275,11 @@ std::string ComputeConfigFingerprint(
   }
   if (std::abs(absl::GetFlag(FLAGS_value_coef) - 0.5) > 1e-9) {
     obj["value_coef"] = absl::GetFlag(FLAGS_value_coef);
+  }
+  if (cfg.future_readout_dim > 0 ||
+      absl::GetFlag(FLAGS_future_readout_coef) > 0.0) {
+    obj["future_readout_dim"] = cfg.future_readout_dim;
+    obj["future_readout_coef"] = absl::GetFlag(FLAGS_future_readout_coef);
   }
   return open_spiel::ComputeStringSHA256(
       open_spiel::json::ToString(obj, /*wrap=*/false));
@@ -363,6 +382,9 @@ void SaveFttTrainingBundle(
     extra_meta["value_coef"] = absl::GetFlag(FLAGS_value_coef);
     extra_meta["categorical_value_sigma_ratio"] =
         absl::GetFlag(FLAGS_categorical_value_sigma_ratio);
+  }
+  if (cfg.future_readout_dim > 0) {
+    extra_meta["future_readout_coef"] = absl::GetFlag(FLAGS_future_readout_coef);
   }
   extra_meta["optimizer_filename"] =
       std::filesystem::path(optim_path).filename().string();
@@ -587,6 +609,26 @@ int main(int argc, char** argv) {
               << ").\n";
     return 1;
   }
+  const int aux_dim = absl::GetFlag(FLAGS_future_readout_dim);
+  const double aux_coef = absl::GetFlag(FLAGS_future_readout_coef);
+  if (aux_dim != 0 && aux_dim != open_spiel::dune_ftt::kFttFutureReadoutDim) {
+    std::cerr << "Fatal: --future_readout_dim must be 0 or "
+              << open_spiel::dune_ftt::kFttFutureReadoutDim << " (got "
+              << aux_dim << ").\n";
+    return 1;
+  }
+  if (aux_coef < 0.0) {
+    std::cerr << "Fatal: --future_readout_coef must be >= 0 (got " << aux_coef
+              << ").\n";
+    return 1;
+  }
+  if (aux_coef > 0.0 && aux_dim != open_spiel::dune_ftt::kFttFutureReadoutDim) {
+    std::cerr << "Fatal: --future_readout_coef > 0 requires "
+              << "--future_readout_dim="
+              << open_spiel::dune_ftt::kFttFutureReadoutDim << " (got "
+              << aux_dim << ").\n";
+    return 1;
+  }
 
   if (absl::GetFlag(FLAGS_deterministic)) {
     at::globalContext().setDeterministicAlgorithms(true, /*silent=*/true);
@@ -627,6 +669,7 @@ int main(int argc, char** argv) {
   ftt_cfg.categorical_value_bins = cat_bins;
   ftt_cfg.categorical_value_min = static_cast<float>(cat_vmin);
   ftt_cfg.categorical_value_max = static_cast<float>(cat_vmax);
+  ftt_cfg.future_readout_dim = aux_dim;
 
   std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl> actor;
   std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl> ema_actor;
@@ -637,6 +680,7 @@ int main(int argc, char** argv) {
   uint64_t next_episode_id = 0;
   int64_t ema_updates_absorbed = 0;
   bool did_categorical_transition = false;
+  bool did_future_readout_transition = false;
 
   if (init_mode == "checkpoint") {
     const std::string model_ckpt = absl::GetFlag(FLAGS_model_checkpoint);
@@ -697,6 +741,33 @@ int main(int argc, char** argv) {
       }
     }
 
+    const int64_t req_aux_dim = static_cast<int64_t>(aux_dim);
+    if (req_aux_dim != loaded_cfg.future_readout_dim) {
+      if (loaded_cfg.future_readout_dim == 0 &&
+          req_aux_dim == open_spiel::dune_ftt::kFttFutureReadoutDim &&
+          absl::GetFlag(FLAGS_allow_future_readout_transition)) {
+        actor = open_spiel::dune_ftt::ConvertFttActorToFutureReadout(
+            *actor, req_aux_dim, device);
+        if (ema_actor) {
+          ema_actor = open_spiel::dune_ftt::ConvertFttActorToFutureReadout(
+              *ema_actor, req_aux_dim, device);
+        }
+        ftt_cfg.future_readout_dim = req_aux_dim;
+        did_future_readout_transition = true;
+        std::cout << "[FutureReadout] Added public future-readout aux head ("
+                  << req_aux_dim << " dims) to actor"
+                  << (ema_actor ? " and EMA" : "") << ".\n";
+      } else {
+        std::cerr << "Fatal: checkpoint future_readout_dim="
+                  << loaded_cfg.future_readout_dim
+                  << " does not match requested --future_readout_dim="
+                  << req_aux_dim
+                  << " (pass --allow_future_readout_transition=true only for "
+                     "0 -> 5 warm-start).\n";
+        return 1;
+      }
+    }
+
     if (ftt_cfg.use_privileged_critic && !critic) {
       critic =
           std::make_shared<open_spiel::dune_ftt::DuneFttPrivilegedCriticImpl>(
@@ -753,7 +824,8 @@ int main(int argc, char** argv) {
   if (init_mode == "checkpoint") {
     const std::string optim_ckpt = absl::GetFlag(FLAGS_optim_checkpoint);
     if (!optim_ckpt.empty() && std::filesystem::exists(optim_ckpt)) {
-      optimizer.Load(optim_ckpt, did_categorical_transition);
+      optimizer.Load(optim_ckpt, did_categorical_transition ||
+                                     did_future_readout_transition);
     }
   }
 
@@ -761,6 +833,7 @@ int main(int argc, char** argv) {
   const int eval_batch_size = std::max(1, absl::GetFlag(FLAGS_eval_batch_size));
   const bool rollout_amp = absl::GetFlag(FLAGS_rollout_amp);
   const bool allow_tf32 = absl::GetFlag(FLAGS_allow_tf32);
+  const bool ftt_fp8_rollout = absl::GetFlag(FLAGS_ftt_fp8_rollout);
 
   auto rollout_actor =
       std::make_shared<open_spiel::dune_ftt::DuneFttActorImpl>(ftt_cfg);
@@ -771,23 +844,50 @@ int main(int argc, char** argv) {
   auto learner_eval =
       std::make_shared<open_spiel::dune_ftt::DuneFttBatchedEvaluator>(
           rollout_actor, ftt_cfg, device, /*max_slots=*/learner_max_slots,
-          eval_batch_size, /*timeout_ms=*/2, rollout_amp, allow_tf32);
+          eval_batch_size, /*timeout_ms=*/2, rollout_amp, allow_tf32,
+          /*enable_cuda_graphs=*/true, ftt_fp8_rollout);
 
   // Shared mutex for frozen MLP BatchedEvaluator instances (must outlive them).
   std::shared_mutex mlp_sync_mutex;
 
-  // Optional frozen MLP teacher for mode=distill.
+  // Optional frozen MLP or FTT teacher for mode=distill.
   std::shared_ptr<open_spiel::IGameEvaluator> teacher_eval;
+  std::shared_ptr<open_spiel::dune_ftt::DuneFttBatchedEvaluator>
+      teacher_ftt_eval;
   if (mode == "distill") {
-    const std::string teacher_ckpt = absl::GetFlag(FLAGS_teacher_mlp_ckpt);
-    if (teacher_ckpt.empty()) {
-      std::cerr << "Fatal: --teacher_mlp_ckpt is required when --mode=distill.\n";
+    const std::string teacher_mlp_ckpt = absl::GetFlag(FLAGS_teacher_mlp_ckpt);
+    const std::string teacher_ftt_ckpt = absl::GetFlag(FLAGS_teacher_ftt_ckpt);
+    if (!teacher_mlp_ckpt.empty() && !teacher_ftt_ckpt.empty()) {
+      std::cerr << "Fatal: --teacher_mlp_ckpt and --teacher_ftt_ckpt are "
+                   "mutually exclusive.\n";
       return 1;
     }
-    teacher_eval = LoadFrozenMlpEvaluator(
-        teacher_ckpt, absl::GetFlag(FLAGS_teacher_mlp_hidden_dim),
-        absl::GetFlag(FLAGS_teacher_mlp_blocks), action_dim, eval_batch_size,
-        rollout_amp, allow_tf32, device, &mlp_sync_mutex);
+    if (teacher_mlp_ckpt.empty() && teacher_ftt_ckpt.empty()) {
+      std::cerr << "Fatal: --teacher_mlp_ckpt or --teacher_ftt_ckpt is "
+                   "required when --mode=distill.\n";
+      return 1;
+    }
+    if (!teacher_ftt_ckpt.empty()) {
+      std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl> teacher_actor;
+      open_spiel::dune_ftt::FttConfig teacher_cfg;
+      open_spiel::dune_ftt::LoadFttCheckpoint(
+          teacher_ftt_ckpt, &teacher_actor, nullptr, nullptr, &teacher_cfg,
+          device);
+      teacher_actor->eval();
+      for (auto& p : teacher_actor->parameters()) {
+        p.set_requires_grad(false);
+      }
+      teacher_ftt_eval =
+          std::make_shared<open_spiel::dune_ftt::DuneFttBatchedEvaluator>(
+              teacher_actor, teacher_cfg, device, /*max_slots=*/threads * 4,
+              eval_batch_size, /*timeout_ms=*/2, rollout_amp, allow_tf32,
+              /*enable_cuda_graphs=*/true, ftt_fp8_rollout);
+    } else {
+      teacher_eval = LoadFrozenMlpEvaluator(
+          teacher_mlp_ckpt, absl::GetFlag(FLAGS_teacher_mlp_hidden_dim),
+          absl::GetFlag(FLAGS_teacher_mlp_blocks), action_dim, eval_batch_size,
+          rollout_amp, allow_tf32, device, &mlp_sync_mutex);
+    }
   }
 
   // Optional frozen opponent pool (FTT or MLP).
@@ -815,7 +915,8 @@ int main(int argc, char** argv) {
         opp_eval =
             std::make_shared<open_spiel::dune_ftt::DuneFttBatchedEvaluator>(
                 opp_actor, opp_cfg, device, /*max_slots=*/threads * pool_k,
-                eval_batch_size, /*timeout_ms=*/2, rollout_amp, allow_tf32);
+                eval_batch_size, /*timeout_ms=*/2, rollout_amp, allow_tf32,
+                /*enable_cuda_graphs=*/true, ftt_fp8_rollout);
         pool_ftt_evals.push_back(std::move(opp_eval));
       } else {
         pool_mlp_evals.push_back(LoadFrozenMlpEvaluator(
@@ -876,7 +977,7 @@ int main(int argc, char** argv) {
     open_spiel::dune_ftt::FttRolloutSummary rollout =
         open_spiel::dune_ftt::CollectFttRollouts(
             *game, rcfg, learner_eval, pool_ftt_evals, pool_mlp_evals,
-            teacher_eval);
+            teacher_eval, teacher_ftt_eval);
     const auto t_collect1 = std::chrono::steady_clock::now();
     const double collect_s =
         std::chrono::duration<double>(t_collect1 - t_collect0).count();
@@ -904,6 +1005,8 @@ int main(int argc, char** argv) {
     ucfg.enable_ema_tracking = absl::GetFlag(FLAGS_enable_ema_tracking);
     ucfg.ema_decay = absl::GetFlag(FLAGS_ema_decay);
     ucfg.train_amp = absl::GetFlag(FLAGS_train_amp);
+    ucfg.trim_padded_chunks = absl::GetFlag(FLAGS_trim_padded_chunks);
+    ucfg.ftt_fp8_ema = absl::GetFlag(FLAGS_ftt_fp8_ema);
     ucfg.use_privileged_critic = ftt_cfg.use_privileged_critic;
     ucfg.phase_stratified_advantage_norm =
         absl::GetFlag(FLAGS_phase_stratified_advantage_norm);
@@ -919,6 +1022,7 @@ int main(int argc, char** argv) {
     ucfg.categorical_value_max =
         static_cast<double>(ftt_cfg.categorical_value_max);
     ucfg.categorical_value_sigma_ratio = cat_sigma_ratio;
+    ucfg.future_readout_coef = aux_coef;
     ucfg.global_update = update;
     ucfg.seed = master_seed;
 
@@ -941,7 +1045,7 @@ int main(int argc, char** argv) {
                      "MeanRet: %.4f | Loss: %.6f | PolicyLoss: %.6f | "
                      "ValueLoss: %.6f | QLoss: %.6f | ExplVar: %.4f | "
                      "Entropy: %.4f | ReverseKL: %.6f | MagnetKL: %.6f | "
-                     "mean(V-G_MC)=%.5f | GradNorm: %.4f | LrScale: %.5f%s\n",
+                     "mean(V-G_MC)=%.5f | GradNorm: %.4f | LrScale: %.5f%s%s\n",
                      update, target_end_update, rollout.games_completed,
                      static_cast<unsigned long long>(rollout.total_learner_steps),
                      collect_s, train_s, rollout.avg_ending_round,
@@ -949,6 +1053,9 @@ int main(int argc, char** argv) {
                      stats.value_loss, stats.q_loss, stats.expl_var,
                      stats.entropy, stats.reverse_kl, stats.magnet_kl,
                      stats.mean_v_minus_g, stats.grad_norm, stats.lr_scale,
+                     ucfg.future_readout_coef > 0.0
+                         ? absl::StrFormat(" | AuxLoss: %.6f", stats.aux_loss)
+                         : std::string(),
                      stats.early_stopped ? " | early-stop" : "")
               << std::flush;
 
@@ -997,6 +1104,10 @@ int main(int argc, char** argv) {
   for (auto& pe : pool_ftt_evals) {
     if (pe) pe->Shutdown();
   }
+  if (teacher_ftt_eval) {
+    teacher_ftt_eval->Shutdown();
+  }
+  teacher_ftt_eval.reset();
   teacher_eval.reset();
   pool_mlp_evals.clear();
 

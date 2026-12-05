@@ -201,6 +201,11 @@ struct FttStepBatch {
   torch::Tensor global_pending_intrigue_ids; // [N, 4] int64
   torch::Tensor global_scalars;              // [N, 160] float32
 
+  // Optional contiguous views populated by BuildStepBatchViewsFromRowMajor.
+  torch::Tensor all_card_bags_23;            // [N, 23, 126]
+  torch::Tensor all_tech_bags_8;             // [N, 8, 18]
+  torch::Tensor card_ids_28;                 // [N, 28]
+
   FttStepBatch To(torch::Device device, bool non_blocking = false) const;
 };
 
@@ -225,6 +230,7 @@ struct FttPackedCandidates {
   torch::Tensor v5_ctx;     // [M, dune_semantic::kV5CtxDim] float32
   torch::Tensor v5_item_id; // [M] int64
   std::vector<int64_t> row_offsets; // size N + 1
+  torch::Tensor row_offsets_dev;    // [N + 1] int64 on device
 
   FttPackedCandidates To(torch::Device device, bool non_blocking = false) const;
 };

@@ -1,6 +1,7 @@
 #ifndef OPEN_SPIEL_EXAMPLES_DUNE_FTT_TRAIN_SIM_H_
 #define OPEN_SPIEL_EXAMPLES_DUNE_FTT_TRAIN_SIM_H_
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -34,6 +35,8 @@ struct FttTransition {
   bool is_off_policy = false;  // true if overridden by random_leader_draft or purchase_exploration
   std::vector<float> teacher_probs;  // populated when mode == "distill"
   float teacher_value = 0.0f;
+  int current_vp = 0;
+  std::array<float, 5> future_targets = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct FttEpisodeSeatTrajectory {
@@ -97,7 +100,8 @@ FttRolloutSummary CollectFttRollouts(
     const std::shared_ptr<DuneFttBatchedEvaluator>& learner_eval,
     const std::vector<std::shared_ptr<DuneFttBatchedEvaluator>>& pool_ftt_evals,
     const std::vector<std::shared_ptr<open_spiel::IGameEvaluator>>& pool_mlp_evals,
-    const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval = nullptr);
+    const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval = nullptr,
+    const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval = nullptr);
 
 }  // namespace dune_ftt
 }  // namespace open_spiel

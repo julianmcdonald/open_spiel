@@ -3,6 +3,7 @@
 
 #include <torch/torch.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -68,6 +69,8 @@ struct FttUpdateConfig {
   bool enable_ema_tracking = true;
   double ema_decay = 0.999;
   bool train_amp = true;
+  bool trim_padded_chunks = true;
+  bool ftt_fp8_ema = false;
   bool use_privileged_critic = true;
   bool phase_stratified_advantage_norm = false;
   double acpo_surrogate_clip_neg = 0.0;
@@ -76,6 +79,7 @@ struct FttUpdateConfig {
   double categorical_value_min = -1.0;
   double categorical_value_max = 1.0;
   double categorical_value_sigma_ratio = 0.75;
+  double future_readout_coef = 0.0;
   int64_t global_update = 1;
   uint64_t seed = 11;
 };
@@ -85,6 +89,7 @@ struct FttUpdateStats {
   double policy_loss = 0.0;
   double value_loss = 0.0;
   double q_loss = 0.0;
+  double aux_loss = 0.0;
   double expl_var = 0.0;
   double entropy = 0.0;
   double approx_kl = 0.0;

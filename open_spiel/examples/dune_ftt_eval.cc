@@ -112,6 +112,12 @@ ABSL_FLAG(bool, mlp_fp8_trunk, false,
           "Enable FP8 trunk cache on MLP evaluator.");
 ABSL_FLAG(bool, enable_cuda_graphs, true,
           "Enable CUDA graph capture in FTT batched evaluator.");
+ABSL_FLAG(bool, ftt_fp8_infer, false,
+          "Enable FP8 linear inference cache for both FTT candidate and opponents.");
+ABSL_FLAG(bool, cand_ftt_fp8_infer, false,
+          "Enable FP8 linear inference cache for the FTT candidate.");
+ABSL_FLAG(bool, opp_ftt_fp8_infer, false,
+          "Enable FP8 linear inference cache for FTT opponents.");
 ABSL_FLAG(bool, cand_stateless, false,
           "Reset candidate FTT KV-cache before every decision (single-step memory ablation).");
 ABSL_FLAG(bool, opp_stateless, false,
@@ -198,6 +204,7 @@ std::shared_ptr<SideEvaluator> LoadFttSide(
     bool rollout_amp,
     bool allow_tf32,
     bool enable_cuda_graphs,
+    bool use_fp8_infer,
     torch::Device device) {
   std::shared_ptr<dune_ftt::DuneFttActorImpl> actor;
   dune_ftt::FttConfig ftt_cfg;
@@ -218,7 +225,7 @@ std::shared_ptr<SideEvaluator> LoadFttSide(
   side->ftt->evaluator = std::make_shared<dune_ftt::DuneFttBatchedEvaluator>(
       std::move(actor), ftt_cfg, device, /*max_slots=*/std::max(1, max_slots),
       std::max(1, batch_size), std::max(0, timeout_ms), rollout_amp, allow_tf32,
-      enable_cuda_graphs);
+      enable_cuda_graphs, use_fp8_infer);
   return side;
 }
 
@@ -636,6 +643,11 @@ int RunEval() {
   const bool mlp_fp8_trunk = absl::GetFlag(FLAGS_mlp_fp8_trunk);
   const bool enable_cuda_graphs =
       !deterministic_eval && absl::GetFlag(FLAGS_enable_cuda_graphs);
+  const bool ftt_fp8_infer = absl::GetFlag(FLAGS_ftt_fp8_infer);
+  const bool cand_ftt_fp8_infer =
+      ftt_fp8_infer || absl::GetFlag(FLAGS_cand_ftt_fp8_infer);
+  const bool opp_ftt_fp8_infer =
+      ftt_fp8_infer || absl::GetFlag(FLAGS_opp_ftt_fp8_infer);
   const bool cand_stateless = absl::GetFlag(FLAGS_cand_stateless);
   const bool opp_stateless = absl::GetFlag(FLAGS_opp_stateless);
 
@@ -743,7 +755,8 @@ int RunEval() {
   if (model_type == "ftt") {
     cand_side = LoadFttSide(cand_ckpt, cand_logit_cap, std::max(1, num_threads),
                             cand_batch_size, timeout_ms, rollout_amp,
-                            allow_tf32, enable_cuda_graphs, device);
+                            allow_tf32, enable_cuda_graphs, cand_ftt_fp8_infer,
+                            device);
   } else {
     cand_side = LoadMlpSide(
         cand_ckpt, absl::GetFlag(FLAGS_hidden_dim),
@@ -767,7 +780,8 @@ int RunEval() {
     if (opp_type == "ftt") {
       opp_side = LoadFttSide(p, opp_logit_cap, std::max(1, num_threads) * 3,
                              opp_batch_size, timeout_ms, rollout_amp,
-                             allow_tf32, enable_cuda_graphs, device);
+                             allow_tf32, enable_cuda_graphs, opp_ftt_fp8_infer,
+                             device);
     } else {
       opp_side = LoadMlpSide(
           p, absl::GetFlag(FLAGS_opp_hidden_dim),

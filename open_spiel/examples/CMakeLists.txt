@@ -5,6 +5,10 @@ if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
   add_library(dune_ftt_infer_obj OBJECT
     dune_ftt_fields.cc
     dune_ftt_network.cc
+    dune_ftt_network_ops.cc
+    dune_ftt_network_attention.cc
+    dune_ftt_network_encoder.cc
+    dune_ftt_checkpoint.cc
     dune_ftt_cuda_kernels.cc)
   target_link_libraries(dune_ftt_infer_obj PUBLIC ${TORCH_LIBRARIES})
   target_include_directories(dune_ftt_infer_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

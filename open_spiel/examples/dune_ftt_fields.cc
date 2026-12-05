@@ -1354,6 +1354,7 @@ FttPackedCandidates FttPackedCandidates::To(
   out.v5_ctx = mv(v5_ctx);
   out.v5_item_id = mv(v5_item_id);
   out.row_offsets = row_offsets;
+  out.row_offsets_dev = mv(row_offsets_dev);
   return out;
 }
 
@@ -1808,6 +1809,8 @@ FttPackedCandidates PackFttCandidatesToDevice(
     out.space_id = torch::empty({0}, i64_dev);
     out.v5_ctx = torch::empty({0, dune_semantic::kV5CtxDim}, f_dev_opts);
     out.v5_item_id = torch::empty({0}, i64_dev);
+    out.row_offsets_dev =
+        torch::zeros({static_cast<int64_t>(n + 1)}, i64_dev);
     return out;
   }
 
@@ -1816,8 +1819,9 @@ FttPackedCandidates PackFttCandidatesToDevice(
     staging_opt->pinned = use_pinned;
   }
 
+  const int64_t num_row_offsets = static_cast<int64_t>(n + 1);
   const int64_t total_f = total_m * kFttPackedCandFloatStride;
-  const int64_t total_i = total_m * kFttPackedCandIntStride;
+  const int64_t total_i = total_m * kFttPackedCandIntStride + num_row_offsets;
 
   torch::Tensor f_cpu_buf = ObtainStagingTensor(
       staging_opt ? &staging_opt->cand_f32_cpu : nullptr,
@@ -1865,9 +1869,11 @@ FttPackedCandidates PackFttCandidatesToDevice(
     pos += cnt;
   }
   SPIEL_CHECK_EQ(pos, total_m);
+  std::memcpy(i_dst + 6 * total_m, row_offsets.data(),
+              static_cast<size_t>(num_row_offsets) * sizeof(int64_t));
   const int64_t f_off = total_m * dune_semantic::kSemanticFeatDim +
                         total_m * dune_semantic::kV5CtxDim;
-  const int64_t i_off = 6 * total_m;
+  const int64_t i_off = 6 * total_m + num_row_offsets;
   SPIEL_CHECK_EQ(f_off, total_f);
   SPIEL_CHECK_EQ(i_off, total_i);
 
@@ -1894,6 +1900,8 @@ FttPackedCandidates PackFttCandidatesToDevice(
   out.card_id = SliceFlatField(i_dev, total_m, 1, {total_m}, &i_slice_off);
   out.space_id = SliceFlatField(i_dev, total_m, 1, {total_m}, &i_slice_off);
   out.v5_item_id = SliceFlatField(i_dev, total_m, 1, {total_m}, &i_slice_off);
+  out.row_offsets_dev = i_dev.narrow(0, i_slice_off, num_row_offsets);
+  i_slice_off += num_row_offsets;
   SPIEL_CHECK_EQ(i_slice_off, total_i);
 
   return out;
@@ -2019,6 +2027,16 @@ FttStepBatch BuildStepBatchViewsFromRowMajor(
   out.global_pending_card_id = slice_i1d();
   out.global_pending_intrigue_ids = slice_i(4, {b, 4});
   SPIEL_CHECK_EQ(i_off, kFttPackedStepIntStride);
+
+  out.all_card_bags_23 =
+      f_dev_2d.narrow(1, 4 * kFttPlayerScalarDim, 23 * kFttNumCardIds)
+          .view({b, 23, kFttNumCardIds});
+  out.all_tech_bags_8 =
+      f_dev_2d
+          .narrow(1, 4 * kFttPlayerScalarDim + 23 * kFttNumCardIds,
+                  8 * kFttNumTechIds)
+          .view({b, 8, kFttNumTechIds});
+  out.card_ids_28 = i_dev_2d.narrow(1, 4, 28);
 
   return out;
 }

@@ -52,6 +52,41 @@ void LaunchFttTempQkvPermuteRopeBwdKernel(
     const torch::Tensor& sin_bf, int64_t B, int64_t T, int64_t F, int64_t H,
     int64_t head_dim, torch::Tensor& dqkv_out);
 
+void LaunchFttQuantizeBf16ToFp8Kernel(const torch::Tensor& x_bf16,
+                                      torch::Tensor& x_fp8,
+                                      torch::Tensor& x_scale_f32);
+
+void LaunchFttAddRmsNormKernel(
+    const torch::Tensor& residual,
+    const torch::Tensor& delta,
+    const torch::Tensor& weight,
+    double eps,
+    torch::Tensor& out_residual,
+    torch::Tensor& out_normed,
+    bool write_residual = true);
+
+void LaunchFttActionHeadGatherRmsNormKernel(
+    const torch::Tensor& h,
+    const torch::Tensor& row_idx,
+    const torch::Tensor& field_idx,
+    const torch::Tensor& action_id,
+    const torch::Tensor& card_id,
+    const torch::Tensor& space_id,
+    const torch::Tensor& sem_out,
+    const torch::Tensor& action_emb_w,
+    const torch::Tensor& card_emb_w,
+    const torch::Tensor& space_emb_w,
+    const torch::Tensor& norm_w,
+    double eps,
+    torch::Tensor& out_normed);
+
+void LaunchFttCenterAndCapPackedLogitsKernel(
+    const torch::Tensor& raw_logits,
+    const torch::Tensor& row_offsets,
+    int64_t num_rows,
+    float logit_cap,
+    torch::Tensor& out_f32);
+
 }  // namespace dune_ftt
 }  // namespace open_spiel
 

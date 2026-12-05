@@ -260,6 +260,7 @@ void RunSingleFttEpisode(
     const std::vector<std::shared_ptr<DuneFttBatchedEvaluator>>& pool_ftt_evals,
     const std::vector<std::shared_ptr<open_spiel::IGameEvaluator>>& pool_mlp_evals,
     const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval,
+    const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval,
     WorkerRolloutOutput* out,
     TrainRolloutScratch* scratch) {
   const bool use_ftt_pool = (cfg.pool_type == "ftt");
@@ -413,24 +414,42 @@ void RunSingleFttEpisode(
     size_t chosen_idx = 0;
     bool step_is_off_policy = false;
 
-    if (is_distill && is_learner && teacher_eval != nullptr) {
-      EvalResult t_res = EvaluateMlpState(
-          *dune_state, current_player, legal_actions, teacher_eval,
-          &cands, cfg.logit_cap, &scratch->v5_obs_scratch,
-          &scratch->mlp_obs_scratch);
-      probs = SoftmaxFullActionLogits(t_res.logits, legal_actions);
+    if (is_distill && is_learner &&
+        (teacher_eval != nullptr || teacher_ftt_eval != nullptr)) {
+      if (teacher_ftt_eval != nullptr) {
+        const bool reset_slot = !learner_slot_started[current_player];
+        learner_slot_started[current_player] = true;
+        FttEvalResult t_res = cfg.deterministic_eval
+                                  ? teacher_ftt_eval->EvaluateStepSync(
+                                        slot_id, scratch->step_input, cands,
+                                        field_indices, reset_slot,
+                                        /*advance_pos=*/true)
+                                  : teacher_ftt_eval->EvaluateStep(
+                                        slot_id, scratch->step_input, cands,
+                                        field_indices, reset_slot,
+                                        /*advance_pos=*/true);
+        probs = SoftmaxCompactLogits(t_res.logits, legal_actions.size());
+        step_v_pub = t_res.value;
+        distill_teacher_value = t_res.value;
+      } else {
+        EvalResult t_res = EvaluateMlpState(
+            *dune_state, current_player, legal_actions, teacher_eval,
+            &cands, cfg.logit_cap, &scratch->v5_obs_scratch,
+            &scratch->mlp_obs_scratch);
+        probs = SoftmaxFullActionLogits(t_res.logits, legal_actions);
+        step_v_pub = t_res.value;
+        distill_teacher_value = t_res.value;
+      }
       std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
       chosen_idx = dist(policy_rng[current_player]);
 
       if (cfg.random_leader_draft &&
           dune_state->phase() == di::GamePhase::kLeaderDraft) {
-        std::uniform_int_distribution<size_t> u_pick(0,
-                                                     legal_actions.size() - 1);
+        std::uniform_int_distribution<size_t> u_pick(
+            0, legal_actions.size() - 1);
         chosen_idx = u_pick(policy_rng[current_player]);
       }
 
-      step_v_pub = t_res.value;
-      distill_teacher_value = t_res.value;
       distill_teacher_probs.resize(probs.size());
       for (size_t k = 0; k < probs.size(); ++k) {
         distill_teacher_probs[k] = static_cast<float>(probs[k]);
@@ -534,6 +553,7 @@ void RunSingleFttEpisode(
         tr.teacher_probs = std::move(distill_teacher_probs);
         tr.teacher_value = distill_teacher_value;
       }
+      tr.current_vp = dune_state->GetPlayerVp(current_player);
 
       float step_reward = 0.0f;
       if (dune_shaping::IsSpecimenConversionAction(chosen_action)) {
@@ -595,6 +615,10 @@ void RunSingleFttEpisode(
           : reward_scale;
 
   const int ending_round = dune_state->GetCurrentRound();
+  std::array<int, 4> final_vp = {0, 0, 0, 0};
+  for (int q = 0; q < game.NumPlayers() && q < 4; ++q) {
+    final_vp[q] = dune_state->GetPlayerVp(q);
+  }
   out->games_completed += 1;
   out->sum_ending_round += static_cast<double>(ending_round);
 
@@ -615,13 +639,41 @@ void RunSingleFttEpisode(
       }
     }
 
+    const int placement = 1 + better_count;
+    int max_opp_final_vp = 0;
+    for (int q = 0; q < game.NumPlayers() && q < 4; ++q) {
+      if (q != p) {
+        max_opp_final_vp = std::max(max_opp_final_vp, final_vp[q]);
+      }
+    }
+    int next_r_vp = final_vp[p];
+    int last_seen_round = ending_round + 1;
+    int vp_at_start_of_last_round = final_vp[p];
+    for (size_t idx = seat_steps[p].size(); idx > 0; --idx) {
+      auto& tr = seat_steps[p][idx - 1];
+      if (tr.round_number < last_seen_round) {
+        next_r_vp = vp_at_start_of_last_round;
+        last_seen_round = tr.round_number;
+      }
+      vp_at_start_of_last_round = tr.current_vp;
+      tr.future_targets[0] = std::clamp(
+          static_cast<float>(ending_round - tr.round_number) / 10.0f, 0.0f, 1.0f);
+      tr.future_targets[1] = std::clamp(
+          static_cast<float>(final_vp[p]) / 12.0f, 0.0f, 1.5f);
+      tr.future_targets[2] = std::clamp(
+          static_cast<float>(final_vp[p] - max_opp_final_vp) / 10.0f, -1.0f, 1.0f);
+      tr.future_targets[3] = std::clamp(
+          static_cast<float>(next_r_vp - tr.current_vp) / 4.0f, -0.5f, 1.0f);
+      tr.future_targets[4] = (placement == 1) ? 1.0f : 0.0f;
+    }
+
     FttEpisodeSeatTrajectory traj;
     traj.episode_id = static_cast<int64_t>(episode_id);
     traj.seat = p;
     traj.steps = std::move(seat_steps[p]);
     traj.terminal_return = std::clamp(
         static_cast<float>(terminal_returns[p]) / effective_scale, -1.0f, 1.0f);
-    traj.placement = 1 + better_count;
+    traj.placement = placement;
     traj.ending_round = ending_round;
 
     out->total_learner_steps += traj.steps.size();
@@ -746,13 +798,18 @@ FttRolloutSummary CollectFttRollouts(
     const std::shared_ptr<DuneFttBatchedEvaluator>& learner_eval,
     const std::vector<std::shared_ptr<DuneFttBatchedEvaluator>>& pool_ftt_evals,
     const std::vector<std::shared_ptr<open_spiel::IGameEvaluator>>& pool_mlp_evals,
-    const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval) {
+    const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval,
+    const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval) {
   SPIEL_CHECK_TRUE(learner_eval != nullptr);
+  SPIEL_CHECK_FALSE(teacher_eval != nullptr && teacher_ftt_eval != nullptr);
   const int num_games = std::max(0, cfg.rollout_games);
   const int num_threads = std::max(1, std::min(cfg.threads, std::max(1, num_games)));
 
   if (cfg.deterministic_eval) {
     learner_eval->ResetAllSlots();
+    if (teacher_ftt_eval) {
+      teacher_ftt_eval->ResetAllSlots();
+    }
     for (const auto& pe : pool_ftt_evals) {
       if (pe) pe->ResetAllSlots();
     }
@@ -774,7 +831,8 @@ FttRolloutSummary CollectFttRollouts(
         }
         const uint64_t ep_id = cfg.start_episode_id + static_cast<uint64_t>(g);
         RunSingleFttEpisode(w, ep_id, game, cfg, learner_eval, pool_ftt_evals,
-                            pool_mlp_evals, teacher_eval, &w_out, &scratch);
+                            pool_mlp_evals, teacher_eval, teacher_ftt_eval,
+                            &w_out, &scratch);
       }
     });
   }

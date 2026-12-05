@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <unistd.h>
@@ -4425,6 +4426,472 @@ void FttCheckpointSessionAndEvaluatorTest(
   std::filesystem::remove_all(temp_dir);
 }
 
+class TablePriorEvaluator : public BatchedNNEvaluator {
+ public:
+  explicit TablePriorEvaluator(std::unordered_map<Action, double> weights)
+      : BatchedNNEvaluator(nullptr, 10.0f), weights_(std::move(weights)) {}
+
+  ActionsAndProbs Prior(const State& state) override {
+    const auto legal = state.LegalActions();
+    ActionsAndProbs out;
+    out.reserve(legal.size());
+    if (legal.empty()) return out;
+    double sum = 0.0;
+    for (Action a : legal) {
+      auto it = weights_.find(a);
+      double w = (it != weights_.end()) ? it->second : 1e-6;
+      out.push_back({a, w});
+      sum += w;
+    }
+    if (sum > 0.0) {
+      for (auto& kv : out) {
+        kv.second /= sum;
+      }
+    }
+    return out;
+  }
+
+ private:
+  std::unordered_map<Action, double> weights_;
+};
+
+std::unique_ptr<State> BuildCleanPostPlacementTurnForPlayer0(
+    const std::shared_ptr<const Game>& game, bool consume_atomics) {
+  auto state = game->NewInitialState();
+  auto* dune = static_cast<DuneImperiumState*>(state.get());
+  for (int steps = 0; steps < 1000; ++steps) {
+    if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
+        state->CurrentPlayer() == 0) {
+      break;
+    }
+    state->ApplyAction(state->IsChanceNode() ? state->ChanceOutcomes().front().first
+                                             : state->LegalActions().front());
+  }
+  SPIEL_CHECK_FALSE(state->IsChanceNode());
+  SPIEL_CHECK_EQ(state->CurrentPlayer(), 0);
+  SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+
+  const auto start_legals = state->LegalActions();
+  Action first_card = kInvalidAction;
+  for (Action a : start_legals) {
+    if (IsSelectAgentCardAction(a)) {
+      first_card = a;
+      break;
+    }
+  }
+  SPIEL_CHECK_NE(first_card, kInvalidAction);
+  state->ApplyAction(first_card);
+
+  for (int steps = 0; steps < 100; ++steps) {
+    SPIEL_CHECK_FALSE(state->IsTerminal());
+    if (state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+      continue;
+    }
+    SPIEL_CHECK_EQ(state->CurrentPlayer(), 0);
+    const auto legals = state->LegalActions();
+    const bool only_end_or_atomics =
+        !legals.empty() &&
+        std::find(legals.begin(), legals.end(), kActionEndTurn) != legals.end() &&
+        std::all_of(legals.begin(), legals.end(), [](Action a) {
+          return a == kActionEndTurn || a == kActionFamilyAtomics;
+        });
+    if (only_end_or_atomics) {
+      break;
+    }
+    Action chosen = kInvalidAction;
+    if (std::find(legals.begin(), legals.end(), kActionPlayAgentSolo) != legals.end()) {
+      chosen = kActionPlayAgentSolo;
+    }
+    if (chosen == kInvalidAction) {
+      for (Action a : legals) {
+        if (IsBoardSpaceAction(a)) {
+          chosen = a;
+          break;
+        }
+      }
+    }
+    if (chosen == kInvalidAction) {
+      for (Action a : {kActionTrashSkip, kActionTechAcquireSkip,
+                       kActionTleilaxuAcquireSkip, kActionShippingRecallSkip,
+                       kActionSpaceDreadnoughtSkip, kActionIntrigueChoiceSkip}) {
+        if (std::find(legals.begin(), legals.end(), a) != legals.end()) {
+          chosen = a;
+          break;
+        }
+      }
+    }
+    if (chosen == kInvalidAction) {
+      for (Action a : legals) {
+        if (a != kActionEndTurn && a != kActionFamilyAtomics) {
+          chosen = a;
+          break;
+        }
+      }
+    }
+    SPIEL_CHECK_NE(chosen, kInvalidAction);
+    state->ApplyAction(chosen);
+  }
+
+  dune->SetSpecimensForTesting(0, 0);
+  dune->SetPlayerIntriguesForTesting(0, {});
+
+  if (consume_atomics) {
+    const auto pre_legals = state->LegalActions();
+    if (std::find(pre_legals.begin(), pre_legals.end(), kActionFamilyAtomics) !=
+        pre_legals.end()) {
+      state->ApplyAction(kActionFamilyAtomics);
+      while (!state->IsTerminal() && state->IsChanceNode()) {
+        state->ApplyAction(state->ChanceOutcomes().front().first);
+      }
+    }
+    SPIEL_CHECK_TRUE((state->LegalActions() == std::vector<Action>{kActionEndTurn}));
+  } else {
+    SPIEL_CHECK_TRUE((state->LegalActions() ==
+                      std::vector<Action>{kActionEndTurn, kActionFamilyAtomics}));
+  }
+  return state;
+}
+
+void RootCandidateTranspositionDeduplicationTest(
+    const std::shared_ptr<const Game>& game) {
+  const Action commit0 = kActionCombatCommit0;
+  const Action commit1 = kActionCombatCommit0 + 1;
+  const Action commit2 = kActionCombatCommit0 + 2;
+  const Action commit4 = kActionCombatCommit0 + 4;
+  const Action convert1 = kActionConvertSpecimenToTroop0 + 1;
+  const Action convert2 = kActionConvertSpecimenToTroop0 + 2;
+
+  // Case 1: Deploy + Influence fold + top-K backfill.
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 1);
+    dune->SetPendingInfluenceForTesting(0, Faction::kEmperor, 1);
+    dune->SetPlayerTroopsInGarrisonForTesting(0, 2);
+    dune->SetPlayerTroopsGainedThisTurnForTesting(0, 0);
+    dune->BeginPendingCombatCommitForTesting(0);
+
+    TablePriorEvaluator eval({
+        {commit2, 0.45},
+        {kActionAgentRewardInfluenceEmperor, 0.35},
+        {commit1, 0.12},
+        {commit0, 0.08},
+    });
+    const auto legal = state->LegalActions();
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    auto [cands, priors] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state, 0, &eval, sorted, /*fixed_top_k=*/2,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands.size(), 2);
+    SPIEL_CHECK_EQ(cands[0], commit2);
+    SPIEL_CHECK_EQ(cands[1], commit1);
+    SPIEL_CHECK_LT(std::abs(priors[0] - 0.80), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors[1] - 0.12), 1e-4);
+
+    // Forced-include that already folded into index 0 must neither re-append
+    // nor double-count prior mass nor clear stage1_high_conf_prior_skip.
+    const auto setup_folded = BuildSHCandidateSetup(
+        *state, dune, /*search_player=*/0, legal, raw_prior, sorted, &eval,
+        /*fixed_top_k=*/2, /*all_buy_candidates=*/false,
+        /*rescue_optional_abilities=*/false,
+        /*forced_include_action=*/kActionAgentRewardInfluenceEmperor,
+        MacroSpaceConfig{}, /*prior_log_ratio_weight=*/0.02,
+        /*stage1_high_conf_prior_skip=*/0.90, &eval);
+    SPIEL_CHECK_EQ(setup_folded.ordered_candidates.size(), 2);
+    SPIEL_CHECK_EQ(setup_folded.ordered_candidates[0], commit2);
+    SPIEL_CHECK_EQ(setup_folded.ordered_candidates[1], commit1);
+    SPIEL_CHECK_LT(std::abs(setup_folded.candidate_priors[0] - 0.80), 1e-4);
+    SPIEL_CHECK_LT(std::abs(setup_folded.eff_stage1_high_conf_prior_skip - 0.90), 1e-9);
+
+    // Distinct forced-include below top-2 appends cleanly and clears skip.
+    const auto setup_distinct = BuildSHCandidateSetup(
+        *state, dune, /*search_player=*/0, legal, raw_prior, sorted, &eval,
+        /*fixed_top_k=*/2, /*all_buy_candidates=*/false,
+        /*rescue_optional_abilities=*/false,
+        /*forced_include_action=*/commit0,
+        MacroSpaceConfig{}, /*prior_log_ratio_weight=*/0.02,
+        /*stage1_high_conf_prior_skip=*/0.90, &eval);
+    SPIEL_CHECK_EQ(setup_distinct.ordered_candidates.size(), 3);
+    SPIEL_CHECK_EQ(setup_distinct.ordered_candidates[0], commit2);
+    SPIEL_CHECK_EQ(setup_distinct.ordered_candidates[1], commit1);
+    SPIEL_CHECK_EQ(setup_distinct.ordered_candidates[2], commit0);
+    SPIEL_CHECK_LT(std::abs(setup_distinct.candidate_priors[2] - 0.08), 1e-4);
+    SPIEL_CHECK_LT(std::abs(setup_distinct.eff_stage1_high_conf_prior_skip), 1e-9);
+  }
+
+  // Case 2: Level-4 Bene Gesserit draws an intrigue card (chance boundary) -> no fold.
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerInfluenceForTesting(0, Faction::kBeneGesserit, 3);
+    dune->SetPendingInfluenceForTesting(0, Faction::kBeneGesserit, 1);
+    dune->SetPlayerTroopsInGarrisonForTesting(0, 2);
+    dune->SetPlayerTroopsGainedThisTurnForTesting(0, 0);
+    dune->BeginPendingCombatCommitForTesting(0);
+
+    TablePriorEvaluator eval({
+        {commit2, 0.50},
+        {kActionAgentRewardInfluenceBeneGesserit, 0.40},
+        {commit0, 0.09},
+        {commit1, 0.01},
+    });
+    const auto legal = state->LegalActions();
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    auto [cands, priors] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state, 0, &eval, sorted, /*fixed_top_k=*/2,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands.size(), 2);
+    SPIEL_CHECK_EQ(cands[0], commit2);
+    SPIEL_CHECK_EQ(cands[1], kActionAgentRewardInfluenceBeneGesserit);
+    SPIEL_CHECK_LT(std::abs(priors[0] - 0.50), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors[1] - 0.40), 1e-4);
+  }
+
+  // Case 3: Level-4 Emperor grants +2 troops unlocking Commit4 -> no fold.
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 3);
+    dune->SetPendingInfluenceForTesting(0, Faction::kEmperor, 1);
+    dune->SetPlayerTroopsInGarrisonForTesting(0, 2);
+    dune->SetPlayerTroopsGainedThisTurnForTesting(0, 0);
+    dune->BeginPendingCombatCommitForTesting(0);
+
+    TablePriorEvaluator eval({
+        {commit4, 0.60},
+        {commit2, 0.50},
+        {kActionAgentRewardInfluenceEmperor, 0.40},
+        {commit0, 0.09},
+        {commit1, 0.01},
+    });
+    const auto legal = state->LegalActions();
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    auto [cands, priors] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state, 0, &eval, sorted, /*fixed_top_k=*/2,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands.size(), 2);
+    SPIEL_CHECK_EQ(cands[0], commit2);
+    SPIEL_CHECK_EQ(cands[1], kActionAgentRewardInfluenceEmperor);
+    SPIEL_CHECK_LT(std::abs(priors[0] - 0.50), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors[1] - 0.40), 1e-4);
+  }
+
+  // Case 4: Specimen splits (1 + 1 == 2) + Influence permutation, plus EndTurn separation.
+  {
+    auto state_pending =
+        BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune_p = static_cast<DuneImperiumState*>(state_pending.get());
+    dune_p->SetSpecimensForTesting(0, 2);
+    dune_p->SetPlayerInfluenceForTesting(0, Faction::kSpacingGuild, 0);
+    dune_p->SetPendingInfluenceForTesting(0, Faction::kSpacingGuild, 1);
+
+    TablePriorEvaluator eval_p({
+        {convert1, 0.45},
+        {convert2, 0.35},
+        {kActionAgentRewardInfluenceSpacingGuild, 0.20},
+    });
+    const auto legal_p = state_pending->LegalActions();
+    const auto raw_p = eval_p.Prior(*state_pending);
+    const auto sorted_p = GetSortedCandidatesByPrior(raw_p, legal_p);
+    auto [cands_p, priors_p] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state_pending, 0, &eval_p, sorted_p, /*fixed_top_k=*/5,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands_p.size(), 1);
+    SPIEL_CHECK_EQ(cands_p[0], convert1);
+    SPIEL_CHECK_LT(std::abs(priors_p[0] - 1.00), 1e-4);
+
+    auto state_free =
+        BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune_f = static_cast<DuneImperiumState*>(state_free.get());
+    dune_f->SetSpecimensForTesting(0, 2);
+
+    TablePriorEvaluator eval_f({
+        {convert1, 0.45},
+        {convert2, 0.35},
+        {kActionEndTurn, 0.20},
+    });
+    const auto legal_f = state_free->LegalActions();
+    const auto raw_f = eval_f.Prior(*state_free);
+    const auto sorted_f = GetSortedCandidatesByPrior(raw_f, legal_f);
+    auto [cands_f, priors_f] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state_free, 0, &eval_f, sorted_f, /*fixed_top_k=*/5,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands_f.size(), 2);
+    SPIEL_CHECK_EQ(cands_f[0], convert1);
+    SPIEL_CHECK_EQ(cands_f[1], kActionEndTurn);
+    SPIEL_CHECK_LT(std::abs(priors_f[0] - 0.80), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors_f[1] - 0.20), 1e-4);
+  }
+
+  // Case 5: Two commuting Plot Intrigues (A -> B == B -> A, sorting |intr_disc=[...]).
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerInfluenceForTesting(0, Faction::kSpacingGuild, 0);
+    dune->SetPlayerIntriguesForTesting(
+        0, {kIntrigueGuildAuthorization, kIntrigueCharisma});
+
+    const Action play_ga =
+        kActionPlayIntriguePlotCard0 + kIntrigueGuildAuthorization;
+    const Action play_charisma = kActionPlayIntriguePlotCard0 + kIntrigueCharisma;
+    TablePriorEvaluator eval({
+        {play_ga, 0.50},
+        {play_charisma, 0.35},
+        {kActionEndTurn, 0.15},
+    });
+    const auto legal = state->LegalActions();
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    auto [cands, priors] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state, 0, &eval, sorted, /*fixed_top_k=*/5,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands.size(), 2);
+    SPIEL_CHECK_EQ(cands[0], play_ga);
+    SPIEL_CHECK_EQ(cands[1], kActionEndTurn);
+    SPIEL_CHECK_LT(std::abs(priors[0] - 0.85), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors[1] - 0.15), 1e-4);
+  }
+
+  // Case 6: Pre-Atomics chain folds while immediate Family Atomics stays separate.
+  {
+    auto state =
+        BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/false);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetSpecimensForTesting(0, 2);
+    dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 0);
+    dune->SetPendingInfluenceForTesting(0, Faction::kEmperor, 1);
+
+    TablePriorEvaluator eval({
+        {convert1, 0.40},
+        {kActionAgentRewardInfluenceEmperor, 0.30},
+        {convert2, 0.15},
+        {kActionFamilyAtomics, 0.15},
+    });
+    const auto legal = state->LegalActions();
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    auto [cands, priors] = SelectDeduplicatedSHCandidatesAndPriors(
+        *state, 0, &eval, sorted, /*fixed_top_k=*/5,
+        /*all_buy_candidates=*/false, /*rescue_optional_abilities=*/false);
+    SPIEL_CHECK_EQ(cands.size(), 2);
+    SPIEL_CHECK_EQ(cands[0], convert1);
+    SPIEL_CHECK_EQ(cands[1], kActionFamilyAtomics);
+    SPIEL_CHECK_LT(std::abs(priors[0] - 0.85), 1e-4);
+    SPIEL_CHECK_LT(std::abs(priors[1] - 0.15), 1e-4);
+  }
+
+  // Case 7: Pure commutation K==1 "single_candidate" exit + CheckLiveDeadlineFallback.
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 0);
+    dune->SetPlayerInfluenceForTesting(0, Faction::kFremen, 0);
+    dune->SetPendingInfluenceForTesting(0, Faction::kEmperor, 1);
+    dune->SetPendingInfluenceForTesting(0, Faction::kFremen, 1);
+
+    auto eval = std::make_shared<TablePriorEvaluator>(
+        std::unordered_map<Action, double>{
+            {kActionAgentRewardInfluenceEmperor, 0.55},
+            {kActionAgentRewardInfluenceFremen, 0.45},
+        });
+    std::vector<std::shared_ptr<BatchedNNEvaluator>> evals = {eval};
+
+    TurnSearchTree sh_tree;
+    const auto sh_res = SuccessiveHalvingRolloutSearchDecision(
+        *state, 0, &sh_tree, evals,
+        /*reference_rollouts_per_action=*/16, /*min_override_margin=*/0.15,
+        /*decision_seed=*/42ULL);
+    SPIEL_CHECK_EQ(sh_res.action, kActionAgentRewardInfluenceEmperor);
+    SPIEL_CHECK_EQ(sh_res.new_rollouts_executed, 0);
+    SPIEL_CHECK_FALSE(sh_res.overridden);
+    SPIEL_CHECK_EQ(sh_res.termination_reason, "single_candidate");
+
+    TurnSearchTree ad_tree;
+    const auto ad_res = AdaptiveRolloutSearchDecision(
+        *state, 0, &ad_tree, evals,
+        /*reference_rollouts_per_action=*/16, /*min_override_margin=*/0.15,
+        /*decision_seed=*/42ULL);
+    SPIEL_CHECK_EQ(ad_res.action, kActionAgentRewardInfluenceEmperor);
+    SPIEL_CHECK_EQ(ad_res.new_rollouts_executed, 0);
+    SPIEL_CHECK_FALSE(ad_res.overridden);
+    SPIEL_CHECK_EQ(ad_res.termination_reason, "single_candidate");
+
+    DuneSearchResult sr_v1;
+    dune_search_session_internal::CheckLiveDeadlineFallback(
+        sr_v1, sh_res, /*remaining_time_ms=*/10.0, /*is_leader=*/false,
+        /*search_v2=*/false, /*num_cands=*/2);
+    SPIEL_CHECK_FALSE(sr_v1.used_fallback);
+    SPIEL_CHECK_EQ(sr_v1.fallback_reason, "none");
+
+    DuneSearchResult sr_v2;
+    dune_search_session_internal::CheckLiveDeadlineFallback(
+        sr_v2, sh_res, /*remaining_time_ms=*/10.0, /*is_leader=*/true,
+        /*search_v2=*/true, /*num_cands=*/2);
+    SPIEL_CHECK_FALSE(sr_v2.used_fallback);
+    SPIEL_CHECK_EQ(sr_v2.fallback_reason, "none");
+  }
+
+  // Case 8: DeduplicateExpandedMacroCandidates same-root skip and clamp <= 1.0.
+  {
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 0);
+    dune->SetPlayerInfluenceForTesting(0, Faction::kFremen, 0);
+    dune->SetPendingInfluenceForTesting(0, Faction::kEmperor, 1);
+    dune->SetPendingInfluenceForTesting(0, Faction::kFremen, 1);
+
+    TablePriorEvaluator eval({
+        {kActionAgentRewardInfluenceEmperor, 0.55},
+        {kActionAgentRewardInfluenceFremen, 0.45},
+    });
+
+    // Subcase 8a: same-root macro collision does not double-count prior mass.
+    {
+      std::vector<Action> cands = {
+          kActionAgentRewardInfluenceEmperor,
+          kActionAgentRewardInfluenceEmperor,
+      };
+      std::vector<double> priors = {0.80, 0.24};
+      std::vector<Action> grafts = {kInvalidAction, kInvalidAction};
+      std::vector<Action> seconds = {
+          kActionAgentRewardInfluenceFremen,
+          kInvalidAction,
+      };
+      DeduplicateExpandedMacroCandidates(
+          *state, 0, &eval, cands, priors, grafts, seconds);
+      SPIEL_CHECK_EQ(cands.size(), 1);
+      SPIEL_CHECK_EQ(cands[0], kActionAgentRewardInfluenceEmperor);
+      SPIEL_CHECK_EQ(seconds[0], kActionAgentRewardInfluenceFremen);
+      SPIEL_CHECK_LT(std::abs(priors[0] - 0.80), 1e-6);
+    }
+
+    // Subcase 8b: distinct-root macro collision folds and clamps to <= 1.0.
+    {
+      std::vector<Action> cands = {
+          kActionAgentRewardInfluenceEmperor,
+          kActionAgentRewardInfluenceFremen,
+      };
+      std::vector<double> priors = {0.60, 0.50};
+      std::vector<Action> grafts = {kInvalidAction, kInvalidAction};
+      std::vector<Action> seconds = {
+          kActionAgentRewardInfluenceFremen,
+          kActionAgentRewardInfluenceEmperor,
+      };
+      DeduplicateExpandedMacroCandidates(
+          *state, 0, &eval, cands, priors, grafts, seconds);
+      SPIEL_CHECK_EQ(cands.size(), 1);
+      SPIEL_CHECK_EQ(cands[0], kActionAgentRewardInfluenceEmperor);
+      SPIEL_CHECK_LT(std::abs(priors[0] - 1.0), 1e-6);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace dune_imperium
 }  // namespace open_spiel
@@ -4450,6 +4917,10 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "ftt-search") {
     FttCheckpointSessionAndEvaluatorTest(game);
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "transposition") {
+    RootCandidateTranspositionDeduplicationTest(game);
     return 0;
   }
   NativeLegacyDelegationTest(game);
@@ -4498,5 +4969,7 @@ int main(int argc, char** argv) {
   ResumablePonderCacheAndKeyParityTest(game);
   std::cout << "[RUNNING] FttCheckpointSessionAndEvaluatorTest" << std::endl;
   FttCheckpointSessionAndEvaluatorTest(game);
+  std::cout << "[RUNNING] RootCandidateTranspositionDeduplicationTest" << std::endl;
+  RootCandidateTranspositionDeduplicationTest(game);
   std::cout << "[ALL TESTS PASSED]" << std::endl;
 }

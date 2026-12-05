@@ -351,21 +351,20 @@ inline CompoundSearchDecisionResult AdaptiveRolloutSearchDecision(
           ? *precomputed_raw_prior
           : evaluators.front()->Prior(state);
   const auto sorted_by_prior = GetSortedCandidatesByPrior(raw_prior, legal);
-  if (sorted_by_prior.size() <= 1) {
-    Action raw_action = sorted_by_prior.empty() ? legal.front() : sorted_by_prior.front().first;
-    return {raw_action, false, 0.0, 0.0, 0, 0, {}, {}};
-  }
-
-  std::vector<Action> ordered_candidates;
-  ordered_candidates.reserve(4);
-  ordered_candidates.push_back(sorted_by_prior[0].first);
-  ordered_candidates.push_back(sorted_by_prior[1].first);
-
-  if (sorted_by_prior.size() >= 3 && sorted_by_prior[2].second >= 0.025) {
-    ordered_candidates.push_back(sorted_by_prior[2].first);
-    if (sorted_by_prior.size() >= 4 && sorted_by_prior[3].second >= 0.08) {
-      ordered_candidates.push_back(sorted_by_prior[3].first);
-    }
+  auto [ordered_candidates, candidate_priors] =
+      SelectDeduplicatedSHCandidatesAndPriors(
+          state, search_player, evaluators.front().get(), sorted_by_prior,
+          /*fixed_top_k=*/0, /*all_buy_candidates=*/false,
+          /*rescue_optional_abilities=*/false);
+  if (ordered_candidates.size() <= 1) {
+    const Action raw_action = ordered_candidates.empty()
+                                  ? (sorted_by_prior.empty()
+                                         ? legal.front()
+                                         : sorted_by_prior.front().first)
+                                  : ordered_candidates.front();
+    const double raw_prob =
+        candidate_priors.empty() ? 1.0 : candidate_priors.front();
+    return MakeSingleCandidateDecisionResult(raw_action, raw_prob);
   }
 
   const int rollouts_per_action =
@@ -403,47 +402,22 @@ inline SHCandidateSetup BuildSHCandidateSetup(
     Action forced_include_action,
     const MacroSpaceConfig& macro_cfg,
     double prior_log_ratio_weight,
-    double stage1_high_conf_prior_skip) {
+    double stage1_high_conf_prior_skip,
+    BatchedNNEvaluator* rollout_eval = nullptr) {
   SHCandidateSetup setup;
   setup.eff_stage1_high_conf_prior_skip = stage1_high_conf_prior_skip;
 
+  BatchedNNEvaluator* eff_rollout_eval =
+      (rollout_eval != nullptr) ? rollout_eval : prior_eval;
+  size_t forced_idx = static_cast<size_t>(-1);
   auto [ordered_candidates, candidate_priors] =
-      SelectOrderedCandidatesAndPriorsFromSorted(
-          sorted_by_prior, fixed_top_k,
-          all_buy_candidates && IsBuyDecisionState(state));
+      SelectDeduplicatedSHCandidatesAndPriors(
+          state, search_player, eff_rollout_eval, sorted_by_prior,
+          fixed_top_k, all_buy_candidates && IsBuyDecisionState(state),
+          rescue_optional_abilities, forced_include_action, &forced_idx);
 
-  if (rescue_optional_abilities && fixed_top_k > 0) {
-    const bool is_buy = IsBuyDecisionState(state);
-    int rescued_count = 0;
-    for (const auto& [act, prob] : sorted_by_prior) {
-      if (rescued_count >= 3) break;
-      if (IsRescuableOptionalAbilityAction(act, is_buy) &&
-          std::find(ordered_candidates.begin(), ordered_candidates.end(), act) ==
-              ordered_candidates.end()) {
-        ordered_candidates.push_back(act);
-        candidate_priors.push_back(prob);
-        ++rescued_count;
-      }
-    }
-  }
-
-  if (forced_include_action != kInvalidAction &&
-      std::find(legal.begin(), legal.end(), forced_include_action) != legal.end()) {
-    if (std::find(ordered_candidates.begin(), ordered_candidates.end(), forced_include_action) ==
-        ordered_candidates.end()) {
-      double f_prob = 0.0;
-      for (const auto& [act, prob] : raw_prior) {
-        if (act == forced_include_action) {
-          f_prob = prob;
-          break;
-        }
-      }
-      ordered_candidates.push_back(forced_include_action);
-      candidate_priors.push_back(f_prob);
-    }
-    if (!ordered_candidates.empty() && forced_include_action != ordered_candidates[0]) {
-      setup.eff_stage1_high_conf_prior_skip = 0.0;
-    }
+  if (forced_idx != static_cast<size_t>(-1) && forced_idx != 0) {
+    setup.eff_stage1_high_conf_prior_skip = 0.0;
   }
 
   const size_t K_base = ordered_candidates.size();
@@ -451,6 +425,9 @@ inline SHCandidateSetup BuildSHCandidateSetup(
   std::vector<Action> second_actions(K_base, kInvalidAction);
   ExpandMacroSpaceCandidates(
       state, dune, search_player, prior_eval, macro_cfg,
+      ordered_candidates, candidate_priors, graft_actions, second_actions);
+  DeduplicateExpandedMacroCandidates(
+      state, search_player, eff_rollout_eval,
       ordered_candidates, candidate_priors, graft_actions, second_actions);
 
   const size_t K = ordered_candidates.size();
@@ -670,7 +647,8 @@ inline PonderChunkResult RunSHPonderChunk(
         state, dune, search_player, legal, pstate.raw_prior, sorted_by_prior,
         prior_eval, fixed_top_k, all_buy_candidates, rescue_optional_abilities,
         kInvalidAction, macro_cfg, prior_log_ratio_weight,
-        stage1_high_conf_prior_skip);
+        stage1_high_conf_prior_skip,
+        evaluators.empty() ? prior_eval : evaluators.front().get());
     if (setup.ordered_candidates.size() <= 1) {
       pstate.s1_finished = true;
       pstate.early_stopped = true;
@@ -915,13 +893,25 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
       state, dune, search_player, legal, raw_prior, sorted_by_prior,
       prior_eval, fixed_top_k, all_buy_candidates, rescue_optional_abilities,
       forced_include_action, macro_cfg, prior_log_ratio_weight,
-      stage1_high_conf_prior_skip);
+      stage1_high_conf_prior_skip,
+      evaluators.empty() ? prior_eval : evaluators.front().get());
   std::vector<Action>& ordered_candidates = setup.ordered_candidates;
   std::vector<double>& candidate_priors = setup.candidate_priors;
   std::vector<Action>& graft_actions = setup.graft_actions;
   std::vector<Action>& second_actions = setup.second_actions;
   std::vector<double>& prior_penalty = setup.prior_penalty;
   stage1_high_conf_prior_skip = setup.eff_stage1_high_conf_prior_skip;
+
+  if (ordered_candidates.size() <= 1) {
+    const Action raw_action = ordered_candidates.empty()
+                                  ? (sorted_by_prior.empty()
+                                         ? legal.front()
+                                         : sorted_by_prior.front().first)
+                                  : ordered_candidates.front();
+    const double raw_prob =
+        candidate_priors.empty() ? 1.0 : candidate_priors.front();
+    return MakeSingleCandidateDecisionResult(raw_action, raw_prob);
+  }
 
   const size_t K = ordered_candidates.size();
   const Action raw_action = ordered_candidates[0];

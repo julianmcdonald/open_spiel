@@ -1,4 +1,5 @@
 #include <ATen/autocast_mode.h>
+#include <ATen/ops/rms_norm.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -3342,6 +3343,1446 @@ void TestHlGaussCategoricalValueHead() {
   }
 }
 
+void TestFttToFttDistillation() {
+  torch::manual_seed(4242);
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  FttConfig teacher_cfg;
+  teacher_cfg.d_model = 32;
+  teacher_cfg.num_layers = 2;
+  teacher_cfg.num_heads = 2;
+  teacher_cfg.ffn_mult = 2;
+  teacher_cfg.entity_embed_dim = 16;
+  teacher_cfg.temporal_window = 4;
+  teacher_cfg.max_rope_len = 512;
+  teacher_cfg.use_privileged_critic = false;
+  teacher_cfg.enable_q_head = false;
+
+  auto teacher_actor = std::make_shared<DuneFttActorImpl>(teacher_cfg);
+  teacher_actor->to(torch::kCPU);
+  teacher_actor->eval();
+  for (auto& p : teacher_actor->parameters()) {
+    p.set_requires_grad(false);
+  }
+  auto teacher_ftt_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      teacher_actor, teacher_cfg, torch::kCPU, /*max_slots=*/4,
+      /*max_batch_size=*/4, /*timeout_ms=*/1, /*rollout_amp=*/false,
+      /*allow_tf32=*/false, /*enable_cuda_graphs=*/false);
+
+  FttConfig student_cfg;
+  student_cfg.d_model = 48;
+  student_cfg.num_layers = 3;
+  student_cfg.num_heads = 3;
+  student_cfg.ffn_mult = 2;
+  student_cfg.entity_embed_dim = 16;
+  student_cfg.temporal_window = 8;
+  student_cfg.max_rope_len = 512;
+  student_cfg.use_privileged_critic = false;
+  student_cfg.enable_q_head = false;
+
+  auto student_actor = std::make_shared<DuneFttActorImpl>(student_cfg);
+  student_actor->to(torch::kCPU);
+  auto learner_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      student_actor, student_cfg, torch::kCPU, /*max_slots=*/1,
+      /*max_batch_size=*/1, /*timeout_ms=*/1, /*rollout_amp=*/false,
+      /*allow_tf32=*/false, /*enable_cuda_graphs=*/false);
+
+  FttRolloutConfig rcfg;
+  rcfg.mode = "distill";
+  rcfg.rollout_games = 1;
+  rcfg.threads = 1;
+  rcfg.master_seed = 4242;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = false;
+
+  const FttRolloutSummary rollout = CollectFttRollouts(
+      *game, rcfg, learner_eval, {}, {}, nullptr, teacher_ftt_eval);
+
+  FTT_CHECK(rollout.games_completed == 1);
+  FTT_CHECK(rollout.trajectories.size() == 4);
+  FTT_CHECK(rollout.total_learner_steps > 0);
+  FTT_CHECK(learner_eval->GetStats().requests == 0);
+  FTT_CHECK(teacher_ftt_eval->GetStats().requests ==
+            rollout.total_learner_steps);
+
+  for (const auto& traj : rollout.trajectories) {
+    for (const auto& tr : traj.steps) {
+      FTT_CHECK(std::isfinite(tr.teacher_value));
+      FTT_CHECK(tr.teacher_probs.size() == tr.cands.size());
+      double sum_probs = 0.0;
+      for (float p : tr.teacher_probs) {
+        FTT_CHECK(std::isfinite(p) && p >= 0.0f);
+        sum_probs += static_cast<double>(p);
+      }
+      FTT_CHECK(std::abs(sum_probs - 1.0) < 1e-4);
+    }
+  }
+
+  const torch::Tensor out_w_before =
+      student_actor->action_head->out_proj->weight.detach().clone();
+
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = true;
+  opt_cfg.muon_lr = 1e-3;
+  opt_cfg.adam_lr = 1e-3;
+  DuneMuonAdamW opt(student_actor, opt_cfg);
+
+  FttUpdateConfig ucfg;
+  ucfg.mode = "distill";
+  ucfg.use_privileged_critic = false;
+  ucfg.seq_chunk_len = 8;
+  ucfg.microbatch_seqs = 2;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.global_update = 1;
+
+  const FttUpdateStats st = RunFttUpdate(
+      rollout.trajectories, ucfg, student_actor, /*ema_actor=*/nullptr,
+      /*critic=*/nullptr, opt, torch::kCPU);
+  FTT_CHECK(std::isfinite(st.loss));
+  FTT_CHECK(std::isfinite(st.policy_loss) && st.policy_loss >= 0.0);
+  FTT_CHECK(std::isfinite(st.value_loss));
+  FTT_CHECK(st.minibatches_run > 0);
+  FTT_CHECK((student_actor->action_head->out_proj->weight.detach() -
+             out_w_before)
+                .abs()
+                .max()
+                .item<float>() > 0.0f);
+
+  teacher_ftt_eval->Shutdown();
+  learner_eval->Shutdown();
+}
+
+void TestPublicFutureReadoutAuxHead() {
+  torch::manual_seed(9501);
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  // 1. Rollout target extraction check on CPU.
+  FttConfig sim_cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  sim_cfg.use_privileged_critic = false;
+  sim_cfg.enable_q_head = false;
+  sim_cfg.future_readout_dim = kFttFutureReadoutDim;
+
+  auto sim_actor = std::make_shared<DuneFttActorImpl>(sim_cfg);
+  sim_actor->to(torch::kCPU);
+  sim_actor->eval();
+  auto sim_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      sim_actor, sim_cfg, torch::kCPU, /*max_slots=*/4,
+      /*max_batch_size=*/4, /*timeout_ms=*/1, /*rollout_amp=*/false,
+      /*allow_tf32=*/false, /*enable_cuda_graphs=*/false);
+
+  FttRolloutConfig rcfg;
+  rcfg.mode = "ppo";
+  rcfg.rollout_games = 1;
+  rcfg.threads = 1;
+  rcfg.master_seed = 9501;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = false;
+
+  const FttRolloutSummary rollout =
+      CollectFttRollouts(*game, rcfg, sim_eval, {}, {});
+  FTT_CHECK(rollout.games_completed == 1);
+  FTT_CHECK(rollout.trajectories.size() == 4);
+  FTT_CHECK(rollout.total_learner_steps > 0);
+  for (const auto& traj : rollout.trajectories) {
+    const float expected_win = (traj.placement == 1) ? 1.0f : 0.0f;
+    for (const auto& tr : traj.steps) {
+      for (int i = 0; i < 5; ++i) {
+        FTT_CHECK(std::isfinite(tr.future_targets[i]));
+      }
+      FTT_CHECK(tr.future_targets[0] >= 0.0f && tr.future_targets[0] <= 1.0f);
+      FTT_CHECK(tr.future_targets[1] >= 0.0f && tr.future_targets[1] <= 1.5f);
+      FTT_CHECK(tr.future_targets[2] >= -1.0f && tr.future_targets[2] <= 1.0f);
+      FTT_CHECK(tr.future_targets[3] >= -0.5f && tr.future_targets[3] <= 1.0f);
+      FTT_CHECK(tr.future_targets[4] == expected_win);
+    }
+  }
+  sim_eval->Shutdown();
+
+  // 2. ConvertFttActorToFutureReadout bit-exact policy/value parity + shape check.
+  std::vector<CollectedStepSample> samples =
+      CollectRandomDecisionSamples(*game, 16, 9502);
+  std::vector<CollectedStepSample> multi_samples;
+  for (auto& s : samples) {
+    if (s.cands.size() >= 2) {
+      multi_samples.push_back(std::move(s));
+    }
+  }
+  FTT_CHECK(multi_samples.size() >= 6);
+
+  std::vector<const FttStepInput*> step_ptrs;
+  std::vector<const dune_semantic::CandidateActionData*> cand_ptrs;
+  std::vector<std::vector<int64_t>> fidx_rows;
+  for (int i = 0; i < 6; ++i) {
+    step_ptrs.push_back(&multi_samples[i].step);
+    cand_ptrs.push_back(&multi_samples[i].cands);
+    fidx_rows.push_back(multi_samples[i].field_indices);
+  }
+  const FttStepBatch batch = PackFttStepBatch(step_ptrs);
+  const FttPackedCandidates pc = PackFttCandidates(cand_ptrs, fidx_rows);
+  const torch::Tensor ep_ids =
+      torch::tensor({{1, 1, 1}, {2, 2, 2}}, torch::kInt64);
+
+  FttConfig src_cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  src_cfg.use_privileged_critic = false;
+  src_cfg.enable_q_head = false;
+  src_cfg.future_readout_dim = 0;
+
+  auto src = std::make_shared<DuneFttActorImpl>(src_cfg);
+  src->to(torch::kCPU);
+  src->eval();
+  FTT_CHECK(!src->HasFutureReadoutHead());
+  FTT_CHECK(!src->future_readout_out);
+
+  auto dst = ConvertFttActorToFutureReadout(*src, kFttFutureReadoutDim,
+                                            torch::kCPU);
+  dst->eval();
+  FTT_CHECK(dst->HasFutureReadoutHead());
+  FTT_CHECK(static_cast<bool>(dst->future_readout_out));
+  {
+    const auto src_params = src->named_parameters(/*recurse=*/true);
+    const auto dst_params = dst->named_parameters(/*recurse=*/true);
+    FTT_CHECK(dst_params.size() == src_params.size() + 2);
+    for (size_t i = 0; i < src_params.size(); ++i) {
+      FTT_CHECK(dst_params[i].key() == src_params[i].key());
+    }
+    FTT_CHECK(dst_params[src_params.size()].key() ==
+              "future_readout_out.weight");
+    FTT_CHECK(dst_params[src_params.size() + 1].key() ==
+              "future_readout_out.bias");
+  }
+
+  FttActorSequenceOutput src_out;
+  FttActorSequenceOutput dst_out;
+  {
+    torch::NoGradGuard no_grad;
+    src_out = src->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+    dst_out = dst->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+  }
+  FTT_CHECK(!src_out.future_readout.defined());
+  VerifyTensorShapeAndFinite(dst_out.future_readout, {2, 3, kFttFutureReadoutDim},
+                             torch::kFloat32);
+  FTT_CHECK(
+      (dst_out.cand_logits - src_out.cand_logits).abs().max().item<float>() <
+      1e-6f);
+  FTT_CHECK((dst_out.v_pub - src_out.v_pub).abs().max().item<float>() < 1e-6f);
+
+  // 3. SaveFttCheckpoint -> LoadFttCheckpoint round-trip.
+  const std::string ckpt_base = "/tmp/dune_ftt_aux_test_ckpt";
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+  SaveFttCheckpoint(ckpt_base, dst, nullptr, nullptr, dst->cfg_);
+
+  std::shared_ptr<DuneFttActorImpl> loaded;
+  FttConfig loaded_cfg;
+  LoadFttCheckpoint(ckpt_base, &loaded, nullptr, nullptr, &loaded_cfg,
+                    torch::kCPU);
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+
+  FTT_CHECK(loaded != nullptr);
+  FTT_CHECK(loaded_cfg.future_readout_dim == kFttFutureReadoutDim);
+  FTT_CHECK(loaded->HasFutureReadoutHead());
+  loaded->eval();
+  {
+    torch::NoGradGuard no_grad;
+    const FttActorSequenceOutput load_out =
+        loaded->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+    VerifyTensorShapeAndFinite(load_out.future_readout,
+                               {2, 3, kFttFutureReadoutDim}, torch::kFloat32);
+    FTT_CHECK((load_out.future_readout - dst_out.future_readout)
+                  .abs()
+                  .max()
+                  .item<float>() < 1e-6f);
+  }
+
+  // 4. Populate 0-dim optimizer state, 0 -> 5 partial load into dst's optimizer,
+  // then RunFttUpdate with future_readout_coef = 0.10 updates future_readout_out.
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = true;
+  opt_cfg.muon_lr = 1e-3;
+  opt_cfg.adam_lr = 1e-3;
+
+  const std::string opt_path = "/tmp/dune_ftt_aux_test_opt.pt";
+  std::filesystem::remove(opt_path);
+  {
+    DuneMuonAdamW src_opt(src, opt_cfg);
+    FttUpdateConfig src_ucfg;
+    src_ucfg.mode = "ppo";
+    src_ucfg.use_privileged_critic = false;
+    src_ucfg.seq_chunk_len = 8;
+    src_ucfg.microbatch_seqs = 2;
+    src_ucfg.grad_accum_steps = 1;
+    src_ucfg.epochs = 1;
+    src_ucfg.train_amp = false;
+    src_ucfg.future_readout_coef = 0.0;
+    src_ucfg.global_update = 1;
+    const FttUpdateStats src_st =
+        RunFttUpdate(rollout.trajectories, src_ucfg, src, /*ema_actor=*/nullptr,
+                     /*critic=*/nullptr, src_opt, torch::kCPU);
+    FTT_CHECK(std::isfinite(src_st.loss));
+    FTT_CHECK(src_opt.StepCount() >= 1);
+    src_opt.Save(opt_path);
+  }
+
+  DuneMuonAdamW opt(dst, opt_cfg);
+  opt.Load(opt_path, /*allow_partial_mismatch=*/true);
+  std::filesystem::remove(opt_path);
+
+  const torch::Tensor aux_w_before =
+      dst->future_readout_out->weight.detach().clone();
+
+  FttUpdateConfig ucfg;
+  ucfg.mode = "ppo";
+  ucfg.use_privileged_critic = false;
+  ucfg.seq_chunk_len = 8;
+  ucfg.microbatch_seqs = 2;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.future_readout_coef = 0.10;
+  ucfg.global_update = 1;
+
+  const FttUpdateStats st =
+      RunFttUpdate(rollout.trajectories, ucfg, dst, /*ema_actor=*/nullptr,
+                   /*critic=*/nullptr, opt, torch::kCPU);
+  FTT_CHECK(std::isfinite(st.aux_loss) && st.aux_loss > 0.0);
+  FTT_CHECK(std::isfinite(st.loss));
+  FTT_CHECK(
+      (dst->future_readout_out->weight.detach() - aux_w_before)
+          .abs()
+          .max()
+          .item<float>() > 0.0f);
+
+  // 5. ForwardStep invariance when future_readout_out weights are perturbed.
+  dst->eval();
+  FttKvCache cache;
+  cache.Allocate(/*batch_slots=*/1, dst->cfg_, torch::kCPU, torch::kFloat32);
+  const torch::Tensor slot0 = torch::tensor({0}, torch::kInt64);
+  const std::vector<const FttStepInput*> single_step = {&multi_samples[0].step};
+  const std::vector<const dune_semantic::CandidateActionData*> single_cands = {
+      &multi_samples[0].cands};
+  const std::vector<std::vector<int64_t>> single_fidx = {
+      multi_samples[0].field_indices};
+  const FttStepBatch step_batch = PackFttStepBatch(single_step);
+  const FttPackedCandidates step_pc =
+      PackFttCandidates(single_cands, single_fidx);
+
+  FttActorStepOutput step_before;
+  FttActorStepOutput step_after;
+  {
+    torch::NoGradGuard no_grad;
+    cache.ResetSlots({0});
+    step_before = dst->ForwardStep(step_batch, step_pc, cache, slot0,
+                                   /*advance_pos=*/true);
+    dst->future_readout_out->weight.add_(1.0f);
+    cache.ResetSlots({0});
+    step_after = dst->ForwardStep(step_batch, step_pc, cache, slot0,
+                                  /*advance_pos=*/true);
+  }
+  FTT_CHECK(
+      (step_after.cand_logits - step_before.cand_logits)
+          .abs()
+          .max()
+          .item<float>() < 1e-6f);
+  FTT_CHECK((step_after.v_pub - step_before.v_pub).abs().max().item<float>() <
+            1e-6f);
+}
+
+// ---------------------------------------------------------------------------
+// 13. TestFp8QuantizeAndInferenceParity
+// ---------------------------------------------------------------------------
+void TestFp8QuantizeAndInferenceParity() {
+  if (!(torch::cuda::is_available() && FttCudaKernelsAvailable())) {
+    return;
+  }
+
+  torch::manual_seed(9601);
+  const torch::Device cuda_dev(torch::kCUDA, 0);
+  const auto opts_f32 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kFloat32);
+  const auto opts_bf16 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kBFloat16);
+  const auto opts_fp8 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kFloat8_e4m3fn);
+
+  // 1. Direct NVRTC quantizer verification on asymmetric non-uniform [32, 64]
+  //    (indices 0..2047) so swapped byte order fails immediately, plus zeros.
+  {
+    torch::Tensor idx = torch::arange(2048, opts_f32).view({32, 64});
+    torch::Tensor x_raw =
+        (idx - 700.0f) * 0.03125f + torch::sin(idx * 0.17f) * 2.5f;
+    torch::Tensor x_bf16 = x_raw.to(torch::kBFloat16).contiguous();
+    torch::Tensor x_fp8 = torch::empty({32, 64}, opts_fp8);
+    torch::Tensor x_scale = torch::empty({}, opts_f32);
+
+    LaunchFttQuantizeBf16ToFp8Kernel(x_bf16, x_fp8, x_scale);
+
+    torch::Tensor x_ref_f32 = x_bf16.to(torch::kFloat32);
+    const float exp_amax =
+        std::max(x_ref_f32.abs().max().item<float>(), 1e-12f);
+    const float exp_scale = exp_amax * (1.0f / 440.0f);
+    const float got_scale = x_scale.item<float>();
+    FTT_CHECK_MSG(
+        std::abs(got_scale - exp_scale) <= 1e-5f * exp_scale,
+        "got_scale=" + std::to_string(got_scale) +
+            " exp_scale=" + std::to_string(exp_scale));
+
+    torch::Tensor deq = x_fp8.to(torch::kFloat32) * got_scale;
+    torch::Tensor ref_fp8_deq =
+        (x_ref_f32 * (440.0f / exp_amax))
+            .clamp(-448.0f, 448.0f)
+            .to(torch::kFloat8_e4m3fn)
+            .to(torch::kFloat32) *
+        exp_scale;
+    const float max_vs_torch_fp8 =
+        (deq - ref_fp8_deq).abs().max().item<float>();
+    const float max_rel_err =
+        ((deq - x_ref_f32).abs() /
+         x_ref_f32.abs().clamp_min(exp_scale * 0.5f))
+            .max()
+            .item<float>();
+    FTT_CHECK_MSG(max_vs_torch_fp8 <= 0.125f * exp_amax,
+                  "max_vs_torch_fp8=" + std::to_string(max_vs_torch_fp8));
+    FTT_CHECK_MSG(max_rel_err < 0.15f,
+                  "max_rel_err=" + std::to_string(max_rel_err));
+
+    // Verify exact byte ordering on strictly distinct adjacent pairs (0..2047).
+    torch::Tensor exact_fp8_diff =
+        (x_fp8.to(torch::kFloat32) -
+         (x_ref_f32 * (440.0f / exp_amax))
+             .clamp(-448.0f, 448.0f)
+             .to(torch::kFloat8_e4m3fn)
+             .to(torch::kFloat32))
+            .abs()
+            .max();
+    FTT_CHECK_MSG(exact_fp8_diff.item<float>() <= 8.0f,
+                  "byte-order / quant mismatch: " +
+                      std::to_string(exact_fp8_diff.item<float>()));
+
+    // All-zeros tensor.
+    torch::Tensor z_bf16 = torch::zeros({32, 64}, opts_bf16);
+    torch::Tensor z_fp8 = torch::empty({32, 64}, opts_fp8);
+    torch::Tensor z_scale = torch::empty({}, opts_f32);
+    LaunchFttQuantizeBf16ToFp8Kernel(z_bf16, z_fp8, z_scale);
+    const float z_sc = z_scale.item<float>();
+    FTT_CHECK(std::isfinite(z_sc) && z_sc > 0.0f);
+    FTT_CHECK(z_fp8.to(torch::kFloat32).abs().max().item<float>() == 0.0f);
+
+    // Empty tensor (numel == 0).
+    torch::Tensor e_bf16 = torch::empty({0, 64}, opts_bf16);
+    torch::Tensor e_fp8 = torch::empty({0, 64}, opts_fp8);
+    torch::Tensor e_scale = torch::empty({}, opts_f32);
+    LaunchFttQuantizeBf16ToFp8Kernel(e_bf16, e_fp8, e_scale);
+    FTT_CHECK(std::isfinite(e_scale.item<float>()) &&
+              e_scale.item<float>() > 0.0f);
+  }
+
+  // 2. DuneFttActorImpl (d_model=64, num_layers=2, num_heads=1 -> head_dim=64)
+  //    BF16 vs FP8 parity across ForwardSequence, ForwardStep, and
+  //    DuneFttBatchedEvaluator with CUDA Graphs + RefreshWeights.
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  FttConfig cfg;
+  cfg.d_model = 64;
+  cfg.num_layers = 2;
+  cfg.num_heads = 1;  // head_dim = 64 -> fused CUDA KV kernel triggers
+  cfg.ffn_mult = 2;
+  cfg.entity_embed_dim = 32;
+  cfg.temporal_window = 4;
+  cfg.max_rope_len = 64;
+  cfg.use_privileged_critic = false;
+  cfg.enable_q_head = false;
+
+  auto actor_base = std::make_shared<DuneFttActorImpl>(cfg);
+  actor_base->to(cuda_dev);
+  actor_base->eval();
+
+  auto actor_bf16 = std::make_shared<DuneFttActorImpl>(cfg);
+  actor_bf16->CopyParametersFrom(*actor_base);
+  actor_bf16->to(cuda_dev);
+  actor_bf16->eval();
+  actor_bf16->ConvertWeightsForInference(torch::kBFloat16, /*use_fp8=*/false);
+
+  auto actor_fp8 = std::make_shared<DuneFttActorImpl>(cfg);
+  actor_fp8->CopyParametersFrom(*actor_base);
+  actor_fp8->to(cuda_dev);
+  actor_fp8->eval();
+  actor_fp8->ConvertWeightsForInference(torch::kBFloat16, /*use_fp8=*/true);
+
+  std::vector<CollectedStepSample> samples =
+      CollectRandomDecisionSamples(*game, 24, 9602);
+  FTT_CHECK(samples.size() == 24);
+
+  torch::NoGradGuard no_grad;
+
+  // 2a. Eager ForwardSequence (B=1, T=16 -> M = 912 >= 32).
+  {
+    constexpr int64_t B = 1;
+    constexpr int64_t T = 16;
+    std::vector<const FttStepInput*> s_ptrs;
+    std::vector<const dune_semantic::CandidateActionData*> c_ptrs;
+    std::vector<std::vector<int64_t>> f_rows;
+    for (int64_t i = 0; i < B * T; ++i) {
+      s_ptrs.push_back(&samples[i].step);
+      c_ptrs.push_back(&samples[i].cands);
+      f_rows.push_back(samples[i].field_indices);
+    }
+    const FttStepBatch sb =
+        PackFttStepBatchToDevice(s_ptrs, cuda_dev, torch::kBFloat16);
+    const FttPackedCandidates pc =
+        PackFttCandidatesToDevice(c_ptrs, f_rows, cuda_dev, torch::kBFloat16);
+    const torch::Tensor ep_ids = torch::ones({B, T}, torch::kInt64).to(cuda_dev);
+
+    const FttActorSequenceOutput out_bf16 =
+        actor_bf16->ForwardSequence(B, T, sb, pc, ep_ids);
+    const FttActorSequenceOutput out_fp8 =
+        actor_fp8->ForwardSequence(B, T, sb, pc, ep_ids);
+
+    FTT_CHECK(torch::isfinite(out_fp8.v_pub).all().item<bool>());
+    FTT_CHECK(torch::isfinite(out_fp8.cand_logits).all().item<bool>());
+    const double seq_v_diff =
+        (out_bf16.v_pub.to(torch::kFloat32) - out_fp8.v_pub.to(torch::kFloat32))
+            .abs()
+            .max()
+            .item<double>();
+    const double seq_l_diff =
+        (out_bf16.cand_logits.to(torch::kFloat32) -
+         out_fp8.cand_logits.to(torch::kFloat32))
+            .abs()
+            .max()
+            .item<double>();
+    FTT_CHECK_MSG(seq_v_diff < 0.15,
+                  "FP8 ForwardSequence v_diff=" + std::to_string(seq_v_diff));
+    FTT_CHECK_MSG(seq_l_diff < 0.35,
+                  "FP8 ForwardSequence l_diff=" + std::to_string(seq_l_diff));
+  }
+
+  // 2b. Eager ForwardStep (B=1 -> 57 tokens >= 32) over 8 steps.
+  {
+    FttKvCache cache_bf16;
+    FttKvCache cache_fp8;
+    cache_bf16.Allocate(2, cfg, cuda_dev, torch::kBFloat16, /*use_int8_kv=*/false);
+    cache_fp8.Allocate(2, cfg, cuda_dev, torch::kBFloat16, /*use_int8_kv=*/false);
+    const torch::Tensor slot0 =
+        torch::tensor({0}, torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+
+    double max_v_diff = 0.0;
+    double max_l_diff = 0.0;
+    for (int t = 0; t < 8; ++t) {
+      std::vector<const FttStepInput*> s_ptrs = {&samples[t].step};
+      std::vector<const dune_semantic::CandidateActionData*> c_ptrs = {
+          &samples[t].cands};
+      std::vector<std::vector<int64_t>> f_rows = {samples[t].field_indices};
+      const FttStepBatch sb =
+          PackFttStepBatchToDevice(s_ptrs, cuda_dev, torch::kBFloat16);
+      const FttPackedCandidates pc =
+          PackFttCandidatesToDevice(c_ptrs, f_rows, cuda_dev, torch::kBFloat16);
+
+      const FttActorStepOutput st_bf16 =
+          actor_bf16->ForwardStep(sb, pc, cache_bf16, slot0, /*advance_pos=*/true);
+      const FttActorStepOutput st_fp8 =
+          actor_fp8->ForwardStep(sb, pc, cache_fp8, slot0, /*advance_pos=*/true);
+
+      FTT_CHECK(torch::isfinite(st_fp8.v_pub).all().item<bool>());
+      max_v_diff = std::max(
+          max_v_diff,
+          (st_bf16.v_pub.to(torch::kFloat32) - st_fp8.v_pub.to(torch::kFloat32))
+              .abs()
+              .max()
+              .item<double>());
+      if (st_fp8.cand_logits.numel() > 0) {
+        FTT_CHECK(torch::isfinite(st_fp8.cand_logits).all().item<bool>());
+        max_l_diff = std::max(
+            max_l_diff, (st_bf16.cand_logits.to(torch::kFloat32) -
+                         st_fp8.cand_logits.to(torch::kFloat32))
+                            .abs()
+                            .max()
+                            .item<double>());
+      }
+    }
+    FTT_CHECK_MSG(max_v_diff < 0.15,
+                  "FP8 ForwardStep v_diff=" + std::to_string(max_v_diff));
+    FTT_CHECK_MSG(max_l_diff < 0.35,
+                  "FP8 ForwardStep l_diff=" + std::to_string(max_l_diff));
+  }
+
+  // 2c. DuneFttBatchedEvaluator(use_fp8_infer=true, enable_cuda_graphs=true)
+  //     across B=4, B=10, and after RefreshWeights.
+  {
+    auto actor_eval = std::make_shared<DuneFttActorImpl>(cfg);
+    actor_eval->CopyParametersFrom(*actor_base);
+
+    DuneFttBatchedEvaluator evaluator(
+        actor_eval, cfg, cuda_dev, /*max_slots=*/16, /*max_batch_size=*/32,
+        /*timeout_ms=*/50, /*rollout_amp=*/true, /*allow_tf32=*/true,
+        /*enable_cuda_graphs=*/true, /*use_fp8_infer=*/true);
+
+    FttKvCache ref_cache;
+    ref_cache.Allocate(16, cfg, cuda_dev, torch::kBFloat16,
+                       /*use_int8_kv=*/false);
+
+    auto run_wave = [&](const std::shared_ptr<DuneFttActorImpl>& ref_actor,
+                        int batch_n, int sample_offset, bool reset_all) {
+      std::vector<FttEvalResult> results(batch_n);
+      std::vector<std::thread> threads;
+      threads.reserve(batch_n);
+      std::mutex mu;
+      std::condition_variable cv;
+      int ready = 0;
+      bool go = false;
+      for (int i = 0; i < batch_n; ++i) {
+        const auto& s = samples[sample_offset + i];
+        const bool reset_slot = reset_all || (i >= 4);
+        threads.emplace_back([&, i, reset_slot]() {
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            ++ready;
+            cv.notify_all();
+            cv.wait(lk, [&]() { return go; });
+          }
+          results[i] = evaluator.EvaluateStep(
+              /*slot_id=*/i, s.step, s.cands, s.field_indices, reset_slot,
+              /*advance_pos=*/true);
+        });
+      }
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return ready == batch_n; });
+        go = true;
+      }
+      cv.notify_all();
+      for (auto& th : threads) {
+        th.join();
+      }
+
+      std::vector<int64_t> resets;
+      std::vector<const FttStepInput*> s_ptrs;
+      std::vector<const dune_semantic::CandidateActionData*> c_ptrs;
+      std::vector<std::vector<int64_t>> f_rows;
+      std::vector<int64_t> slot_ids;
+      for (int i = 0; i < batch_n; ++i) {
+        if (reset_all || (i >= 4)) {
+          resets.push_back(i);
+        }
+        const auto& s = samples[sample_offset + i];
+        s_ptrs.push_back(&s.step);
+        c_ptrs.push_back(&s.cands);
+        f_rows.push_back(s.field_indices);
+        slot_ids.push_back(i);
+      }
+      if (!resets.empty()) {
+        ref_cache.ResetSlots(resets);
+      }
+      const FttStepBatch sb =
+          PackFttStepBatchToDevice(s_ptrs, cuda_dev, torch::kBFloat16);
+      const FttPackedCandidates pc =
+          PackFttCandidatesToDevice(c_ptrs, f_rows, cuda_dev, torch::kBFloat16);
+      const torch::Tensor slots_dev =
+          torch::tensor(slot_ids, torch::kInt64).to(cuda_dev);
+      const FttActorStepOutput ref_out =
+          ref_actor->ForwardStep(sb, pc, ref_cache, slots_dev, /*advance_pos=*/true);
+      const torch::Tensor ref_v = ref_out.v_pub.to(torch::kCPU, torch::kFloat32);
+      const torch::Tensor ref_l =
+          ref_out.cand_logits.to(torch::kCPU, torch::kFloat32);
+      const float* ref_l_ptr =
+          ref_l.numel() > 0 ? ref_l.data_ptr<float>() : nullptr;
+
+      for (int i = 0; i < batch_n; ++i) {
+        FTT_CHECK(results[i].ok);
+        FTT_CHECK(std::isfinite(results[i].value));
+        const float v_diff =
+            std::abs(results[i].value - ref_v[i].item<float>());
+        FTT_CHECK_MSG(v_diff < 0.15f,
+                      "FP8 graph eval v_diff=" + std::to_string(v_diff));
+        const int64_t beg = pc.row_offsets[i];
+        const int64_t end = pc.row_offsets[i + 1];
+        FTT_CHECK(static_cast<int64_t>(results[i].logits.size()) == end - beg);
+        for (int64_t k = 0; k < end - beg; ++k) {
+          FTT_CHECK(std::isfinite(results[i].logits[k]));
+          const float l_diff =
+              std::abs(results[i].logits[k] - ref_l_ptr[beg + k]);
+          FTT_CHECK_MSG(l_diff < 0.35f,
+                        "FP8 graph eval l_diff=" + std::to_string(l_diff));
+        }
+      }
+      return results;
+    };
+
+    const auto res_before =
+        run_wave(actor_bf16, /*batch_n=*/4, /*sample_offset=*/0, /*reset_all=*/true);
+    run_wave(actor_bf16, /*batch_n=*/10, /*sample_offset=*/4, /*reset_all=*/false);
+
+    // Perturb weights and RefreshWeights in-place (reusing captured CUDA graph).
+    for (auto& item : actor_base->named_parameters(/*recurse=*/true)) {
+      if (item.key().find("blocks.") != std::string::npos &&
+          item.value().dim() == 2) {
+        item.value().add_(0.15f);
+      }
+    }
+    evaluator.RefreshWeights(*actor_base);
+
+    auto actor_bf16_updated = std::make_shared<DuneFttActorImpl>(cfg);
+    actor_bf16_updated->CopyParametersFrom(*actor_base);
+    actor_bf16_updated->to(cuda_dev);
+    actor_bf16_updated->eval();
+    actor_bf16_updated->ConvertWeightsForInference(torch::kBFloat16,
+                                                   /*use_fp8=*/false);
+
+    ref_cache.ResetAll();
+    const auto res_after =
+        run_wave(actor_bf16_updated, /*batch_n=*/4, /*sample_offset=*/0,
+                 /*reset_all=*/true);
+
+    double max_change = 0.0;
+    for (size_t i = 0; i < res_before.size(); ++i) {
+      max_change = std::max(
+          max_change,
+          static_cast<double>(std::abs(res_after[i].value - res_before[i].value)));
+      for (size_t k = 0; k < res_before[i].logits.size(); ++k) {
+        max_change = std::max(
+            max_change, static_cast<double>(std::abs(res_after[i].logits[k] -
+                                                     res_before[i].logits[k])));
+      }
+    }
+    FTT_CHECK_MSG(max_change > 1e-3,
+                  "RefreshWeights did not update FP8 graph output: max_change=" +
+                      std::to_string(max_change));
+    evaluator.Shutdown();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 14. TestDynamicChunkLengthTrimmingParity
+// ---------------------------------------------------------------------------
+void TestDynamicChunkLengthTrimmingParity() {
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  // Collect enough samples (19 + 37 + 55 = 111 steps) with nontrivial choices.
+  std::vector<CollectedStepSample> raw_samples =
+      CollectRandomDecisionSamples(*game, 160, 9701);
+  std::vector<CollectedStepSample> samples;
+  samples.reserve(111);
+  for (auto& s : raw_samples) {
+    if (s.cands.size() >= 2) {
+      samples.push_back(std::move(s));
+      if (samples.size() == 111) break;
+    }
+  }
+  if (samples.size() < 111) {
+    for (auto& s : raw_samples) {
+      if (s.cands.size() < 2) {
+        samples.push_back(std::move(s));
+        if (samples.size() == 111) break;
+      }
+    }
+  }
+  FTT_CHECK(samples.size() == 111);
+
+  const int traj_lens[3] = {19, 37, 55};
+  std::vector<FttEpisodeSeatTrajectory> trajectories(3);
+  size_t sample_cursor = 0;
+  for (int ti = 0; ti < 3; ++ti) {
+    FttEpisodeSeatTrajectory& traj = trajectories[ti];
+    traj.episode_id = 100 + ti;
+    traj.seat = ti % 4;
+    traj.terminal_return = (ti == 0) ? 1.0f : -0.5f;
+    traj.placement = 1 + ti;
+    traj.ending_round = 5;
+    const int n_steps = traj_lens[ti];
+    traj.steps.resize(n_steps);
+    for (int k = 0; k < n_steps; ++k) {
+      const CollectedStepSample& s = samples[sample_cursor++];
+      FttTransition& tr = traj.steps[k];
+      tr.step = s.step;
+      tr.priv = s.priv;
+      tr.cands = s.cands;
+      tr.field_indices = s.field_indices;
+      tr.chosen_cand_idx =
+          (s.cands.size() > 1) ? static_cast<int>((k + ti) % s.cands.size()) : 0;
+      tr.chosen_action =
+          tr.cands.actions.empty() ? kInvalidAction : tr.cands.actions[tr.chosen_cand_idx];
+      tr.behavior_log_prob = -1.1f - 0.05f * static_cast<float>(k % 5);
+      tr.v_pub = 0.02f * static_cast<float>(k);
+      tr.reward = (k + 1 == n_steps) ? traj.terminal_return : 0.0f;
+      tr.episode_id = traj.episode_id;
+      tr.round_number = 1 + (k / 6);
+      tr.player = traj.seat;
+      tr.done = (k + 1 == n_steps);
+      tr.is_learner = true;
+      tr.decision_role = k % 7;
+    }
+  }
+
+  auto run_device_parity = [&](torch::Device device, bool train_amp,
+                               double stat_tol, double param_tol) {
+    torch::manual_seed(9702);
+    const FttConfig cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+
+    auto actor_base = std::make_shared<DuneFttActorImpl>(cfg);
+    auto ema_base = std::make_shared<DuneFttActorImpl>(cfg);
+    auto critic_base = std::make_shared<DuneFttPrivilegedCriticImpl>(cfg);
+    ema_base->UpdateEmaFrom(*actor_base, 0.5);
+
+    for (int mb_seqs : {1, 2}) {
+      auto clone_actor = [&](const DuneFttActorImpl& src) {
+        auto dst = std::make_shared<DuneFttActorImpl>(cfg);
+        dst->CopyParametersFrom(src);
+        dst->to(device);
+        return dst;
+      };
+      auto clone_critic = [&](const DuneFttPrivilegedCriticImpl& src) {
+        auto dst = std::make_shared<DuneFttPrivilegedCriticImpl>(cfg);
+        torch::NoGradGuard ng;
+        auto sp = src.named_parameters(true);
+        for (auto& item : dst->named_parameters(true)) {
+          item.value().copy_(*sp.find(item.key()));
+        }
+        auto sb = src.named_buffers(true);
+        for (auto& item : dst->named_buffers(true)) {
+          item.value().copy_(*sb.find(item.key()));
+        }
+        dst->to(device);
+        return dst;
+      };
+
+      auto actor_full = clone_actor(*actor_base);
+      auto actor_trim = clone_actor(*actor_base);
+      auto ema_full = clone_actor(*ema_base);
+      auto ema_trim = clone_actor(*ema_base);
+      auto critic_full = clone_critic(*critic_base);
+      auto critic_trim = clone_critic(*critic_base);
+
+      FttOptimConfig opt_cfg;
+      opt_cfg.use_muon = true;
+      opt_cfg.muon_lr = 1e-3;
+      opt_cfg.adam_lr = 1e-3;
+      DuneMuonAdamW opt_full(actor_full, critic_full, opt_cfg);
+      DuneMuonAdamW opt_trim(actor_trim, critic_trim, opt_cfg);
+
+      FttUpdateConfig ucfg_full;
+      ucfg_full.mode = "vrpo";
+      ucfg_full.use_privileged_critic = true;
+      ucfg_full.seq_chunk_len = 32;  // overlap=3 -> L=35
+      ucfg_full.microbatch_seqs = mb_seqs;
+      ucfg_full.grad_accum_steps = 1;
+      ucfg_full.epochs = 2;
+      ucfg_full.ema_magnet_kl_coef = 0.02;
+      ucfg_full.reverse_kl_coef = 0.05;
+      ucfg_full.train_amp = train_amp;
+      ucfg_full.trim_padded_chunks = false;
+      ucfg_full.global_update = 7;
+      ucfg_full.seed = 1234;
+
+      FttUpdateConfig ucfg_trim = ucfg_full;
+      ucfg_trim.trim_padded_chunks = true;
+
+      const FttUpdateStats st_full = RunFttUpdate(
+          trajectories, ucfg_full, actor_full, ema_full, critic_full, opt_full,
+          device);
+      const FttUpdateStats st_trim = RunFttUpdate(
+          trajectories, ucfg_trim, actor_trim, ema_trim, critic_trim, opt_trim,
+          device);
+
+      FTT_CHECK(st_full.magnet_kl > 0.0 && st_trim.magnet_kl > 0.0);
+      FTT_CHECK_MSG(std::abs(st_full.loss - st_trim.loss) < stat_tol,
+                    "loss diff=" + std::to_string(std::abs(st_full.loss - st_trim.loss)));
+      FTT_CHECK_MSG(
+          std::abs(st_full.policy_loss - st_trim.policy_loss) < stat_tol,
+          "policy_loss diff=" +
+              std::to_string(std::abs(st_full.policy_loss - st_trim.policy_loss)));
+      FTT_CHECK_MSG(
+          std::abs(st_full.value_loss - st_trim.value_loss) < stat_tol,
+          "value_loss diff=" +
+              std::to_string(std::abs(st_full.value_loss - st_trim.value_loss)));
+      FTT_CHECK_MSG(
+          std::abs(st_full.approx_kl - st_trim.approx_kl) < stat_tol,
+          "approx_kl diff=" +
+              std::to_string(std::abs(st_full.approx_kl - st_trim.approx_kl)));
+      FTT_CHECK_MSG(
+          std::abs(st_full.magnet_kl - st_trim.magnet_kl) < stat_tol,
+          "magnet_kl diff=" +
+              std::to_string(std::abs(st_full.magnet_kl - st_trim.magnet_kl)));
+      FTT_CHECK_MSG(
+          std::abs(st_full.grad_norm - st_trim.grad_norm) < stat_tol,
+          "grad_norm diff=" +
+              std::to_string(std::abs(st_full.grad_norm - st_trim.grad_norm)));
+
+      torch::NoGradGuard ng;
+      auto p_full = actor_full->named_parameters(true);
+      for (const auto& item : actor_trim->named_parameters(true)) {
+        const auto* pf = p_full.find(item.key());
+        FTT_CHECK(pf != nullptr);
+        const double pdiff =
+            (*pf - item.value()).abs().max().item<double>();
+        FTT_CHECK_MSG(pdiff < param_tol,
+                      item.key() + " mb=" + std::to_string(mb_seqs) +
+                          " diff=" + std::to_string(pdiff));
+      }
+    }
+  };
+
+  run_device_parity(torch::kCPU, /*train_amp=*/false, 1e-5, 1e-5);
+  if (torch::cuda::is_available()) {
+    run_device_parity(torch::Device(torch::kCUDA, 0), /*train_amp=*/true,
+                      1e-3, 2e-3);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 15. TestLosslessBf16EvalKernelsParity
+// ---------------------------------------------------------------------------
+void TestLosslessBf16EvalKernelsParity() {
+  if (!(torch::cuda::is_available() && FttCudaKernelsAvailable())) {
+    return;
+  }
+
+  torch::manual_seed(9801);
+  torch::NoGradGuard no_grad;
+  const torch::Device cuda_dev(torch::kCUDA, 0);
+  const auto opts_f32 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kFloat32);
+  const auto opts_bf16 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kBFloat16);
+  const auto opts_i64 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kInt64);
+  const auto opts_i8 =
+      torch::TensorOptions().device(cuda_dev).dtype(torch::kInt8);
+
+  // 1. Upgraded LaunchFttKvRopeAttnInt8KvKernel at W=64 across nv={1,17,32,33,63,64},
+  //    wraparound step_pos=75, and dummy slot=-1.
+  {
+    constexpr int64_t batch_slots = 8;
+    constexpr int64_t B_sub = 8;
+    constexpr int64_t F = 4;
+    constexpr int64_t H = 2;
+    constexpr int64_t W = 64;
+    constexpr int64_t head_dim = 64;
+    constexpr int64_t max_rope_len = 128;
+
+    RotaryEmbedding rope(head_dim, max_rope_len);
+    torch::Tensor cos_f32 =
+        rope->cos_cached.to(cuda_dev, torch::kFloat32).contiguous();
+    torch::Tensor sin_f32 =
+        rope->sin_cached.to(cuda_dev, torch::kFloat32).contiguous();
+
+    torch::Tensor qkv =
+        (torch::randn({B_sub, F, 3, H, head_dim}, opts_f32) * 0.6f)
+            .to(torch::kBFloat16)
+            .contiguous();
+    torch::Tensor k_cache_i8 =
+        torch::randint(-127, 128, {batch_slots, F, H, W, head_dim}, opts_i8);
+    torch::Tensor v_cache_i8 =
+        torch::randint(-127, 128, {batch_slots, F, H, W, head_dim}, opts_i8);
+    torch::Tensor k_scale_bf16 =
+        (torch::rand({batch_slots, F, H, W}, opts_f32) * 0.08f + 0.01f)
+            .to(torch::kBFloat16)
+            .contiguous();
+    torch::Tensor v_scale_bf16 =
+        (torch::rand({batch_slots, F, H, W}, opts_f32) * 0.08f + 0.01f)
+            .to(torch::kBFloat16)
+            .contiguous();
+
+    const std::vector<int64_t> h_slots = {0, 1, 2, 3, 4, 5, 6, -1};
+    const std::vector<int64_t> h_pos = {0, 16, 31, 32, 62, 63, 75, 0};
+    const std::vector<int64_t> h_valid = {0, 16, 31, 32, 62, 63, 63, 0};
+    torch::Tensor slots =
+        torch::tensor(h_slots, torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+    torch::Tensor step_pos =
+        torch::tensor(h_pos, torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+    torch::Tensor valid_len =
+        torch::tensor(h_valid, torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+    torch::Tensor out = torch::ones({B_sub, F, H, head_dim}, opts_bf16);
+
+    LaunchFttKvRopeAttnInt8KvKernel(
+        qkv, k_cache_i8, v_cache_i8, k_scale_bf16, v_scale_bf16, slots,
+        step_pos, valid_len, cos_f32, sin_f32, out);
+
+    FTT_CHECK(out[7].abs().max().item<float>() == 0.0f);
+
+    for (int64_t b = 0; b < 7; ++b) {
+      const int64_t slot = h_slots[b];
+      const int64_t pos = h_pos[slot];
+      const int64_t nv = std::min<int64_t>(h_valid[slot] + 1, W);
+      torch::Tensor q_f32 = qkv[b].select(1, 0).to(torch::kFloat32);
+      torch::Tensor c = cos_f32[pos].view({1, 1, head_dim});
+      torch::Tensor s = sin_f32[pos].view({1, 1, head_dim});
+      torch::Tensor q1 = q_f32.narrow(-1, 0, head_dim / 2);
+      torch::Tensor q2 = q_f32.narrow(-1, head_dim / 2, head_dim / 2);
+      torch::Tensor q_rot = q_f32 * c + torch::cat({-q2, q1}, -1) * s;
+
+      const int64_t write_idx = pos % W;
+      torch::Tensor k_f32 = qkv[b].select(1, 1).to(torch::kFloat32);
+      torch::Tensor k1 = k_f32.narrow(-1, 0, head_dim / 2);
+      torch::Tensor k2 = k_f32.narrow(-1, head_dim / 2, head_dim / 2);
+      torch::Tensor k_rot = k_f32 * c + torch::cat({-k2, k1}, -1) * s;
+      torch::Tensor v_f32 = qkv[b].select(1, 2).to(torch::kFloat32);
+      torch::Tensor k_written =
+          k_cache_i8[slot].select(2, write_idx).to(torch::kFloat32) *
+          k_scale_bf16[slot]
+              .select(2, write_idx)
+              .to(torch::kFloat32)
+              .unsqueeze(-1);
+      torch::Tensor v_written =
+          v_cache_i8[slot].select(2, write_idx).to(torch::kFloat32) *
+          v_scale_bf16[slot]
+              .select(2, write_idx)
+              .to(torch::kFloat32)
+              .unsqueeze(-1);
+      FTT_CHECK_MSG((k_written - k_rot).abs().max().item<float>() < 0.05f,
+                    "Int8KvAttn k write-back mismatch at b=" + std::to_string(b));
+      FTT_CHECK_MSG((v_written - v_f32).abs().max().item<float>() < 0.05f,
+                    "Int8KvAttn v write-back mismatch at b=" + std::to_string(b));
+
+      torch::Tensor k_deq =
+          k_cache_i8[slot].narrow(2, 0, nv).to(torch::kFloat32) *
+          k_scale_bf16[slot]
+              .narrow(2, 0, nv)
+              .to(torch::kFloat32)
+              .unsqueeze(-1);
+      torch::Tensor v_deq =
+          v_cache_i8[slot].narrow(2, 0, nv).to(torch::kFloat32) *
+          v_scale_bf16[slot]
+              .narrow(2, 0, nv)
+              .to(torch::kFloat32)
+              .unsqueeze(-1);
+
+      torch::Tensor scores =
+          torch::matmul(q_rot.unsqueeze(2), k_deq.transpose(-1, -2)) *
+          (1.0f / std::sqrt(static_cast<float>(head_dim)));
+      torch::Tensor probs = torch::softmax(scores, -1);
+      torch::Tensor ref_out = torch::matmul(probs, v_deq).squeeze(2);
+
+      torch::Tensor out_f32 = out[b].to(torch::kFloat32);
+      torch::Tensor abs_err = (out_f32 - ref_out).abs();
+      torch::Tensor ulp_bound = ref_out.abs() * 0.008f + 2e-3f;
+      const bool within_ulp = (abs_err <= ulp_bound).all().item<bool>();
+      const float max_diff = abs_err.max().item<float>();
+      const float max_excess = (abs_err - ulp_bound).max().item<float>();
+      FTT_CHECK_MSG(within_ulp,
+                    "Int8KvAttn b=" + std::to_string(b) +
+                        " nv=" + std::to_string(nv) +
+                        " max_diff=" + std::to_string(max_diff) +
+                        " max_excess=" + std::to_string(max_excess));
+    }
+  }
+
+  // 2. LaunchFttAddRmsNormKernel for D=256 and D=512.
+  for (int64_t D : {256, 512}) {
+    constexpr double kEps = 1e-6;
+    torch::Tensor res_orig = (torch::randn({5, 57, D}, opts_f32) * 0.7f)
+                                 .to(torch::kBFloat16)
+                                 .contiguous();
+    torch::Tensor delta = (torch::randn({5, 57, D}, opts_f32) * 0.5f)
+                              .to(torch::kBFloat16)
+                              .contiguous();
+    torch::Tensor weight = (torch::rand({D}, opts_f32) + 0.5f)
+                               .to(torch::kBFloat16)
+                               .contiguous();
+
+    torch::Tensor ref_res = res_orig + delta;
+    torch::Tensor ref_norm = at::rms_norm(ref_res, {D}, weight, kEps);
+
+    // Out-of-place write_residual = true.
+    {
+      torch::Tensor out_res = torch::empty_like(res_orig);
+      torch::Tensor out_norm = torch::empty_like(res_orig);
+      LaunchFttAddRmsNormKernel(res_orig, delta, weight, kEps, out_res,
+                                out_norm, /*write_residual=*/true);
+      FTT_CHECK((out_res - ref_res).abs().max().item<float>() == 0.0f);
+      const float norm_diff =
+          (out_norm.to(torch::kFloat32) - ref_norm.to(torch::kFloat32))
+              .abs()
+              .max()
+              .item<float>();
+      FTT_CHECK_MSG(norm_diff < 1e-2f,
+                    "AddRmsNorm out-of-place D=" + std::to_string(D) +
+                        " norm_diff=" + std::to_string(norm_diff));
+    }
+
+    // In-place write_residual = true (out_residual IS residual).
+    {
+      torch::Tensor res_ip = res_orig.clone();
+      torch::Tensor out_norm = torch::empty_like(res_orig);
+      LaunchFttAddRmsNormKernel(res_ip, delta, weight, kEps, res_ip, out_norm,
+                                /*write_residual=*/true);
+      FTT_CHECK((res_ip - ref_res).abs().max().item<float>() == 0.0f);
+      const float norm_diff =
+          (out_norm.to(torch::kFloat32) - ref_norm.to(torch::kFloat32))
+              .abs()
+              .max()
+              .item<float>();
+      FTT_CHECK_MSG(norm_diff < 1e-2f,
+                    "AddRmsNorm in-place D=" + std::to_string(D) +
+                        " norm_diff=" + std::to_string(norm_diff));
+    }
+
+    // write_residual = false (residual must stay unmodified).
+    {
+      torch::Tensor res_ro = res_orig.clone();
+      torch::Tensor out_norm = torch::empty_like(res_orig);
+      LaunchFttAddRmsNormKernel(res_ro, delta, weight, kEps, res_ro, out_norm,
+                                /*write_residual=*/false);
+      FTT_CHECK(torch::equal(res_ro, res_orig));
+      const float norm_diff =
+          (out_norm.to(torch::kFloat32) - ref_norm.to(torch::kFloat32))
+              .abs()
+              .max()
+              .item<float>();
+      FTT_CHECK_MSG(norm_diff < 1e-2f,
+                    "AddRmsNorm read-only D=" + std::to_string(D) +
+                        " norm_diff=" + std::to_string(norm_diff));
+    }
+  }
+
+  // 3. LaunchFttActionHeadGatherRmsNormKernel & LaunchFttCenterAndCapPackedLogitsKernel.
+  {
+    constexpr int64_t N = 5;
+    constexpr int64_t F = 57;
+    constexpr int64_t D = 256;
+    const std::vector<int64_t> counts = {12, 0, 45, 1, 33};
+    std::vector<int64_t> row_offsets_vec = {0};
+    std::vector<int64_t> row_idx_vec;
+    for (int64_t r = 0; r < N; ++r) {
+      row_offsets_vec.push_back(row_offsets_vec.back() + counts[r]);
+      for (int64_t k = 0; k < counts[r]; ++k) {
+        row_idx_vec.push_back(r);
+      }
+    }
+    const int64_t M = row_offsets_vec.back();
+    FTT_CHECK(M == 91);
+
+    torch::Tensor row_idx =
+        torch::tensor(row_idx_vec, torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+    torch::Tensor row_offsets_dev =
+        torch::tensor(row_offsets_vec,
+                      torch::TensorOptions().dtype(torch::kInt64))
+            .to(cuda_dev);
+    torch::Tensor field_idx = torch::randint(0, F, {M}, opts_i64);
+    torch::Tensor action_id =
+        torch::randint(0, kFttActionSpace, {M}, opts_i64);
+    torch::Tensor card_id =
+        torch::randint(0, dune_semantic::kCardVocabSize, {M}, opts_i64);
+    torch::Tensor space_id =
+        torch::randint(0, dune_semantic::kSpaceVocabSize, {M}, opts_i64);
+
+    torch::Tensor h = (torch::randn({N, F, D}, opts_f32) * 0.6f)
+                          .to(torch::kBFloat16)
+                          .contiguous();
+    torch::Tensor sem_out = (torch::randn({M, D}, opts_f32) * 0.5f)
+                                .to(torch::kBFloat16)
+                                .contiguous();
+    torch::Tensor action_emb_w =
+        (torch::randn({kFttActionSpace, D}, opts_f32) * 0.3f)
+            .to(torch::kBFloat16)
+            .contiguous();
+    torch::Tensor card_emb_w =
+        (torch::randn({dune_semantic::kCardVocabSize, D}, opts_f32) * 0.3f)
+            .to(torch::kBFloat16)
+            .contiguous();
+    torch::Tensor space_emb_w =
+        (torch::randn({dune_semantic::kSpaceVocabSize, D}, opts_f32) * 0.3f)
+            .to(torch::kBFloat16)
+            .contiguous();
+    torch::Tensor norm_w = (torch::rand({3 * D}, opts_f32) + 0.5f)
+                               .to(torch::kBFloat16)
+                               .contiguous();
+
+    torch::Tensor out_normed = torch::empty({M, 3 * D}, opts_bf16);
+    LaunchFttActionHeadGatherRmsNormKernel(
+        h, row_idx, field_idx, action_id, card_id, space_id, sem_out,
+        action_emb_w, card_emb_w, space_emb_w, norm_w, 1e-6, out_normed);
+
+    torch::Tensor h_field =
+        h.reshape({N * F, D}).index_select(0, row_idx * F + field_idx);
+    torch::Tensor h_global = h.select(1, F - 1).index_select(0, row_idx);
+    torch::Tensor cand_repr = action_emb_w.index_select(0, action_id) +
+                              card_emb_w.index_select(0, card_id) +
+                              space_emb_w.index_select(0, space_id) + sem_out;
+    torch::Tensor ref_normed =
+        at::rms_norm(torch::cat({h_field, h_global, cand_repr}, /*dim=*/-1),
+                     {3 * D}, norm_w, 1e-6);
+    const float gather_diff =
+        (out_normed.to(torch::kFloat32) - ref_normed.to(torch::kFloat32))
+            .abs()
+            .max()
+            .item<float>();
+    FTT_CHECK_MSG(gather_diff < 1e-2f,
+                  "ActionHeadGatherRmsNorm diff=" + std::to_string(gather_diff));
+
+    torch::Tensor raw_f32 = (torch::randn({M}, opts_f32) * 15.0f).contiguous();
+    torch::Tensor raw_bf16 = raw_f32.to(torch::kBFloat16).contiguous();
+    for (float cap : {10.0f, 0.0f}) {
+      for (const torch::Tensor& raw : {raw_bf16, raw_f32}) {
+        torch::Tensor out_c = torch::empty({M}, opts_f32);
+        LaunchFttCenterAndCapPackedLogitsKernel(raw, row_offsets_dev, N, cap,
+                                                out_c);
+        torch::Tensor ref_c = CenterAndCapPackedLogits(raw, row_idx, N, cap);
+        const float c_diff = (out_c - ref_c).abs().max().item<float>();
+        FTT_CHECK_MSG(c_diff < 1e-5f,
+                      "CenterAndCapPackedLogits diff=" + std::to_string(c_diff));
+      }
+    }
+  }
+
+  // 4. Full DuneFttActorImpl::ForwardStep + DuneFttBatchedEvaluator concurrent
+  //    pipelining stress test (16 threads x 8 steps + EvaluateStepSync +
+  //    RefreshWeights + ResetAllSlots).
+  {
+    std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+    FTT_CHECK(game != nullptr);
+
+    constexpr int kWorkers = 16;
+    constexpr int kSteps = 8;
+    std::vector<CollectedStepSample> samples =
+        CollectRandomDecisionSamples(*game, kWorkers * kSteps + 4, 9802);
+    FTT_CHECK(static_cast<int>(samples.size()) == kWorkers * kSteps + 4);
+
+    FttConfig cfg;
+    cfg.d_model = 256;
+    cfg.num_layers = 2;
+    cfg.num_heads = 4;  // head_dim = 64 -> INT8 KV + CUDA Graph + fused kernels
+    cfg.ffn_mult = 2;
+    cfg.entity_embed_dim = 64;
+    cfg.temporal_window = 8;
+    cfg.max_rope_len = 64;
+    cfg.use_privileged_critic = false;
+    cfg.enable_q_head = false;
+
+    auto actor_base = std::make_shared<DuneFttActorImpl>(cfg);
+    actor_base->to(cuda_dev);
+    actor_base->eval();
+
+    auto actor_eval = std::make_shared<DuneFttActorImpl>(cfg);
+    actor_eval->CopyParametersFrom(*actor_base);
+
+    auto actor_seq = std::make_shared<DuneFttActorImpl>(cfg);
+    actor_seq->CopyParametersFrom(*actor_base);
+    actor_seq->to(cuda_dev);
+    actor_seq->eval();
+    actor_seq->ConvertWeightsForInference(torch::kBFloat16);
+
+    DuneFttBatchedEvaluator evaluator(
+        actor_eval, cfg, cuda_dev, /*max_slots=*/20, /*max_batch_size=*/8,
+        /*timeout_ms=*/2, /*rollout_amp=*/true, /*allow_tf32=*/true,
+        /*enable_cuda_graphs=*/true, /*use_fp8_infer=*/false);
+
+    auto run_concurrent_eval = [&](int num_steps, bool check_seq_parity,
+                                   const std::shared_ptr<DuneFttActorImpl>& seq_actor,
+                                   const char* tag) {
+      std::vector<std::vector<FttEvalResult>> results(
+          kWorkers, std::vector<FttEvalResult>(num_steps));
+      std::mutex start_mu;
+      std::condition_variable start_cv;
+      int ready = 0;
+      bool go = false;
+      std::vector<std::thread> threads;
+      threads.reserve(kWorkers);
+      for (int w = 0; w < kWorkers; ++w) {
+        threads.emplace_back([&, w]() {
+          {
+            std::unique_lock<std::mutex> lk(start_mu);
+            ++ready;
+            start_cv.notify_all();
+            start_cv.wait(lk, [&]() { return go; });
+          }
+          for (int t = 0; t < num_steps; ++t) {
+            const auto& s = samples[w * kSteps + t];
+            results[w][t] = evaluator.EvaluateStep(
+                /*slot_id=*/w, s.step, s.cands, s.field_indices,
+                /*reset_slot_before_step=*/(t == 0), /*advance_pos=*/true);
+          }
+        });
+      }
+      {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&]() { return ready == kWorkers; });
+        go = true;
+      }
+      start_cv.notify_all();
+      for (auto& th : threads) {
+        th.join();
+      }
+
+      for (int w = 0; w < kWorkers; ++w) {
+        for (int t = 0; t < num_steps; ++t) {
+          FTT_CHECK_MSG(results[w][t].ok,
+                        std::string(tag) + " result !ok");
+          FTT_CHECK(std::isfinite(results[w][t].value));
+          for (float lv : results[w][t].logits) {
+            FTT_CHECK(std::isfinite(lv));
+          }
+        }
+      }
+
+      if (check_seq_parity) {
+        std::vector<const FttStepInput*> seq_steps;
+        std::vector<const dune_semantic::CandidateActionData*> seq_cands;
+        std::vector<std::vector<int64_t>> seq_fidx;
+        seq_steps.reserve(kWorkers * num_steps);
+        seq_cands.reserve(kWorkers * num_steps);
+        seq_fidx.reserve(kWorkers * num_steps);
+        for (int w = 0; w < kWorkers; ++w) {
+          for (int t = 0; t < num_steps; ++t) {
+            const auto& s = samples[w * kSteps + t];
+            seq_steps.push_back(&s.step);
+            seq_cands.push_back(&s.cands);
+            seq_fidx.push_back(s.field_indices);
+          }
+        }
+        const FttStepBatch sb =
+            PackFttStepBatchToDevice(seq_steps, cuda_dev, torch::kBFloat16);
+        const FttPackedCandidates pc = PackFttCandidatesToDevice(
+            seq_cands, seq_fidx, cuda_dev, torch::kBFloat16);
+        const torch::Tensor ep_ids =
+            torch::ones({kWorkers, num_steps}, opts_i64);
+        const FttActorSequenceOutput seq_out = seq_actor->ForwardSequence(
+            kWorkers, num_steps, sb, pc, ep_ids);
+        const torch::Tensor seq_v =
+            seq_out.v_pub.to(torch::kCPU, torch::kFloat32);
+        const torch::Tensor seq_l =
+            seq_out.cand_logits.to(torch::kCPU, torch::kFloat32);
+        const float* seq_l_ptr =
+            seq_l.numel() > 0 ? seq_l.data_ptr<float>() : nullptr;
+
+        double max_v_diff = 0.0;
+        double max_l_diff = 0.0;
+        for (int w = 0; w < kWorkers; ++w) {
+          for (int t = 0; t < num_steps; ++t) {
+            const double vd = std::abs(results[w][t].value -
+                                       seq_v[w][t].item<float>());
+            max_v_diff = std::max(max_v_diff, vd);
+            const int64_t r = w * num_steps + t;
+            const int64_t beg = pc.row_offsets[r];
+            const int64_t end = pc.row_offsets[r + 1];
+            FTT_CHECK(static_cast<int64_t>(results[w][t].logits.size()) ==
+                      end - beg);
+            for (int64_t k = 0; k < end - beg; ++k) {
+              const double ld =
+                  std::abs(results[w][t].logits[k] - seq_l_ptr[beg + k]);
+              max_l_diff = std::max(max_l_diff, ld);
+            }
+          }
+        }
+        FTT_CHECK_MSG(max_v_diff < 0.08,
+                      std::string(tag) + " max_v_diff=" +
+                          std::to_string(max_v_diff));
+        FTT_CHECK_MSG(max_l_diff < 0.25,
+                      std::string(tag) + " max_l_diff=" +
+                          std::to_string(max_l_diff));
+      }
+    };
+
+    // 4a. Clean 16x8 concurrent parity vs ForwardSequence.
+    run_concurrent_eval(kSteps, /*check_seq_parity=*/true, actor_seq, "4a");
+
+    // 4b. Concurrent stress: 16x8 worker threads + interleaved EvaluateStepSync
+    //     + RefreshWeights + ResetAllSlots.
+    {
+      std::vector<std::vector<FttEvalResult>> stress_res(
+          kWorkers, std::vector<FttEvalResult>(kSteps));
+      std::mutex start_mu;
+      std::condition_variable start_cv;
+      int ready = 0;
+      bool go = false;
+      std::vector<std::thread> threads;
+      threads.reserve(kWorkers);
+      for (int w = 0; w < kWorkers; ++w) {
+        threads.emplace_back([&, w]() {
+          {
+            std::unique_lock<std::mutex> lk(start_mu);
+            ++ready;
+            start_cv.notify_all();
+            start_cv.wait(lk, [&]() { return go; });
+          }
+          for (int t = 0; t < kSteps; ++t) {
+            const auto& s = samples[w * kSteps + t];
+            stress_res[w][t] = evaluator.EvaluateStep(
+                /*slot_id=*/w, s.step, s.cands, s.field_indices,
+                /*reset_slot_before_step=*/(t == 0), /*advance_pos=*/true);
+          }
+        });
+      }
+      {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&]() { return ready == kWorkers; });
+        go = true;
+      }
+      start_cv.notify_all();
+
+      for (int k = 0; k < 2; ++k) {
+        const auto& s = samples[kWorkers * kSteps + k];
+        const FttEvalResult sync_r = evaluator.EvaluateStepSync(
+            /*slot_id=*/16, s.step, s.cands, s.field_indices,
+            /*reset_slot_before_step=*/(k == 0), /*advance_pos=*/true);
+        FTT_CHECK(sync_r.ok && std::isfinite(sync_r.value));
+        for (float lv : sync_r.logits) {
+          FTT_CHECK(std::isfinite(lv));
+        }
+      }
+
+      for (auto& item : actor_base->named_parameters(/*recurse=*/true)) {
+        if (item.key().find("blocks.") != std::string::npos &&
+            item.value().dim() == 2) {
+          item.value().add_(0.05f);
+        }
+      }
+      evaluator.RefreshWeights(*actor_base);
+
+      {
+        const auto& s = samples[kWorkers * kSteps + 2];
+        const FttEvalResult sync_r = evaluator.EvaluateStepSync(
+            /*slot_id=*/17, s.step, s.cands, s.field_indices,
+            /*reset_slot_before_step=*/true, /*advance_pos=*/true);
+        FTT_CHECK(sync_r.ok && std::isfinite(sync_r.value));
+      }
+
+      evaluator.ResetAllSlots();
+
+      {
+        const auto& s = samples[kWorkers * kSteps + 3];
+        const FttEvalResult sync_r = evaluator.EvaluateStepSync(
+            /*slot_id=*/18, s.step, s.cands, s.field_indices,
+            /*reset_slot_before_step=*/true, /*advance_pos=*/true);
+        FTT_CHECK(sync_r.ok && std::isfinite(sync_r.value));
+      }
+
+      for (auto& th : threads) {
+        th.join();
+      }
+      for (int w = 0; w < kWorkers; ++w) {
+        for (int t = 0; t < kSteps; ++t) {
+          FTT_CHECK(stress_res[w][t].ok && std::isfinite(stress_res[w][t].value));
+          for (float lv : stress_res[w][t].logits) {
+            FTT_CHECK(std::isfinite(lv));
+          }
+        }
+      }
+    }
+
+    // 4c. Post-RefreshWeights + ResetAllSlots parity check.
+    evaluator.ResetAllSlots();
+    actor_seq->CopyParametersFrom(*actor_base);
+    actor_seq->to(cuda_dev);
+    actor_seq->eval();
+    actor_seq->ConvertWeightsForInference(torch::kBFloat16);
+    run_concurrent_eval(/*num_steps=*/4, /*check_seq_parity=*/true, actor_seq,
+                        "4c");
+
+    evaluator.Shutdown();
+  }
+}
+
 template <typename Fn>
 bool RunTest(const char* name, Fn fn) {
   try {
@@ -3414,6 +4855,31 @@ int main() {
   if (!open_spiel::dune_ftt::RunTest(
           "TestHlGaussCategoricalValueHead",
           open_spiel::dune_ftt::TestHlGaussCategoricalValueHead)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestFttToFttDistillation",
+          open_spiel::dune_ftt::TestFttToFttDistillation)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestPublicFutureReadoutAuxHead",
+          open_spiel::dune_ftt::TestPublicFutureReadoutAuxHead)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestFp8QuantizeAndInferenceParity",
+          open_spiel::dune_ftt::TestFp8QuantizeAndInferenceParity)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestDynamicChunkLengthTrimmingParity",
+          open_spiel::dune_ftt::TestDynamicChunkLengthTrimmingParity)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestLosslessBf16EvalKernelsParity",
+          open_spiel::dune_ftt::TestLosslessBf16EvalKernelsParity)) {
     ++failures;
   }
 

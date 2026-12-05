@@ -204,6 +204,7 @@ struct SequenceChunk {
   int64_t traj_idx = 0;
   int64_t start_step = 0;
   int64_t valid_len = 0;
+  int64_t total_in_chunk = 0;
   std::vector<const FttStepInput*> step_ptrs;
   std::vector<const FttPrivilegedOverlay*> priv_ptrs;
   std::vector<const dune_semantic::CandidateActionData*> cand_ptrs;
@@ -223,7 +224,16 @@ struct SequenceChunk {
   std::vector<bool> is_chunk_tail_nonterminal;
   std::vector<std::vector<float>> teacher_probs;
   std::vector<float> teacher_value;
+  std::vector<std::array<float, 5>> future_targets;
 };
+
+int64_t BucketTrimmedChunkLen(int64_t max_total_in_mb, int64_t L_max) {
+  if (max_total_in_mb <= 0) {
+    return 1;
+  }
+  const int64_t rounded = ((max_total_in_mb + 15) / 16) * 16;
+  return std::min<int64_t>(L_max, std::max<int64_t>(max_total_in_mb, rounded));
+}
 
 }  // namespace
 
@@ -632,6 +642,7 @@ FttUpdateStats RunFttUpdate(
       ch.traj_idx = static_cast<int64_t>(ti);
       ch.start_step = static_cast<int64_t>(active_start);
       ch.valid_len = static_cast<int64_t>(active_end - active_start);
+      ch.total_in_chunk = static_cast<int64_t>(total_in_chunk);
       ch.step_ptrs.resize(L, &dummy_step);
       ch.priv_ptrs.resize(L, &dummy_priv);
       ch.cand_ptrs.resize(L, &empty_cands);
@@ -651,6 +662,7 @@ FttUpdateStats RunFttUpdate(
       ch.is_chunk_tail_nonterminal.resize(L, false);
       ch.teacher_probs.resize(L);
       ch.teacher_value.resize(L, 0.0f);
+      ch.future_targets.resize(L, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
 
       for (size_t t = 0; t < actual_prefix; ++t) {
         ch.step_ptrs[t] = &steps[ctx_start + t].step;
@@ -688,6 +700,7 @@ FttUpdateStats RunFttUpdate(
         ch.mc_return[t] = traj_targets[ti].mc_return[k];
         ch.teacher_probs[t] = steps[k].teacher_probs;
         ch.teacher_value[t] = steps[k].teacher_value;
+        ch.future_targets[t] = steps[k].future_targets;
       }
 
       for (size_t t = total_in_chunk; t < static_cast<size_t>(L); ++t) {
@@ -731,7 +744,8 @@ FttUpdateStats RunFttUpdate(
   torch::Tensor acc_approx_kl = torch::zeros({}, f64_dev);
   torch::Tensor acc_rev_kl = torch::zeros({}, f64_dev);
   torch::Tensor acc_mag_kl = torch::zeros({}, f64_dev);
-  double last_em[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  torch::Tensor acc_aux_loss = torch::zeros({}, f64_dev);
+  double last_em[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
   const float neg_inf = -std::numeric_limits<float>::infinity();
   const int epochs_to_run = is_distill ? std::min(num_epochs, 2) : num_epochs;
@@ -761,22 +775,37 @@ FttUpdateStats RunFttUpdate(
   if (need_ema_ref) {
     auto tp_ema_pre0 = sync_now();
     torch::NoGradGuard no_grad;
-    ema_actor->PrepareInferenceCache(mb_float_dtype);
+    ema_actor->PrepareInferenceCache(
+        mb_float_dtype, cfg.ftt_fp8_ema && cfg.train_amp && device.is_cuda());
 
-    const int64_t B_ema = std::max<int64_t>(1, B_mb_target);
+    const int64_t B_ema = std::max<int64_t>(4, B_mb_target);
+    std::vector<size_t> ema_order(chunks.size());
+    std::iota(ema_order.begin(), ema_order.end(), 0);
+    if (cfg.trim_padded_chunks) {
+      std::stable_sort(ema_order.begin(), ema_order.end(),
+                       [&](size_t a, size_t b) {
+                         return chunks[a].total_in_chunk <
+                                chunks[b].total_in_chunk;
+                       });
+    }
+
     std::vector<torch::Tensor> ema_logit_parts;
     int64_t ema_total_cands = 0;
+    int ema_slot = 0;
 
-    for (size_t ema_start = 0; ema_start < chunks.size();
+    for (size_t ema_start = 0; ema_start < ema_order.size();
          ema_start += static_cast<size_t>(B_ema)) {
       const size_t ema_end =
-          std::min(chunks.size(), ema_start + static_cast<size_t>(B_ema));
+          std::min(ema_order.size(), ema_start + static_cast<size_t>(B_ema));
       const int64_t B_cur = static_cast<int64_t>(ema_end - ema_start);
 
+      int64_t max_total = 0;
       int64_t batch_cands = 0;
-      for (size_t c = ema_start; c < ema_end; ++c) {
+      for (size_t idx = ema_start; idx < ema_end; ++idx) {
+        const size_t c = ema_order[idx];
+        max_total = std::max(max_total, chunks[c].total_in_chunk);
         int64_t c_cnt = 0;
-        for (int t = 0; t < L; ++t) {
+        for (int64_t t = 0; t < chunks[c].total_in_chunk; ++t) {
           c_cnt += chunks[c].cand_ptrs[t]
                        ? static_cast<int64_t>(chunks[c].cand_ptrs[t]->size())
                        : 0;
@@ -787,55 +816,65 @@ FttUpdateStats RunFttUpdate(
       if (batch_cands <= 0) {
         continue;
       }
+      const int64_t L_ema =
+          cfg.trim_padded_chunks ? BucketTrimmedChunkLen(max_total, L) : L;
 
-      if (device.is_cuda() && h2d_done[0].isCreated()) {
-        h2d_done[0].synchronize();
+      if (device.is_cuda() && h2d_done[ema_slot].isCreated()) {
+        h2d_done[ema_slot].synchronize();
       }
 
+      const int64_t N_ema = B_cur * L_ema;
       std::vector<const FttStepInput*> ema_steps;
       std::vector<const dune_semantic::CandidateActionData*> ema_cands;
       std::vector<std::vector<int64_t>> ema_fidx;
-      std::vector<int64_t> ema_ep_ids;
-      ema_steps.reserve(static_cast<size_t>(B_cur * L));
-      ema_cands.reserve(static_cast<size_t>(B_cur * L));
-      ema_fidx.reserve(static_cast<size_t>(B_cur * L));
-      ema_ep_ids.reserve(static_cast<size_t>(B_cur * L));
+      ema_steps.reserve(static_cast<size_t>(N_ema));
+      ema_cands.reserve(static_cast<size_t>(N_ema));
+      ema_fidx.reserve(static_cast<size_t>(N_ema));
 
-      for (size_t c = ema_start; c < ema_end; ++c) {
+      ScalarBatchStaging& ema_sc = scalar_staging[ema_slot];
+      torch::Tensor ema_ep_cpu = EnsureCpuStaging(
+          &ema_sc.i64_cpu, N_ema, torch::kInt64, ema_sc.pinned);
+      int64_t* ema_ep_ptr = ema_ep_cpu.data_ptr<int64_t>();
+
+      int64_t row_off = 0;
+      for (size_t idx = ema_start; idx < ema_end; ++idx) {
+        const size_t c = ema_order[idx];
         const SequenceChunk& ch = chunks[c];
-        for (int t = 0; t < L; ++t) {
+        for (int64_t t = 0; t < L_ema; ++t) {
           ema_steps.push_back(ch.step_ptrs[t]);
           ema_cands.push_back(ch.cand_ptrs[t]);
           ema_fidx.push_back(ch.field_indices[t]);
-          ema_ep_ids.push_back(ch.episode_ids[t]);
+          ema_ep_ptr[row_off++] = ch.episode_ids[t];
         }
       }
 
       FttStepBatch ema_step_batch = PackFttStepBatchToDevice(
-          ema_steps, device, mb_float_dtype, &actor_staging[0]);
+          ema_steps, device, mb_float_dtype, &actor_staging[ema_slot]);
       FttPackedCandidates ema_cands_dev = PackFttCandidatesToDevice(
-          ema_cands, ema_fidx, device, mb_float_dtype, &actor_staging[0]);
+          ema_cands, ema_fidx, device, mb_float_dtype, &actor_staging[ema_slot]);
       torch::Tensor ema_ep_ids_dev =
-          torch::tensor(ema_ep_ids, torch::kInt64)
-              .view({B_cur, L})
-              .to(device);
+          ema_ep_cpu.view({B_cur, L_ema})
+              .to(device, /*non_blocking=*/device.is_cuda());
       if (device.is_cuda()) {
-        h2d_done[0].record(c10::cuda::getCurrentCUDAStream(device.index()));
+        h2d_done[ema_slot].record(
+            c10::cuda::getCurrentCUDAStream(device.index()));
       }
+      ema_slot ^= 1;
 
       FttActorSequenceOutput ema_out;
       {
         open_spiel::AutocastGuard autocast_guard(
             device.type(), cfg.train_amp && device.is_cuda(),
             /*clear_cache_on_exit=*/false);
-        ema_out = ema_actor->ForwardSequence(B_cur, L, ema_step_batch,
+        ema_out = ema_actor->ForwardSequence(B_cur, L_ema, ema_step_batch,
                                              ema_cands_dev, ema_ep_ids_dev);
       }
 
       TORCH_CHECK(ema_out.cand_logits.size(0) == batch_cands,
                   "EMA precompute cand_logits size mismatch: got ",
                   ema_out.cand_logits.size(0), " expected ", batch_cands);
-      for (size_t c = ema_start; c < ema_end; ++c) {
+      for (size_t idx = ema_start; idx < ema_end; ++idx) {
+        const size_t c = ema_order[idx];
         chunk_ema_beg[c] = ema_total_cands;
         ema_total_cands += chunk_ema_len[c];
       }
@@ -885,7 +924,15 @@ FttUpdateStats RunFttUpdate(
         const int64_t B_mb = static_cast<int64_t>(
             std::min<size_t>(static_cast<size_t>(B_mb_target),
                              seq_order.size() - mb_start));
-        const int64_t N = B_mb * L;
+        int64_t max_total = 0;
+        for (int64_t b = 0; b < B_mb; ++b) {
+          max_total = std::max(
+              max_total, chunks[seq_order[mb_start + b]].total_in_chunk);
+        }
+        const int64_t L_mb = cfg.trim_padded_chunks
+                                 ? BucketTrimmedChunkLen(max_total, L)
+                                 : L;
+        const int64_t N = B_mb * L_mb;
 
         if (device.is_cuda() && h2d_done[staging_slot].isCreated()) {
           h2d_done[staging_slot].synchronize();
@@ -907,7 +954,7 @@ FttUpdateStats RunFttUpdate(
 
         ScalarBatchStaging& sc = scalar_staging[staging_slot];
         torch::Tensor f32_cpu = EnsureCpuStaging(
-            &sc.f32_cpu, 12 * N, torch::kFloat32, sc.pinned);
+            &sc.f32_cpu, 17 * N, torch::kFloat32, sc.pinned);
         torch::Tensor i64_cpu = EnsureCpuStaging(
             &sc.i64_cpu, 3 * N, torch::kInt64, sc.pinned);
 
@@ -924,6 +971,11 @@ FttUpdateStats RunFttUpdate(
         float* teacher_val_ptr = f32_base + 9 * N;
         float* nontrivial_ptr = f32_base + 10 * N;
         float* off_policy_ptr = f32_base + 11 * N;
+        float* ft0_ptr = f32_base + 12 * N;
+        float* ft1_ptr = f32_base + 13 * N;
+        float* ft2_ptr = f32_base + 14 * N;
+        float* ft3_ptr = f32_base + 15 * N;
+        float* ft4_ptr = f32_base + 16 * N;
 
         int64_t* i64_base = i64_cpu.data_ptr<int64_t>();
         int64_t* ep_ids_ptr = i64_base + 0 * N;
@@ -932,8 +984,8 @@ FttUpdateStats RunFttUpdate(
 
         for (int64_t b = 0; b < B_mb; ++b) {
           const SequenceChunk& ch = chunks[seq_order[mb_start + b]];
-          const int64_t row_base = b * L;
-          for (int t = 0; t < L; ++t) {
+          const int64_t row_base = b * L_mb;
+          for (int64_t t = 0; t < L_mb; ++t) {
             const int64_t r = row_base + t;
             mb_steps.push_back(ch.step_ptrs[t]);
             mb_privs.push_back(ch.priv_ptrs[t]);
@@ -953,6 +1005,11 @@ FttUpdateStats RunFttUpdate(
             teacher_val_ptr[r] = ch.teacher_value[t];
             nontrivial_ptr[r] = ch.nontrivial_mask[t];
             off_policy_ptr[r] = ch.off_policy_mask[t];
+            ft0_ptr[r] = ch.future_targets[t][0];
+            ft1_ptr[r] = ch.future_targets[t][1];
+            ft2_ptr[r] = ch.future_targets[t][2];
+            ft3_ptr[r] = ch.future_targets[t][3];
+            ft4_ptr[r] = ch.future_targets[t][4];
             if (is_distill) {
               mb_teacher_probs.push_back(ch.teacher_probs[t]);
             }
@@ -1022,7 +1079,7 @@ FttUpdateStats RunFttUpdate(
             cands_dev.row_idx, cands_dev.row_offsets, device,
             &ragged_scratch[staging_slot], async_h2d);
 
-        torch::Tensor f32_dev = f32_cpu.view({12, N}).to(
+        torch::Tensor f32_dev = f32_cpu.view({17, N}).to(
             device, /*non_blocking=*/async_h2d);
         torch::Tensor i64_dev = i64_cpu.view({3, N}).to(
             device, /*non_blocking=*/async_h2d);
@@ -1041,8 +1098,10 @@ FttUpdateStats RunFttUpdate(
         torch::Tensor off_policy_dev = f32_dev[11] > 0.5f;
         torch::Tensor onpolicy_nontrivial_dev =
             nontrivial_dev * (1.0f - f32_dev[11]);
+        torch::Tensor future_targets_dev =
+            f32_dev.narrow(0, 12, 5).transpose(0, 1);
 
-        torch::Tensor ep_ids_dev = i64_dev[0].view({B_mb, L});
+        torch::Tensor ep_ids_dev = i64_dev[0].view({B_mb, L_mb});
         torch::Tensor chosen_col_dev = i64_dev[1];
         torch::Tensor chosen_offset_dev = i64_dev[2];
 
@@ -1191,7 +1250,7 @@ FttUpdateStats RunFttUpdate(
             open_spiel::AutocastGuard autocast_guard(
                 device.type(), cfg.train_amp && device.is_cuda(),
                 /*clear_cache_on_exit=*/false);
-            actor_out = actor->ForwardSequence(B_mb, L, step_batch_dev,
+            actor_out = actor->ForwardSequence(B_mb, L_mb, step_batch_dev,
                                                cands_dev, ep_ids_dev);
           }
           auto tp_loss0 = sync_now();
@@ -1398,6 +1457,28 @@ FttUpdateStats RunFttUpdate(
             }
           }
 
+          torch::Tensor aux_loss = torch::zeros({}, valid_dev.options());
+          if (cfg.future_readout_coef > 0.0 &&
+              actor_out.future_readout.defined()) {
+            TORCH_CHECK(actor_out.future_readout.size(2) == kFttFutureReadoutDim,
+                        "Expected future_readout dim == 5");
+            torch::Tensor pred_f32 =
+                actor_out.future_readout.reshape({N, kFttFutureReadoutDim})
+                    .to(torch::kFloat32);
+            torch::Tensor reg_err =
+                (pred_f32.narrow(1, 0, 4) -
+                 future_targets_dev.narrow(1, 0, 4))
+                    .pow(2)
+                    .mean(/*dim=*/1);
+            torch::Tensor reg_loss =
+                0.5f * (reg_err * valid_dev).sum() / valid_sum_f;
+            torch::Tensor win_bce = torch::binary_cross_entropy_with_logits(
+                pred_f32.select(1, 4), future_targets_dev.select(1, 4),
+                /*weight=*/{}, /*pos_weight=*/{}, torch::Reduction::None);
+            torch::Tensor bce_loss = (win_bce * valid_dev).sum() / valid_sum_f;
+            aux_loss = reg_loss + 0.25f * bce_loss;
+          }
+
           torch::Tensor actor_total_loss =
               policy_loss + static_cast<float>(cfg.value_coef) * v_pub_loss;
           if (!is_distill) {
@@ -1407,12 +1488,20 @@ FttUpdateStats RunFttUpdate(
                 static_cast<float>(cfg.reverse_kl_coef) * reverse_kl_t +
                 static_cast<float>(cfg.ema_magnet_kl_coef) * magnet_kl_t;
           }
+          if (cfg.future_readout_coef > 0.0 &&
+              actor_out.future_readout.defined()) {
+            actor_total_loss =
+                actor_total_loss +
+                static_cast<float>(cfg.future_readout_coef) * aux_loss;
+          }
 
           {
             torch::NoGradGuard no_grad;
             acc_ploss.add_(policy_loss.detach().to(torch::kFloat64), actor_w);
             acc_vloss.add_(v_pub_loss.detach().to(torch::kFloat64),
                            mb_valid_count);
+            acc_aux_loss.add_(aux_loss.detach().to(torch::kFloat64),
+                              mb_valid_count);
             acc_entropy.add_(entropy_loss.detach().to(torch::kFloat64),
                              actor_w);
             acc_approx_kl.add_(approx_kl_t.detach().to(torch::kFloat64), kl_w);
@@ -1518,10 +1607,11 @@ FttUpdateStats RunFttUpdate(
 
     torch::Tensor epoch_metrics_cpu =
         torch::stack({acc_loss, acc_ploss, acc_vloss, acc_qloss, acc_entropy,
-                      acc_approx_kl, acc_rev_kl, acc_mag_kl, epoch_kl_t})
+                      acc_approx_kl, acc_rev_kl, acc_mag_kl, acc_aux_loss,
+                      epoch_kl_t})
             .to(torch::kCPU);
     const double* em = epoch_metrics_cpu.data_ptr<double>();
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
       if (!std::isfinite(em[i])) {
         std::ostringstream err;
         err << "RunFttUpdate non-finite metric at update=" << cfg.global_update
@@ -1529,10 +1619,10 @@ FttUpdateStats RunFttUpdate(
         SpielFatalError(err.str());
       }
     }
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
       last_em[i] = em[i];
     }
-    const double epoch_kl_sum = em[8];
+    const double epoch_kl_sum = em[9];
 
     stats.epochs_run += 1;
     if (!is_distill && cfg.target_kl > 0.0 && epoch_kl_weight_sum > 0.0) {
@@ -1548,6 +1638,7 @@ FttUpdateStats RunFttUpdate(
     stats.loss = last_em[0] / sum_weight;
     stats.value_loss = last_em[2] / sum_weight;
     stats.q_loss = last_em[3] / sum_weight;
+    stats.aux_loss = last_em[8] / sum_weight;
     stats.grad_norm = sum_gnorm / sum_weight;
   }
   if (sum_actor_weight > 0.0) {

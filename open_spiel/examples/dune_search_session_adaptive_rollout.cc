@@ -280,6 +280,9 @@ void CheckLiveDeadlineFallback(
     bool is_leader,
     bool search_v2,
     int num_cands) {
+  if (c_res.termination_reason == "single_candidate") {
+    return;
+  }
   const int retained_pairs = c_res.candidate_rollout_utilities.empty()
       ? 0
       : static_cast<int>(c_res.candidate_rollout_utilities[0].second.size());
@@ -424,22 +427,37 @@ void RunAdaptiveV2SingleRolloutSearch(
       params.all_buy_candidates && dune_imperium::IsBuyDecisionState(state) &&
       (params.target_ms < 0.0 || params.target_ms >= 1500.0) &&
       (use_top5 || 3 * params.ref_rollouts >= 48);
+  const auto sorted_by_prior =
+      dune_imperium::GetSortedCandidatesByPrior(raw_prior, legal);
+  BatchedNNEvaluator* rollout_eval =
+      evaluators.empty() ? nullptr : evaluators.front().get();
   auto [ordered_cands, cand_priors] =
-      dune_imperium::SelectOrderedCandidatesAndPriors(
-          raw_prior, legal, effective_top_k, include_all_buys);
+      dune_imperium::SelectDeduplicatedSHCandidatesAndPriors(
+          state, params.player, rollout_eval, sorted_by_prior,
+          effective_top_k, include_all_buys,
+          /*rescue_optional_abilities=*/false);
 
-  const auto c_res = dune_imperium::SearchV2SuccessiveHalvingDecision(
-      state, params.player, tree, evaluators, ordered_cands, cand_priors,
-      params.ref_rollouts, 0.15, params.decision_seed,
-      (params.use_event_keyed_crn
-           ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
-           : dune_imperium::SearchRolloutCrnMode::kSequential),
-      params.target_ms, params.max_inflight_worlds,
-      params.prior_log_ratio_weight, params.stage1_high_conf_prior_skip,
-      /*second_actions=*/nullptr, /*graft_actions=*/nullptr,
-      params.round_ms_est, /*chosen_candidate_index=*/nullptr,
-      params.search_v2_tuning, params.win_speed_tiebreak_eps,
-      params.ceiling_aware_margin);
+  const auto c_res =
+      (ordered_cands.size() <= 1)
+          ? dune_imperium::MakeSingleCandidateDecisionResult(
+                ordered_cands.empty()
+                    ? (sorted_by_prior.empty() ? legal.front()
+                                               : sorted_by_prior.front().first)
+                    : ordered_cands.front(),
+                cand_priors.empty() ? 1.0 : cand_priors.front())
+          : dune_imperium::SearchV2SuccessiveHalvingDecision(
+                state, params.player, tree, evaluators, ordered_cands,
+                cand_priors, params.ref_rollouts, 0.15, params.decision_seed,
+                (params.use_event_keyed_crn
+                     ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
+                     : dune_imperium::SearchRolloutCrnMode::kSequential),
+                params.target_ms, params.max_inflight_worlds,
+                params.prior_log_ratio_weight,
+                params.stage1_high_conf_prior_skip,
+                /*second_actions=*/nullptr, /*graft_actions=*/nullptr,
+                params.round_ms_est, /*chosen_candidate_index=*/nullptr,
+                params.search_v2_tuning, params.win_speed_tiebreak_eps,
+                params.ceiling_aware_margin);
 
   result.diagnostics.selected_action = c_res.action;
   result.diagnostics.mcts_proposed_action = c_res.action;

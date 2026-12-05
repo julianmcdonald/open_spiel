@@ -276,20 +276,36 @@ DirectSearchV2RootResult DuneAdaptiveRolloutSession::RunDirectSearchV2Root(
     const bool include_all_buys =
         all_buy_candidates_ && dune_imperium::IsBuyDecisionState(state) &&
         (fixed_top5_candidates_ || 3 * ref_rollouts >= 48);
+    const auto sorted_by_prior =
+        dune_imperium::GetSortedCandidatesByPrior(raw_prior, legal);
+    BatchedNNEvaluator* rollout_eval =
+        rollout_evals.empty() ? nullptr : rollout_evals.front().get();
     auto [ordered_cands, cand_priors] =
-        dune_imperium::SelectOrderedCandidatesAndPriors(
-            raw_prior, legal, effective_top_k, include_all_buys);
+        dune_imperium::SelectDeduplicatedSHCandidatesAndPriors(
+            state, p, rollout_eval, sorted_by_prior, effective_top_k,
+            include_all_buys, /*rescue_optional_abilities=*/false);
 
     int chosen_c_idx = 0;
-    const auto c_res = dune_imperium::SearchV2SuccessiveHalvingDecision(
-        state, p, &local_tree, rollout_evals, ordered_cands, cand_priors,
-        ref_rollouts, 0.15, decision_seed,
-        (use_event_keyed_crn_ ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
-                              : dune_imperium::SearchRolloutCrnMode::kSequential),
-        target_budget_ms, inflight, prior_log_ratio_weight_,
-        stage1_high_conf_prior_skip_, /*second_actions=*/nullptr,
-        /*graft_actions=*/nullptr, est_ms_per_sim, &chosen_c_idx,
-        eff_v2_tuning, win_speed_tiebreak_eps_, ceiling_aware_margin_);
+    const auto c_res =
+        (ordered_cands.size() <= 1)
+            ? dune_imperium::MakeSingleCandidateDecisionResult(
+                  ordered_cands.empty()
+                      ? (sorted_by_prior.empty()
+                             ? (legal.empty() ? kInvalidAction : legal.front())
+                             : sorted_by_prior.front().first)
+                      : ordered_cands.front(),
+                  cand_priors.empty() ? 1.0 : cand_priors.front())
+            : dune_imperium::SearchV2SuccessiveHalvingDecision(
+                  state, p, &local_tree, rollout_evals, ordered_cands,
+                  cand_priors, ref_rollouts, 0.15, decision_seed,
+                  (use_event_keyed_crn_
+                       ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
+                       : dune_imperium::SearchRolloutCrnMode::kSequential),
+                  target_budget_ms, inflight, prior_log_ratio_weight_,
+                  stage1_high_conf_prior_skip_, /*second_actions=*/nullptr,
+                  /*graft_actions=*/nullptr, est_ms_per_sim, &chosen_c_idx,
+                  eff_v2_tuning, win_speed_tiebreak_eps_,
+                  ceiling_aware_margin_);
 
     const auto t1 = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

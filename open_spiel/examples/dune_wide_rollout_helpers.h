@@ -11,6 +11,10 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,6 +40,366 @@ inline void ApplyCandidateFollowUpActions(
       sim_state->ApplyAction(second_a);
     }
   }
+}
+
+// Normalizes unordered append-order lists in ObservationString so equivalent
+// post-turn outcomes hash to identical transposition keys.
+inline void CanonicalizeUnorderedObsLists(std::string* obs) {
+  if (obs == nullptr) return;
+  static constexpr const char* kPrefixes[] = {
+      "|intr_disc=[", "|imp_disc=[", ",tech=["};
+  for (const char* prefix : kPrefixes) {
+    const std::string_view p(prefix);
+    size_t pos = 0;
+    while ((pos = obs->find(p, pos)) != std::string::npos) {
+      const size_t start = pos + p.size();
+      const size_t end = obs->find(']', start);
+      if (end == std::string::npos) break;
+      if (end > start) {
+        std::vector<std::string> items;
+        size_t item_start = start;
+        while (item_start <= end) {
+          const size_t comma = obs->find(',', item_start);
+          const size_t item_end =
+              (comma == std::string::npos || comma >= end) ? end : comma;
+          items.emplace_back(obs->substr(item_start, item_end - item_start));
+          if (comma == std::string::npos || comma >= end) break;
+          item_start = comma + 1;
+        }
+        if (items.size() > 1) {
+          std::sort(items.begin(), items.end());
+          std::string sorted_joined;
+          sorted_joined.reserve(end - start);
+          for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) sorted_joined.push_back(',');
+            sorted_joined.append(items[i]);
+          }
+          obs->replace(start, end - start, sorted_joined);
+        }
+      }
+      pos = end + 1;
+    }
+  }
+}
+
+inline bool IsMutuallyExclusiveSingleTurnAction(Action action) {
+  return IsBoardSpaceAction(action) || IsSelectAgentCardAction(action) ||
+         IsGraftSelectionAction(action);
+}
+
+// Probes a root candidate through deterministic own-turn choices up to turn
+// handoff, terminal state, or chance node to identify intra-turn transpositions.
+inline std::string ComputeDeterministicIntraTurnTranspositionKey(
+    const State& root_state,
+    Player search_player,
+    Action root_action,
+    BatchedNNEvaluator* rollout_eval,
+    Action graft_action = kInvalidAction,
+    Action second_action = kInvalidAction) {
+  if (dynamic_cast<const DuneImperiumState*>(&root_state) == nullptr) {
+    return "excl:" + std::to_string(root_action) + ":" +
+           std::to_string(graft_action) + ":" + std::to_string(second_action);
+  }
+
+  std::unique_ptr<State> sim = root_state.Clone();
+  if (sim->IsTerminal() || sim->IsChanceNode() ||
+      sim->CurrentPlayer() != search_player) {
+    return "excl:" + std::to_string(root_action) + ":" +
+           std::to_string(graft_action) + ":" + std::to_string(second_action);
+  }
+
+  sim->ApplyAction(root_action);
+  if (!sim->IsTerminal() && !sim->IsChanceNode() &&
+      sim->CurrentPlayer() == search_player) {
+    ApplyCandidateFollowUpActions(sim.get(), graft_action, second_action);
+  }
+
+  // Declare active_guard before ftt_scope so ftt_scope releases its slot group
+  // before active_guard decrements active_rollouts_.
+  std::unique_ptr<ActiveRolloutReleaseGuard> active_guard;
+  std::unique_ptr<dune_ftt::ScopedFttRolloutContext> ftt_scope;
+
+  static constexpr int kMaxIntraTurnSteps = 16;
+  int steps = 0;
+  bool unresolved_without_eval = false;
+  while (!sim->IsTerminal() && !sim->IsChanceNode() &&
+         sim->CurrentPlayer() == search_player && steps < kMaxIntraTurnSteps) {
+    const auto legals = sim->LegalActions();
+    if (legals.empty()) break;
+    Action next_a = legals.front();
+    if (legals.size() > 1) {
+      if (rollout_eval == nullptr) {
+        unresolved_without_eval = true;
+        break;
+      }
+      if (!active_guard) {
+        rollout_eval->AdjustActiveRollouts(1);
+        active_guard =
+            std::make_unique<ActiveRolloutReleaseGuard>(rollout_eval, 1);
+        if (rollout_eval->IsFtt()) {
+          ftt_scope = std::make_unique<dune_ftt::ScopedFttRolloutContext>(
+              rollout_eval->FttSlotPool(), rollout_eval, nullptr);
+        }
+      }
+      next_a = rollout_eval->GreedyActionWithLegals(*sim, legals);
+    }
+    sim->ApplyAction(next_a);
+    ++steps;
+  }
+
+  if (unresolved_without_eval ||
+      (!sim->IsTerminal() && !sim->IsChanceNode() &&
+       sim->CurrentPlayer() == search_player)) {
+    return "excl:" + std::to_string(root_action) + ":" +
+           std::to_string(graft_action) + ":" + std::to_string(second_action);
+  }
+
+  std::string obs = sim->ObservationString(search_player);
+  CanonicalizeUnorderedObsLists(&obs);
+
+  if (sim->IsTerminal()) {
+    return "term|" + obs;
+  }
+  if (sim->IsChanceNode()) {
+    std::string key = "chance|" + obs + "|ch=[";
+    const auto chance_legals = sim->LegalActions();
+    for (size_t i = 0; i < chance_legals.size(); ++i) {
+      if (i > 0) key.push_back(',');
+      key.append(std::to_string(chance_legals[i]));
+    }
+    key.push_back(']');
+    return key;
+  }
+  return "turn|p" + std::to_string(sim->CurrentPlayer()) + "|" + obs;
+}
+
+inline std::pair<std::vector<Action>, std::vector<double>>
+SelectDeduplicatedSHCandidatesAndPriors(
+    const State& root_state,
+    Player search_player,
+    BatchedNNEvaluator* rollout_eval,
+    const std::vector<std::pair<Action, double>>& sorted_by_prior,
+    int fixed_top_k = 0,
+    bool all_buy_candidates = false,
+    bool rescue_optional_abilities = false,
+    Action forced_include_action = kInvalidAction,
+    size_t* forced_candidate_idx = nullptr) {
+  std::vector<Action> ordered_candidates;
+  std::vector<double> candidate_priors;
+  if (sorted_by_prior.empty()) return {ordered_candidates, candidate_priors};
+  if (sorted_by_prior.size() == 1) {
+    ordered_candidates.push_back(sorted_by_prior.front().first);
+    candidate_priors.push_back(sorted_by_prior.front().second);
+    if (forced_candidate_idx != nullptr &&
+        forced_include_action == sorted_by_prior.front().first) {
+      *forced_candidate_idx = 0;
+    }
+    return {ordered_candidates, candidate_priors};
+  }
+
+  const bool is_dune_state =
+      dynamic_cast<const DuneImperiumState*>(&root_state) != nullptr;
+  const bool is_buy = IsBuyDecisionState(root_state);
+
+  bool has_non_exclusive = false;
+  if (is_dune_state) {
+    const size_t min_base =
+        static_cast<size_t>(fixed_top_k > 0 ? fixed_top_k : 2);
+    for (size_t idx = 0; idx < sorted_by_prior.size(); ++idx) {
+      const Action act = sorted_by_prior[idx].first;
+      const double prob = sorted_by_prior[idx].second;
+      const bool in_window =
+          (idx < min_base || prob >= 0.025) ||
+          (all_buy_candidates && IsCardOrTechAcquisitionAction(act)) ||
+          (rescue_optional_abilities && fixed_top_k > 0 &&
+           IsRescuableOptionalAbilityAction(act, is_buy)) ||
+          (forced_include_action != kInvalidAction &&
+           act == forced_include_action);
+      if (in_window && !IsMutuallyExclusiveSingleTurnAction(act)) {
+        has_non_exclusive = true;
+        break;
+      }
+    }
+  }
+
+  std::unordered_map<std::string, size_t> key_to_idx;
+  key_to_idx.reserve(sorted_by_prior.size());
+  std::unordered_map<Action, size_t> action_to_idx;
+  action_to_idx.reserve(sorted_by_prior.size());
+  std::unordered_map<Action, std::string> cached_keys;
+  cached_keys.reserve(sorted_by_prior.size());
+
+  auto can_add_new_slot = [&](size_t current_size, double prob) -> bool {
+    if (fixed_top_k > 0) {
+      return static_cast<int>(current_size) < fixed_top_k;
+    }
+    if (current_size < 2) return true;
+    if (current_size == 2) return prob >= 0.025;
+    if (current_size == 3) return prob >= 0.08;
+    return false;
+  };
+
+  auto probe_and_fold = [&](Action act, double prob, bool allow_add) -> bool {
+    std::string key;
+    auto ck_it = cached_keys.find(act);
+    if (ck_it != cached_keys.end()) {
+      key = ck_it->second;
+    } else {
+      key = has_non_exclusive
+                ? ComputeDeterministicIntraTurnTranspositionKey(
+                      root_state, search_player, act, rollout_eval)
+                : ("excl:" + std::to_string(act));
+      cached_keys.emplace(act, key);
+    }
+    auto it = key_to_idx.find(key);
+    if (it != key_to_idx.end()) {
+      const size_t rep_idx = it->second;
+      candidate_priors[rep_idx] += prob;
+      action_to_idx.emplace(act, rep_idx);
+      return false;
+    }
+    if (!allow_add) return false;
+    const size_t new_idx = ordered_candidates.size();
+    key_to_idx.emplace(std::move(key), new_idx);
+    ordered_candidates.push_back(act);
+    candidate_priors.push_back(prob);
+    action_to_idx.emplace(act, new_idx);
+    return true;
+  };
+
+  for (const auto& [act, prob] : sorted_by_prior) {
+    const bool can_add = can_add_new_slot(ordered_candidates.size(), prob);
+    if (!can_add && prob < 0.025) {
+      break;
+    }
+    probe_and_fold(act, prob, can_add);
+  }
+
+  if (all_buy_candidates) {
+    for (const auto& [act, prob] : sorted_by_prior) {
+      if (!IsCardOrTechAcquisitionAction(act)) continue;
+      if (action_to_idx.count(act) > 0) continue;
+      probe_and_fold(act, prob, /*allow_add=*/true);
+    }
+  }
+
+  if (rescue_optional_abilities && fixed_top_k > 0) {
+    int rescued_count = 0;
+    for (const auto& [act, prob] : sorted_by_prior) {
+      if (rescued_count >= 3) break;
+      if (!IsRescuableOptionalAbilityAction(act, is_buy)) continue;
+      if (action_to_idx.count(act) > 0) continue;
+      if (probe_and_fold(act, prob, /*allow_add=*/true)) {
+        ++rescued_count;
+      }
+    }
+  }
+
+  if (forced_include_action != kInvalidAction) {
+    auto f_it = action_to_idx.find(forced_include_action);
+    if (f_it != action_to_idx.end()) {
+      if (forced_candidate_idx != nullptr) {
+        *forced_candidate_idx = f_it->second;
+      }
+    } else {
+      for (const auto& [act, prob] : sorted_by_prior) {
+        if (act == forced_include_action) {
+          probe_and_fold(act, prob, /*allow_add=*/true);
+          auto after_it = action_to_idx.find(act);
+          if (forced_candidate_idx != nullptr && after_it != action_to_idx.end()) {
+            *forced_candidate_idx = after_it->second;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return {ordered_candidates, candidate_priors};
+}
+
+inline void DeduplicateExpandedMacroCandidates(
+    const State& root_state,
+    Player search_player,
+    BatchedNNEvaluator* rollout_eval,
+    std::vector<Action>& ordered_candidates,
+    std::vector<double>& candidate_priors,
+    std::vector<Action>& graft_actions,
+    std::vector<Action>& second_actions) {
+  const size_t n = ordered_candidates.size();
+  if (n <= 1 || dynamic_cast<const DuneImperiumState*>(&root_state) == nullptr) {
+    return;
+  }
+  bool has_macro_followups = false;
+  for (size_t i = 0; i < n; ++i) {
+    if ((i < graft_actions.size() && graft_actions[i] != kInvalidAction) ||
+        (i < second_actions.size() && second_actions[i] != kInvalidAction)) {
+      has_macro_followups = true;
+      break;
+    }
+  }
+  if (!has_macro_followups) return;
+
+  std::unordered_map<std::string, size_t> key_to_idx;
+  key_to_idx.reserve(n);
+  std::vector<Action> out_cands;
+  std::vector<double> out_priors;
+  std::vector<Action> out_grafts;
+  std::vector<Action> out_seconds;
+  std::vector<std::unordered_set<Action>> out_root_actions;
+  out_cands.reserve(n);
+  out_priors.reserve(n);
+  out_grafts.reserve(n);
+  out_seconds.reserve(n);
+  out_root_actions.reserve(n);
+
+  for (size_t i = 0; i < n; ++i) {
+    const Action root_a = ordered_candidates[i];
+    const Action graft_a =
+        (i < graft_actions.size()) ? graft_actions[i] : kInvalidAction;
+    const Action second_a =
+        (i < second_actions.size()) ? second_actions[i] : kInvalidAction;
+    const std::string key = ComputeDeterministicIntraTurnTranspositionKey(
+        root_state, search_player, root_a, rollout_eval,
+        graft_a, second_a);
+    auto it = key_to_idx.find(key);
+    if (it != key_to_idx.end()) {
+      const size_t rep_idx = it->second;
+      // Avoid double-counting parent mass when an expanded child collides
+      // with another branch from the same root action.
+      if (out_root_actions[rep_idx].insert(root_a).second) {
+        out_priors[rep_idx] =
+            std::min(1.0, out_priors[rep_idx] + candidate_priors[i]);
+      }
+    } else {
+      key_to_idx.emplace(key, out_cands.size());
+      out_cands.push_back(root_a);
+      out_priors.push_back(std::min(1.0, candidate_priors[i]));
+      out_grafts.push_back(graft_a);
+      out_seconds.push_back(second_a);
+      out_root_actions.push_back({root_a});
+    }
+  }
+
+  ordered_candidates = std::move(out_cands);
+  candidate_priors = std::move(out_priors);
+  graft_actions = std::move(out_grafts);
+  second_actions = std::move(out_seconds);
+}
+
+inline CompoundSearchDecisionResult MakeSingleCandidateDecisionResult(
+    Action raw_action,
+    double raw_prior_prob = 1.0) {
+  CompoundSearchDecisionResult res;
+  res.action = raw_action;
+  res.raw_action = raw_action;
+  res.best_action = raw_action;
+  res.chosen_action = raw_action;
+  res.overridden = false;
+  res.stopped_stage1 = true;
+  res.termination_reason = "single_candidate";
+  res.candidate_priors = {{raw_action, raw_prior_prob}};
+  return res;
 }
 
 inline void ExpandMacroSpaceCandidates(
