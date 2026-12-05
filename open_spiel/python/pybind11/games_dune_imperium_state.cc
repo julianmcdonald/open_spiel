@@ -571,6 +571,9 @@ void RegisterDuneImperiumState(py::module &m, py::module_ &di) {
                &DuneImperiumState::pending_helena_reserve))
       .def("pending_helena_reserve",
            &DuneImperiumState::GetPendingHelenaReserve, py::arg("player"))
+      .def("set_pending_helena_reserve",
+           &DuneImperiumState::SetPendingHelenaReserveForTesting,
+           py::arg("player"), py::arg("val"))
       .def("pending_rhombur_signet",
            static_cast<std::vector<int> (DuneImperiumState::*)() const>(
                &DuneImperiumState::pending_rhombur_signet))
