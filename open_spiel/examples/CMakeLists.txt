@@ -83,7 +83,7 @@ if (OPEN_SPIEL_BUILD_WITH_LIBTORCH)
   target_link_libraries(dune_evaluator ${TORCH_LIBRARIES})
 
   add_executable(dune_evaluator_test dune_evaluator_test.cc ${OPEN_SPIEL_OBJECTS})
-  target_link_libraries(dune_evaluator_test ${TORCH_LIBRARIES})
+  target_link_libraries(dune_evaluator_test dune_search ${TORCH_LIBRARIES})
 
   add_executable(dune_puct_is_mcts_test dune_puct_is_mcts_test.cc ${OPEN_SPIEL_OBJECTS})
   target_link_libraries(dune_puct_is_mcts_test dune_search ${TORCH_LIBRARIES})
