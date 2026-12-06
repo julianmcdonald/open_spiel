@@ -16,6 +16,8 @@ namespace open_spiel {
 namespace dune_ftt {
 
 inline constexpr int64_t kFttFutureReadoutDim = 5;
+inline constexpr int64_t kFttOpponentBeliefDim =
+    kFttNumCardIds + kFttNumIntrigueIds;  // 126 hand-vs-deck + 62 intrigue = 188
 
 struct FttConfig {
   int64_t d_model = 256;
@@ -34,6 +36,7 @@ struct FttConfig {
   float categorical_value_min = -1.0f;
   float categorical_value_max = 1.0f;
   int64_t future_readout_dim = 0;  // 0 = disabled, 5 = public future-readout aux head
+  int64_t opponent_belief_dim = 0;  // 0 = disabled, 188 = per-opponent private hand+intrigue head
   std::string schema_version = "dune_ftt_v1";
 };
 
@@ -364,6 +367,7 @@ struct FttActorSequenceOutput {
   torch::Tensor hidden_h;          // [B*T, F, D]
   torch::Tensor v_pub_cat_logits;  // [B, T, num_bins] when categorical; undefined when 0
   torch::Tensor future_readout;    // [B, T, future_readout_dim] when enabled; undefined when 0
+  torch::Tensor opponent_belief_logits;  // [B, T, 3, opponent_belief_dim] when enabled; undefined when 0
 };
 
 struct FttTrunkStepOutput {
@@ -388,6 +392,7 @@ struct DuneFttActorImpl : torch::nn::Module {
   torch::Tensor cat_value_centers;
   torch::nn::Linear future_readout_out{nullptr};
   DuneFttActionHead action_head{nullptr};
+  torch::nn::Linear opponent_belief_out{nullptr};
   torch::Tensor cached_slot_arange_;
 
   explicit DuneFttActorImpl(const FttConfig& cfg = {});
@@ -397,6 +402,10 @@ struct DuneFttActorImpl : torch::nn::Module {
   }
 
   bool HasFutureReadoutHead() const { return cfg_.future_readout_dim > 0; }
+
+  bool HasOpponentBeliefHead() const { return cfg_.opponent_belief_dim > 0; }
+
+  torch::Tensor ForwardOpponentBeliefFromHidden(const torch::Tensor& hidden_h);
 
   void PrepareInferenceCache(torch::ScalarType dtype, bool use_fp8 = false);
   bool RefreshInferenceCacheInPlace(torch::ScalarType dtype,
@@ -463,6 +472,16 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToCategoricalValue(
 std::shared_ptr<DuneFttActorImpl> ConvertFttActorToFutureReadout(
     const DuneFttActorImpl& src,
     int64_t future_readout_dim,
+    torch::Device device = torch::kCPU);
+
+std::shared_ptr<DuneFttActorImpl> ConvertFttActorToOpponentBelief(
+    const DuneFttActorImpl& src,
+    int64_t opponent_belief_dim,
+    torch::Device device = torch::kCPU);
+
+std::shared_ptr<DuneFttActorImpl> ExpandFttActorDepth(
+    const DuneFttActorImpl& src,
+    int64_t target_num_layers,
     torch::Device device = torch::kCPU);
 
 // Resolves <path> to {<stem>.pt, <stem>.json}.

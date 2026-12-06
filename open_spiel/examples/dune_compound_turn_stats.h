@@ -289,6 +289,11 @@ struct EndgamePly2Config {
   double min_top2_prior = 0.08;
 };
 
+inline constexpr int kLearnedBeliefCardIds = 126;
+inline constexpr int kLearnedBeliefIntrigueIds = 62;
+inline constexpr int kLearnedBeliefOppStride =
+    kLearnedBeliefCardIds + kLearnedBeliefIntrigueIds;  // 188
+
 struct IntrigueBeliefConfig {
   bool enabled = false;
   double held_age_combat_log_slope = 0.25;      // Per-round held log-weight boost for kCombat intrigues
@@ -296,6 +301,13 @@ struct IntrigueBeliefConfig {
   double close_pass_combat_log_penalty = -1.20; // Log-weight penalty on kCombat intrigues per close-combat pass while holding intrigues
   std::array<double, 4> mean_age{};
   std::array<int, 4> close_passes{};
+
+  // Learned temporal opponent-belief SIR importance resampling (default OFF).
+  bool use_learned_belief = false;
+  int learned_sir_candidates = 8;
+  double learned_temperature = 1.0;
+  bool has_learned_logits = false;
+  std::array<float, 3 * kLearnedBeliefOppStride> learned_logits{};
 };
 
 struct OpponentIntrigueEvidence {
@@ -441,6 +453,117 @@ inline void ApplyOpponentIntrigueBeliefReweighting(
     sampled_dune.SetPlayerIntrigueHandForTesting(p, new_hand);
   }
   sampled_dune.SetIntrigueDrawDeckForTesting(pool);
+}
+
+inline double ScoreSampledWorldWithLearnedBelief(
+    const dune_imperium::DuneImperiumState& sampled_dune,
+    Player search_player,
+    const IntrigueBeliefConfig& belief_cfg) {
+  const double inv_temp = 1.0 / std::max(0.05, belief_cfg.learned_temperature);
+  double score = 0.0;
+  for (int opp = 0; opp < 3; ++opp) {
+    const Player opp_p = (search_player + 1 + opp) % 4;
+    const float* logits =
+        &belief_cfg.learned_logits[static_cast<size_t>(opp) *
+                                   kLearnedBeliefOppStride];
+    const auto& opp_hand = sampled_dune.GetPlayerHandForTesting(opp_p);
+    for (int cid : opp_hand) {
+      if (cid >= 0 && cid < kLearnedBeliefCardIds) {
+        score += static_cast<double>(logits[cid]);
+      }
+    }
+    const auto& opp_intr = sampled_dune.GetIntrigueHandForTesting(opp_p);
+    for (int iid : opp_intr) {
+      if (iid >= 0 && iid < kLearnedBeliefIntrigueIds) {
+        score += static_cast<double>(logits[kLearnedBeliefCardIds + iid]);
+      }
+    }
+  }
+  return inv_temp * score;
+}
+
+inline std::unique_ptr<State> SampleBeliefGuidedWorld(
+    const dune_imperium::DuneImperiumState& dune,
+    Player search_player,
+    const IntrigueBeliefConfig* belief_cfg,
+    uint64_t world_seed) {
+  const int num_candidates =
+      (belief_cfg != nullptr && belief_cfg->use_learned_belief &&
+       belief_cfg->has_learned_logits)
+          ? std::max(1, belief_cfg->learned_sir_candidates)
+          : 1;
+  std::mt19937_64 wrng(world_seed);
+  auto rng_func = [&wrng]() {
+    return std::generate_canonical<double, 53>(wrng);
+  };
+
+  std::unique_ptr<State> chosen_state;
+  if (num_candidates <= 1) {
+    chosen_state = dune.ResampleFromInfostate(search_player, rng_func);
+  } else {
+    std::vector<std::unique_ptr<State>> candidates;
+    std::vector<double> log_weights;
+    candidates.reserve(static_cast<size_t>(num_candidates));
+    log_weights.reserve(static_cast<size_t>(num_candidates));
+    double max_lw = -std::numeric_limits<double>::infinity();
+    for (int k = 0; k < num_candidates; ++k) {
+      std::unique_ptr<State> cand =
+          dune.ResampleFromInfostate(search_player, rng_func);
+      if (!cand) {
+        continue;
+      }
+      const auto* sd =
+          dynamic_cast<const dune_imperium::DuneImperiumState*>(cand.get());
+      const double lw =
+          (sd != nullptr)
+              ? ScoreSampledWorldWithLearnedBelief(*sd, search_player,
+                                                   *belief_cfg)
+              : 0.0;
+      max_lw = std::max(max_lw, lw);
+      candidates.push_back(std::move(cand));
+      log_weights.push_back(lw);
+    }
+    if (!candidates.empty()) {
+      std::vector<double> probs(candidates.size(), 0.0);
+      double sum_w = 0.0;
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        const double shifted =
+            std::clamp(log_weights[i] - max_lw, -50.0, 0.0);
+        probs[i] = std::exp(shifted);
+        sum_w += probs[i];
+      }
+      size_t pick = 0;
+      if (sum_w > 0.0 && std::isfinite(sum_w)) {
+        std::mt19937_64 sir_rng(
+            dune_seed::DeriveSeed(world_seed, 0x53495242ULL));
+        std::uniform_real_distribution<double> u01(0.0, sum_w);
+        const double roll = u01(sir_rng);
+        double cum = 0.0;
+        pick = candidates.size() - 1;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+          cum += probs[i];
+          if (roll <= cum) {
+            pick = i;
+            break;
+          }
+        }
+      }
+      chosen_state = std::move(candidates[pick]);
+    }
+  }
+
+  if (chosen_state && belief_cfg != nullptr && belief_cfg->enabled) {
+    auto* sampled_dune =
+        dynamic_cast<dune_imperium::DuneImperiumState*>(chosen_state.get());
+    if (sampled_dune != nullptr &&
+        !sampled_dune->SteamIntrigueSimulationForSearch() &&
+        sampled_dune->GetPendingHundroSetupPlayer() < 0 &&
+        sampled_dune->GetHundroPlayerForTesting() < 0) {
+      ApplyOpponentIntrigueBeliefReweighting(
+          *sampled_dune, search_player, *belief_cfg, world_seed);
+    }
+  }
+  return chosen_state;
 }
 
 }  // namespace dune_imperium

@@ -26,7 +26,8 @@ dune_imperium::JointSearchV2Result RunJointPlacementWithPrimaryPriors(
     size_t max_candidates,
     const dune_imperium::SearchV2TuningConfig& tuning,
     double win_speed_tiebreak_eps,
-    bool ceiling_aware_margin) {
+    bool ceiling_aware_margin,
+    double gumbel_q_scale = 0.0) {
   if (turn_tree != nullptr) turn_tree->BindPublicCardKnowledge(state);
   const auto legal = state.LegalActions();
   if (legal.empty()) {
@@ -74,7 +75,7 @@ dune_imperium::JointSearchV2Result RunJointPlacementWithPrimaryPriors(
           decision_seed, crn_mode, max_time_ms, max_inflight_worlds,
           prior_log_ratio_weight, stage1_high_conf_prior_skip, &second_actions,
           &graft_actions, est_ms_per_sim, &chosen_c_idx, tuning,
-          win_speed_tiebreak_eps, ceiling_aware_margin);
+          win_speed_tiebreak_eps, ceiling_aware_margin, gumbel_q_scale);
   dune_imperium::JointSearchV2Result res;
   res.base = base_res;
   res.raw_first_action = joint_cands[0].first_action;
@@ -199,7 +200,7 @@ DirectSearchV2RootResult DuneAdaptiveRolloutSession::RunDirectSearchV2Root(
                               : dune_imperium::SearchRolloutCrnMode::kSequential),
         target_budget_ms, inflight, prior_log_ratio_weight_,
         stage1_high_conf_prior_skip_, est_ms_per_sim, max_cands, eff_v2_tuning,
-        win_speed_tiebreak_eps_, ceiling_aware_margin_);
+        win_speed_tiebreak_eps_, ceiling_aware_margin_, gumbel_q_scale_);
 
     const auto t1 = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -305,7 +306,7 @@ DirectSearchV2RootResult DuneAdaptiveRolloutSession::RunDirectSearchV2Root(
                   stage1_high_conf_prior_skip_, /*second_actions=*/nullptr,
                   /*graft_actions=*/nullptr, est_ms_per_sim, &chosen_c_idx,
                   eff_v2_tuning, win_speed_tiebreak_eps_,
-                  ceiling_aware_margin_);
+                  ceiling_aware_margin_, gumbel_q_scale_);
 
     const auto t1 = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -406,13 +407,16 @@ DirectSearchV1SequentialRootResult DuneAdaptiveRolloutSession::RunDirectSearchV1
   const auto crn_mode = (use_event_keyed_crn_ ? dune_imperium::SearchRolloutCrnMode::kEventKeyedCrn
                                               : dune_imperium::SearchRolloutCrnMode::kSequential);
 
+  dune_imperium::SHStage2Config direct_s2_cfg;
+  direct_s2_cfg.gumbel_q_scale = gumbel_q_scale_;
   auto s1_res = dune_imperium::SuccessiveHalvingRolloutSearchDecision(
       state, p, &local_tree, rollout_evals, root_ref, /*min_override_margin=*/0.15,
       decision_seed, crn_mode, unbiased_stage2_gate_, root_budget_ms,
       /*fixed_top_k=*/5, inflight, /*use_bounded_pool_when_unclocked=*/false,
       /*full_clock_stage2=*/false, prior_log_ratio_weight_,
       stage1_high_conf_prior_skip_, &raw_prior, /*all_buy_candidates=*/false,
-      win_speed_tiebreak_eps_, ceiling_aware_margin_);
+      win_speed_tiebreak_eps_, ceiling_aware_margin_, {}, kInvalidAction,
+      nullptr, nullptr, nullptr, false, direct_s2_cfg);
 
   Action chosen_first_action = s1_res.action;
   int total_rollouts = s1_res.new_rollouts_executed;
@@ -470,7 +474,8 @@ DirectSearchV1SequentialRootResult DuneAdaptiveRolloutSession::RunDirectSearchV1
             crn_mode, unbiased_stage2_gate_, sub_budget_ms, 5, inflight, false, false,
             prior_log_ratio_weight_, stage1_high_conf_prior_skip_, &sub_prior,
             /*all_buy_candidates=*/false, win_speed_tiebreak_eps_,
-            ceiling_aware_margin_);
+            ceiling_aware_margin_, {}, kInvalidAction, nullptr, nullptr,
+            nullptr, false, direct_s2_cfg);
         sub_chosen = sub_res.action;
         total_rollouts += sub_res.new_rollouts_executed;
         if (sub_res.overridden && sub_chosen != sub_raw) any_ovr = true;
@@ -521,6 +526,9 @@ EvaluateJointCandidatesResult DuneAdaptiveRolloutSession::EvaluateJointCandidate
   const size_t K = first_actions.size();
   const auto* dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
   Player p = state.CurrentPlayer();
+  if (is_ftt_ || rollout_is_ftt_) {
+    impl_->SyncFttRootHistory(state, p);
+  }
   std::vector<size_t> candidate_indices(K);
   std::iota(candidate_indices.begin(), candidate_indices.end(), 0);
 

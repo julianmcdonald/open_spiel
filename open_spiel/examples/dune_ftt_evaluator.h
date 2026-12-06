@@ -305,6 +305,10 @@ class DuneFttBatchedEvaluator {
 
   const FttConfig& Config() const { return cfg_; }
   torch::Device Device() const { return device_; }
+  torch::ScalarType FloatDtype() const {
+    return (rollout_amp_ && device_.is_cuda()) ? torch::kBFloat16
+                                               : torch::kFloat32;
+  }
 
   void SetActiveGroupsPtr(const std::atomic<int>* ptr) {
     active_groups_ptr_ = ptr;

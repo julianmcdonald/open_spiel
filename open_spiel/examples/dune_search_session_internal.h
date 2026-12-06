@@ -101,7 +101,8 @@ void InitCudaSuperhumanPriors(std::array<double, 12>& ms_per_round,
                               int rollout_num_blocks,
                               bool& initialized_flag,
                               bool enable_fp8_trunk = false,
-                              bool is_ftt = false);
+                              bool is_ftt = false,
+                              int num_evaluators = 1);
 
 struct BranchRemResult {
   double weighted_rem = 0.0;
@@ -205,6 +206,12 @@ struct AdaptiveRolloutDispatchParams {
   double intrigue_belief_age_combat_slope = 0.25;
   double intrigue_belief_age_endgame_slope = 0.30;
   double intrigue_belief_close_pass_combat_penalty = -1.20;
+  bool enable_learned_opponent_belief = false;
+  int learned_belief_sir_candidates = 8;
+  double learned_belief_temperature = 1.0;
+  bool has_learned_belief_logits = false;
+  std::array<float, 3 * open_spiel::dune_ftt::kFttOpponentBeliefDim>
+      learned_belief_logits{};
   bool enable_three_arm_stage2 = false;
   double three_arm_max_s1_gap = 0.08;
   double three_arm_prune_se = 1.5;
@@ -213,6 +220,7 @@ struct AdaptiveRolloutDispatchParams {
   double min_override_t_stat = 1.25;
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
+  double gumbel_q_scale = 0.0;
   dune_imperium::SearchV2TuningConfig search_v2_tuning{};
   const std::atomic<bool>* cancel_flag = nullptr;
 };

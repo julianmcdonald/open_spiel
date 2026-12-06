@@ -35,6 +35,7 @@ struct SHStage2Config {
   double min_override_t_stat = 1.00;
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
+  double gumbel_q_scale = 0.0;
 };
 
 struct ResumableSHPonderState {

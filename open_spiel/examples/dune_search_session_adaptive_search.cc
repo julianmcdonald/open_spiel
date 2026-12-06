@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 
+#include "dune_endgame_subgame_resolver.h"
 #include "dune_seed_utils.h"
 
 namespace open_spiel {
@@ -265,6 +266,34 @@ void PlanV2SearchBudget(
 
 }  // namespace
 
+void PopulateLearnedOpponentBeliefParams(
+    const State& state,
+    Player p,
+    bool enable_learned_belief,
+    bool is_ftt,
+    const std::shared_ptr<dune_ftt::DuneFttActorImpl>& ftt_actor,
+    const std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>>&
+        ftt_coordinators,
+    const torch::Device& device,
+    dune_search_session_internal::AdaptiveRolloutDispatchParams* params) {
+  if (params == nullptr || !enable_learned_belief || !is_ftt || !ftt_actor ||
+      !ftt_actor->HasOpponentBeliefHead()) {
+    return;
+  }
+  const dune_ftt::FttConfig& ftt_cfg =
+      (!ftt_coordinators.empty() && ftt_coordinators.front())
+          ? ftt_coordinators.front()->Config()
+          : ftt_actor->cfg_;
+  const torch::ScalarType dtype =
+      (!ftt_coordinators.empty() && ftt_coordinators.front())
+          ? ftt_coordinators.front()->FloatDtype()
+          : torch::kFloat32;
+  params->has_learned_belief_logits =
+      dune_ftt::PredictFttOpponentBeliefsFromHistory(
+          ftt_actor, ftt_cfg, device, dtype, state, p,
+          &params->learned_belief_logits);
+}
+
 dune_search_session_internal::AdaptiveRolloutDispatchParams
 DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
     Player p,
@@ -308,6 +337,9 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.intrigue_belief_age_combat_slope = intrigue_belief_age_combat_slope_;
   params.intrigue_belief_age_endgame_slope = intrigue_belief_age_endgame_slope_;
   params.intrigue_belief_close_pass_combat_penalty = intrigue_belief_close_pass_combat_penalty_;
+  params.enable_learned_opponent_belief = enable_learned_opponent_belief_;
+  params.learned_belief_sir_candidates = learned_belief_sir_candidates_;
+  params.learned_belief_temperature = learned_belief_temperature_;
   params.enable_three_arm_stage2 = enable_three_arm_stage2_;
   params.three_arm_max_s1_gap = three_arm_max_s1_gap_;
   params.three_arm_prune_se = three_arm_prune_se_;
@@ -316,6 +348,7 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.min_override_t_stat = min_override_t_stat_;
   params.stage1_futility_stop_margin = stage1_futility_stop_margin_;
   params.stage1_futility_min_worlds = stage1_futility_min_worlds_;
+  params.gumbel_q_scale = gumbel_q_scale_;
   params.search_v2_tuning = search_v2_tuning_;
   params.search_v2_tuning.s2_inflight_cap =
       std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
@@ -364,10 +397,13 @@ PonderStepResult DuneAdaptiveRolloutSession::PonderStep(
     impl_->SyncFttRootHistory(state, p);
   }
 
-  const auto params = BuildAdaptiveV1DispatchParams(
+  auto params = BuildAdaptiveV1DispatchParams(
       p, /*remaining_time_ms=*/-1.0, /*target_ms=*/-1.0,
       reference_rollouts_per_action_, /*round_ms_est=*/24.0,
       pstate->decision_seed, kInvalidAction);
+  PopulateLearnedOpponentBeliefParams(
+      state, p, enable_learned_opponent_belief_, is_ftt_, impl_->ftt_actor,
+      impl_->ftt_coordinators, impl_->device, &params);
   const auto cfgs =
       dune_search_session_internal::BuildV1RolloutConfigs(state, params);
   const auto chunk_res = dune_imperium::RunSHPonderChunk(
@@ -381,7 +417,9 @@ PonderStepResult DuneAdaptiveRolloutSession::PonderStep(
       params.prior_log_ratio_weight, params.stage1_high_conf_prior_skip,
       cfgs.include_all_buys, params.win_speed_tiebreak_eps,
       params.ceiling_aware_margin, cfgs.macro_cfg, &cfgs.ply2_cfg,
-      cfgs.belief_cfg.enabled ? &cfgs.belief_cfg : nullptr,
+      (cfgs.belief_cfg.enabled || cfgs.belief_cfg.use_learned_belief)
+          ? &cfgs.belief_cfg
+          : nullptr,
       cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg);
   return {chunk_res.simulations_added, chunk_res.s1_worlds_done,
           chunk_res.s2_worlds_done, chunk_res.stage1_finished, chunk_res.done,
@@ -714,9 +752,13 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           ran_high_stakes = true;
           const uint64_t decision_seed =
               dune_seed::DeriveSeed(seed_, static_cast<uint64_t>(p), search_seed_counter_++);
-          const auto params = BuildAdaptiveV1DispatchParams(
+          auto params = BuildAdaptiveV1DispatchParams(
               p, remaining_time_ms, target_ms, ref_rollouts, round_ms_est,
               decision_seed, forced_include_action);
+          PopulateLearnedOpponentBeliefParams(
+              state, p, enable_learned_opponent_belief_, is_ftt_,
+              impl_->ftt_actor, impl_->ftt_coordinators, impl_->device,
+              &params);
 
           if (search_v2_) {
             if (is_agent_primary_joint) {
@@ -799,6 +841,82 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           &(impl_->tree), legal, raw_action, raw_prior, search_v2_,
           live_deadline_starved, remaining_time_ms, available_after_reserve_ms,
           result);
+    }
+  }
+
+  if (enable_endgame_subgame_resolve_ &&
+      !cancel_requested_.load(std::memory_order_relaxed) && impl_ &&
+      !impl_->evaluators.empty() && impl_->evaluators.front()) {
+    dune_imperium::EndgameSubgameResolveConfig subgame_cfg;
+    subgame_cfg.enabled = enable_endgame_subgame_resolve_;
+    subgame_cfg.min_round = endgame_subgame_min_round_;
+    subgame_cfg.min_max_vp = endgame_subgame_min_vp_;
+    subgame_cfg.num_belief_worlds = endgame_subgame_worlds_;
+    subgame_cfg.max_iterations = endgame_subgame_iterations_;
+    subgame_cfg.pkl_lambda = endgame_subgame_pkl_lambda_;
+    subgame_cfg.min_override_margin = endgame_subgame_min_margin_;
+    if (dune_imperium::IsEligibleEndgameCombatSubgame(state, p, subgame_cfg)) {
+      dune_imperium::IntrigueBeliefConfig subgame_belief_cfg;
+      subgame_belief_cfg.enabled = enable_intrigue_belief_;
+      subgame_belief_cfg.held_age_combat_log_slope =
+          intrigue_belief_age_combat_slope_;
+      subgame_belief_cfg.held_age_endgame_log_slope =
+          intrigue_belief_age_endgame_slope_;
+      subgame_belief_cfg.close_pass_combat_log_penalty =
+          intrigue_belief_close_pass_combat_penalty_;
+      if (subgame_belief_cfg.enabled) {
+        const auto ev =
+            dune_imperium::ComputeOpponentIntrigueEvidenceFromHistory(state, p);
+        subgame_belief_cfg.mean_age = ev.mean_age;
+        subgame_belief_cfg.close_passes = ev.close_passes;
+      }
+      if (enable_learned_opponent_belief_ && is_ftt_ && impl_->ftt_actor &&
+          impl_->ftt_actor->HasOpponentBeliefHead()) {
+        subgame_belief_cfg.use_learned_belief = true;
+        subgame_belief_cfg.learned_sir_candidates =
+            learned_belief_sir_candidates_;
+        subgame_belief_cfg.learned_temperature = learned_belief_temperature_;
+        const dune_ftt::FttConfig& ftt_cfg =
+            (!impl_->ftt_coordinators.empty() &&
+             impl_->ftt_coordinators.front())
+                ? impl_->ftt_coordinators.front()->Config()
+                : impl_->ftt_actor->cfg_;
+        const torch::ScalarType dtype =
+            (!impl_->ftt_coordinators.empty() &&
+             impl_->ftt_coordinators.front())
+                ? impl_->ftt_coordinators.front()->FloatDtype()
+                : torch::kFloat32;
+        std::array<float, 3 * open_spiel::dune_ftt::kFttOpponentBeliefDim>
+            belief_logits{};
+        if (dune_ftt::PredictFttOpponentBeliefsFromHistory(
+                impl_->ftt_actor, ftt_cfg, impl_->device, dtype, state, p,
+                &belief_logits)) {
+          subgame_belief_cfg.has_learned_logits = true;
+          subgame_belief_cfg.learned_logits = belief_logits;
+        }
+      }
+      const Action baseline_a =
+          (result.diagnostics.selected_action != kInvalidAction)
+              ? result.diagnostics.selected_action
+              : raw_action;
+      const uint64_t subgame_seed = dune_seed::DeriveSeed(
+          seed_, 0x53554247ULL, static_cast<uint64_t>(p),
+          search_seed_counter_++);
+      const auto subgame_res = dune_imperium::ResolveEndgameCombatSubgame(
+          state, p, subgame_cfg, impl_->evaluators.front().get(),
+          (subgame_belief_cfg.enabled || subgame_belief_cfg.use_learned_belief)
+              ? &subgame_belief_cfg
+              : nullptr,
+          raw_prior, baseline_a, subgame_seed);
+      if (subgame_res.solved) {
+        result.policy = subgame_res.resolved_policy;
+        if (subgame_res.overrode) {
+          result.diagnostics.selected_action = subgame_res.chosen_action;
+          result.diagnostics.mcts_proposed_action = subgame_res.chosen_action;
+          result.diagnostics.mcts_overrode_raw =
+              (subgame_res.chosen_action != raw_action);
+        }
+      }
     }
   }
 

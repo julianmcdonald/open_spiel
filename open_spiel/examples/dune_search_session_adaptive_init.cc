@@ -58,8 +58,11 @@ dune_ftt::FttConfig InitFttEvaluatorPool(
   slot_pools.resize(num_evaluators);
   coordinators.resize(num_evaluators);
   evaluators.resize(num_evaluators);
-  int num_groups =
-      use_cuda_amp ? std::max(32, 128 / std::max(1, num_evaluators)) : 4;
+  int num_groups = use_cuda_amp
+      ? ((num_evaluators == 1)
+             ? 224
+             : std::max(32, 256 / std::max(1, num_evaluators)))
+      : 4;
   if (use_cuda_amp) {
     if (const char* env_groups = std::getenv("DUNE_FTT_ROLLOUT_GROUPS")) {
       const int parsed = std::atoi(env_groups);
@@ -378,7 +381,7 @@ void DuneAdaptiveRolloutSession::set_superhuman_mode(bool val) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
           cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-          rollout_is_ftt_);
+          rollout_is_ftt_, num_evaluators_);
     }
   } else if (!search_v2_) {
     ms_per_rollout_by_round_ = {{20.2, 18.5, 17.3, 15.2, 13.4, 10.6, 8.5, 6.1, 4.3, 3.2, 2.5, 2.0}};
@@ -405,6 +408,7 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
   min_override_t_stat_ = std::max(0.0, cfg.min_override_t_stat);
   stage1_futility_stop_margin_ = cfg.stage1_futility_stop_margin;
   stage1_futility_min_worlds_ = std::max(2, cfg.stage1_futility_min_worlds);
+  gumbel_q_scale_ = std::max(0.0, cfg.gumbel_q_scale);
   if (cfg.superhuman_mode) {
     superhuman_mode_ = true;
     if (!was_superhuman_mode) {
@@ -414,7 +418,7 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
           cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-          rollout_is_ftt_);
+          rollout_is_ftt_, num_evaluators_);
     }
   } else if (!search_v2_ && was_superhuman_mode) {
     ms_per_rollout_by_round_ = {{20.2, 18.5, 17.3, 15.2, 13.4, 10.6, 8.5, 6.1, 4.3, 3.2, 2.5, 2.0}};
@@ -441,6 +445,16 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
   intrigue_belief_age_combat_slope_ = cfg.intrigue_belief_age_combat_slope;
   intrigue_belief_age_endgame_slope_ = cfg.intrigue_belief_age_endgame_slope;
   intrigue_belief_close_pass_combat_penalty_ = cfg.intrigue_belief_close_pass_combat_penalty;
+  enable_learned_opponent_belief_ = cfg.enable_learned_opponent_belief;
+  learned_belief_sir_candidates_ = std::max(1, cfg.learned_belief_sir_candidates);
+  learned_belief_temperature_ = std::max(0.05, cfg.learned_belief_temperature);
+  enable_endgame_subgame_resolve_ = cfg.enable_endgame_subgame_resolve;
+  endgame_subgame_min_round_ = std::max(1, cfg.endgame_subgame_min_round);
+  endgame_subgame_min_vp_ = std::max(1, cfg.endgame_subgame_min_vp);
+  endgame_subgame_worlds_ = std::max(1, cfg.endgame_subgame_worlds);
+  endgame_subgame_iterations_ = std::max(1, cfg.endgame_subgame_iterations);
+  endgame_subgame_pkl_lambda_ = std::max(1e-3, cfg.endgame_subgame_pkl_lambda);
+  endgame_subgame_min_margin_ = cfg.endgame_subgame_min_margin;
   rescue_optional_abilities_ = cfg.rescue_optional_abilities;
   if (!cfg.rollout_checkpoint.empty()) {
     set_rollout_checkpoint(cfg.rollout_checkpoint);
@@ -473,6 +487,16 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.intrigue_belief_age_combat_slope = intrigue_belief_age_combat_slope_;
   cfg.intrigue_belief_age_endgame_slope = intrigue_belief_age_endgame_slope_;
   cfg.intrigue_belief_close_pass_combat_penalty = intrigue_belief_close_pass_combat_penalty_;
+  cfg.enable_learned_opponent_belief = enable_learned_opponent_belief_;
+  cfg.learned_belief_sir_candidates = learned_belief_sir_candidates_;
+  cfg.learned_belief_temperature = learned_belief_temperature_;
+  cfg.enable_endgame_subgame_resolve = enable_endgame_subgame_resolve_;
+  cfg.endgame_subgame_min_round = endgame_subgame_min_round_;
+  cfg.endgame_subgame_min_vp = endgame_subgame_min_vp_;
+  cfg.endgame_subgame_worlds = endgame_subgame_worlds_;
+  cfg.endgame_subgame_iterations = endgame_subgame_iterations_;
+  cfg.endgame_subgame_pkl_lambda = endgame_subgame_pkl_lambda_;
+  cfg.endgame_subgame_min_margin = endgame_subgame_min_margin_;
   cfg.rescue_optional_abilities = rescue_optional_abilities_;
   cfg.enable_fp8_trunk = enable_fp8_trunk_;
   cfg.enable_fast_greedy = enable_fast_greedy_;
@@ -484,6 +508,7 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.min_override_t_stat = min_override_t_stat_;
   cfg.stage1_futility_stop_margin = stage1_futility_stop_margin_;
   cfg.stage1_futility_min_worlds = stage1_futility_min_worlds_;
+  cfg.gumbel_q_scale = gumbel_q_scale_;
   cfg.rollout_checkpoint = rollout_checkpoint_path_;
   return cfg;
 }
@@ -527,7 +552,7 @@ void DuneAdaptiveRolloutSession::set_enable_fp8_trunk(bool val) {
     dune_search_session_internal::InitCudaSuperhumanPriors(
         ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
         cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-        rollout_is_ftt_);
+        rollout_is_ftt_, num_evaluators_);
   }
 }
 
@@ -557,7 +582,7 @@ void DuneAdaptiveRolloutSession::set_rollout_checkpoint(const std::string& path)
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
           cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-          rollout_is_ftt_);
+          rollout_is_ftt_, num_evaluators_);
     }
     return;
   }
@@ -663,7 +688,7 @@ void DuneAdaptiveRolloutSession::ResetSession(const std::string& reason) {
       dune_search_session_internal::InitCudaSuperhumanPriors(
           ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
           cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-          rollout_is_ftt_);
+          rollout_is_ftt_, num_evaluators_);
     }
   } else if (!search_v2_round_priors_initialized_) {
     ms_per_rollout_by_round_ = {{15.0, 11.8, 11.1, 8.9, 8.0, 6.5, 5.4, 3.5, 2.5, 2.5, 2.5, 2.5}};

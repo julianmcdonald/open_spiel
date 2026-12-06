@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "open_spiel/examples/dune_compound_turn_search.h"
+#include "open_spiel/examples/dune_wide_rollout_decision.h"
 #include "open_spiel/examples/dune_wide_rollout_helpers.h"
 #include "open_spiel/examples/dune_wide_rollout_types.h"
 #include "open_spiel/spiel_utils.h"
@@ -40,7 +41,8 @@ inline CompoundSearchDecisionResult SearchV2SuccessiveHalvingDecision(
     int* chosen_candidate_index = nullptr,
     const SearchV2TuningConfig& tuning = SearchV2TuningConfig{},
     double win_speed_tiebreak_eps = 0.0,
-    bool ceiling_aware_margin = true) {
+    bool ceiling_aware_margin = true,
+    double gumbel_q_scale = 0.0) {
   if (chosen_candidate_index != nullptr) {
     *chosen_candidate_index = 0;
   }
@@ -57,9 +59,10 @@ inline CompoundSearchDecisionResult SearchV2SuccessiveHalvingDecision(
 
   std::vector<double> prior_penalty(K, 0.0);
   for (size_t c_idx = 1; c_idx < K; ++c_idx) {
-    if (prior_log_ratio_weight > 0.0 && !candidate_priors.empty() && c_idx < candidate_priors.size()) {
-      double log_ratio = std::log((candidate_priors[0] + 1e-6) / (candidate_priors[c_idx] + 1e-6));
-      prior_penalty[c_idx] = prior_log_ratio_weight * std::clamp(log_ratio, 0.0, 4.0);
+    if (!candidate_priors.empty() && c_idx < candidate_priors.size()) {
+      prior_penalty[c_idx] = ComputePriorPenaltyForCandidate(
+          candidate_priors[0], candidate_priors[c_idx],
+          prior_log_ratio_weight, gumbel_q_scale);
     }
   }
 
@@ -627,7 +630,8 @@ inline CompoundSearchDecisionResult SearchV2SuccessiveHalvingDecision(
     const SearchV2TuningConfig& tuning = SearchV2TuningConfig{},
     bool all_buy_candidates = false,
     double win_speed_tiebreak_eps = 0.0,
-    bool ceiling_aware_margin = true) {
+    bool ceiling_aware_margin = true,
+    double gumbel_q_scale = 0.0) {
   if (turn_tree != nullptr) turn_tree->BindPublicCardKnowledge(state);
   const auto legal = state.LegalActions();
   if (legal.empty()) return {kInvalidAction, false, 0.0, 0.0, 0, 0, {}, {}};
@@ -650,7 +654,7 @@ inline CompoundSearchDecisionResult SearchV2SuccessiveHalvingDecision(
       decision_seed, crn_mode, max_time_ms, max_inflight_worlds,
       prior_log_ratio_weight, stage1_high_conf_prior_skip, second_actions,
       /*graft_actions=*/nullptr, est_ms_per_sim, chosen_candidate_index, tuning,
-      win_speed_tiebreak_eps, ceiling_aware_margin);
+      win_speed_tiebreak_eps, ceiling_aware_margin, gumbel_q_scale);
 }
 
 }  // namespace dune_imperium

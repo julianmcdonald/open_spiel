@@ -382,16 +382,28 @@ FttUpdateStats RunFttUpdate(
   const int num_epochs = std::max(1, cfg.epochs);
 
   const double lr_scale =
-      DuneMuonAdamW::ComputeInvSqrtSchedule(
-          std::max<int64_t>(1, cfg.global_update), cfg.schedule_t);
+      DuneMuonAdamW::ComputeWsdLrScale(
+          std::max<int64_t>(1, cfg.global_update), cfg.schedule_t,
+          cfg.wsd_cooldown_start_update, cfg.wsd_cooldown_end_update,
+          cfg.wsd_min_lr_scale);
   optimizer.SetLrScale(lr_scale);
   stats.lr_scale = lr_scale;
+
+  const double effective_entropy_coef =
+      DuneMuonAdamW::ComputeLinearAnneal(
+          std::max<int64_t>(1, cfg.global_update), cfg.entropy_coef,
+          cfg.entropy_coef_final, cfg.entropy_anneal_start_update,
+          cfg.entropy_anneal_end_update);
+  stats.effective_entropy_coef = effective_entropy_coef;
 
   const bool is_vrpo = (cfg.mode == "vrpo");
   const bool is_distill = (cfg.mode == "distill");
   const bool need_q_head = is_vrpo || is_distill;
   const bool use_critic =
       (critic != nullptr) && (cfg.use_privileged_critic || is_vrpo);
+  const bool need_opponent_belief =
+      (cfg.opponent_belief_coef > 0.0) && actor->HasOpponentBeliefHead();
+  const bool need_priv_batch = use_critic || need_opponent_belief;
   const torch::ScalarType mb_float_dtype =
       (cfg.train_amp && device.is_cuda()) ? torch::kBFloat16 : torch::kFloat32;
 
@@ -408,6 +420,23 @@ FttUpdateStats RunFttUpdate(
   }
 
   // 1. Evaluate initial critic values (for VRPO) and compute GAE + MC returns.
+  std::vector<size_t> prefix_count(trajectories.size(), 0);
+  bool any_context_prefix = false;
+  for (size_t ti = 0; ti < trajectories.size(); ++ti) {
+    const auto& steps = trajectories[ti].steps;
+    size_t p_cnt = 0;
+    while (p_cnt < steps.size() && steps[p_cnt].is_context_prefix) {
+      ++p_cnt;
+    }
+    for (size_t k = p_cnt; k < steps.size(); ++k) {
+      SPIEL_CHECK_FALSE(steps[k].is_context_prefix);
+    }
+    prefix_count[ti] = p_cnt;
+    if (p_cnt > 0) {
+      any_context_prefix = true;
+    }
+  }
+
   std::vector<std::vector<float>> traj_v_init(trajectories.size());
   std::vector<FttAdvantageTargets> traj_targets(trajectories.size());
 
@@ -415,8 +444,8 @@ FttUpdateStats RunFttUpdate(
     critic->eval();
     torch::NoGradGuard no_grad;
     size_t total_steps = 0;
-    for (const auto& traj : trajectories) {
-      total_steps += traj.steps.size();
+    for (size_t ti = 0; ti < trajectories.size(); ++ti) {
+      total_steps += trajectories[ti].steps.size() - prefix_count[ti];
     }
     std::vector<std::pair<size_t, size_t>> step_coords;
     std::vector<const FttStepInput*> all_s_ptrs;
@@ -427,7 +456,7 @@ FttUpdateStats RunFttUpdate(
     for (size_t ti = 0; ti < trajectories.size(); ++ti) {
       const auto& steps = trajectories[ti].steps;
       traj_v_init[ti].resize(steps.size(), 0.0f);
-      for (size_t k = 0; k < steps.size(); ++k) {
+      for (size_t k = prefix_count[ti]; k < steps.size(); ++k) {
         step_coords.emplace_back(ti, k);
         all_s_ptrs.push_back(&steps[k].step);
         all_p_ptrs.push_back(&steps[k].priv);
@@ -468,8 +497,8 @@ FttUpdateStats RunFttUpdate(
   } else {
     for (size_t ti = 0; ti < trajectories.size(); ++ti) {
       const auto& steps = trajectories[ti].steps;
-      traj_v_init[ti].resize(steps.size());
-      for (size_t k = 0; k < steps.size(); ++k) {
+      traj_v_init[ti].resize(steps.size(), 0.0f);
+      for (size_t k = prefix_count[ti]; k < steps.size(); ++k) {
         traj_v_init[ti][k] = steps[k].v_pub;
       }
     }
@@ -483,20 +512,33 @@ FttUpdateStats RunFttUpdate(
 
   for (size_t ti = 0; ti < trajectories.size(); ++ti) {
     const auto& steps = trajectories[ti].steps;
-    if (steps.empty()) continue;
+    const size_t p_cnt = prefix_count[ti];
+    if (p_cnt >= steps.size()) continue;
+    const size_t active_len = steps.size() - p_cnt;
     traj_adv_norm[ti].assign(steps.size(), 0.0f);
-    std::vector<float> rewards(steps.size());
-    std::vector<int> rounds(steps.size());
-    for (size_t k = 0; k < steps.size(); ++k) {
-      rewards[k] = steps[k].reward;
-      rounds[k] = steps[k].round_number;
+    std::vector<float> rewards(active_len);
+    std::vector<float> v_init_active(active_len);
+    std::vector<int> rounds(active_len);
+    for (size_t a = 0; a < active_len; ++a) {
+      const size_t k = p_cnt + a;
+      rewards[a] = steps[k].reward;
+      v_init_active[a] = traj_v_init[ti][k];
+      rounds[a] = steps[k].round_number;
     }
-    traj_targets[ti] = ComputeTrajectoryGae(
-        rewards, traj_v_init[ti], rounds, static_cast<float>(cfg.gamma),
+    FttAdvantageTargets active_targets = ComputeTrajectoryGae(
+        rewards, v_init_active, rounds, static_cast<float>(cfg.gamma),
         static_cast<float>(cfg.gae_lambda), cfg.two_timescale_gae,
         cfg.decoupled_critic_mc_target);
 
-    for (size_t k = 0; k < steps.size(); ++k) {
+    traj_targets[ti].adv_actor.assign(steps.size(), 0.0f);
+    traj_targets[ti].ret_critic.assign(steps.size(), 0.0f);
+    traj_targets[ti].mc_return.assign(steps.size(), 0.0f);
+    for (size_t a = 0; a < active_len; ++a) {
+      const size_t k = p_cnt + a;
+      traj_targets[ti].adv_actor[k] = active_targets.adv_actor[a];
+      traj_targets[ti].ret_critic[k] = active_targets.ret_critic[a];
+      traj_targets[ti].mc_return[k] = active_targets.mc_return[a];
+
       all_v_pub.push_back(steps[k].v_pub);
       all_mc_ret.push_back(traj_targets[ti].mc_return[k]);
       if (steps[k].cands.size() > 1) {
@@ -611,7 +653,9 @@ FttUpdateStats RunFttUpdate(
   }
   const int W = static_cast<int>(actor->cfg_.temporal_window);
   const int overlap =
-      (W > 1 && max_traj_len > static_cast<size_t>(T)) ? (W - 1) : 0;
+      (W > 1 && (max_traj_len > static_cast<size_t>(T) || any_context_prefix))
+          ? (W - 1)
+          : 0;
   const int L = T + overlap;
 
   std::vector<SequenceChunk> chunks;
@@ -619,8 +663,11 @@ FttUpdateStats RunFttUpdate(
     const auto& traj = trajectories[ti];
     const auto& steps = traj.steps;
     const size_t n_steps = steps.size();
+    if (prefix_count[ti] >= n_steps) {
+      continue;
+    }
     const int64_t pos_ep_id = traj.episode_id * 4 + traj.seat + 1;
-    size_t prev_end = 0;
+    size_t prev_end = prefix_count[ti];
     while (prev_end < n_steps) {
       const size_t active_start = prev_end;
       const size_t ctx_start =
@@ -675,6 +722,16 @@ FttUpdateStats RunFttUpdate(
 
       for (size_t t = actual_prefix; t < total_in_chunk; ++t) {
         const size_t k = ctx_start + t;
+        if (steps[k].is_context_prefix) {
+          ch.step_ptrs[t] = &steps[k].step;
+          ch.episode_ids[t] = pos_ep_id;
+          ch.cand_ptrs[t] = &empty_cands;
+          ch.field_indices[t] = empty_fidx;
+          ch.valid_mask[t] = 0.0f;
+          ch.nontrivial_mask[t] = 0.0f;
+          ch.done_for_sarsa[t] = 1.0f;
+          continue;
+        }
         ch.step_ptrs[t] = &steps[k].step;
         ch.priv_ptrs[t] = &steps[k].priv;
         ch.cand_ptrs[t] = &steps[k].cands;
@@ -745,7 +802,8 @@ FttUpdateStats RunFttUpdate(
   torch::Tensor acc_rev_kl = torch::zeros({}, f64_dev);
   torch::Tensor acc_mag_kl = torch::zeros({}, f64_dev);
   torch::Tensor acc_aux_loss = torch::zeros({}, f64_dev);
-  double last_em[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  torch::Tensor acc_belief_loss = torch::zeros({}, f64_dev);
+  double last_em[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
   const float neg_inf = -std::numeric_limits<float>::infinity();
   const int epochs_to_run = is_distill ? std::min(num_epochs, 2) : num_epochs;
@@ -1110,16 +1168,21 @@ FttUpdateStats RunFttUpdate(
         FttPackedCandidates active_cands;
         torch::Tensor active_rows_dev;
 
-        if (use_critic) {
-          std::vector<const FttStepInput*> active_steps(N_act);
+        if (need_priv_batch) {
+          std::vector<const FttStepInput*> active_steps;
           std::vector<const FttPrivilegedOverlay*> active_privs(N_act);
+          if (use_critic) {
+            active_steps.resize(N_act);
+          }
           for (int64_t a = 0; a < N_act; ++a) {
             const int64_t r = active_rows[a];
-            active_steps[a] = mb_steps[r];
+            if (use_critic) {
+              active_steps[a] = mb_steps[r];
+            }
             active_privs[a] = mb_privs[r];
           }
 
-          if (need_q_head) {
+          if (use_critic && need_q_head) {
             active_cands = cands_dev;
             torch::Tensor act_row_idx_cpu = EnsureCpuStaging(
                 &sc.active_cand_row_idx_cpu, layout.m, torch::kInt64, sc.pinned);
@@ -1137,12 +1200,14 @@ FttUpdateStats RunFttUpdate(
                 act_row_idx_cpu.to(device, /*non_blocking=*/async_h2d);
           }
 
-          active_step_batch =
-              (N_act == N)
-                  ? step_batch_dev
-                  : PackFttStepBatchToDevice(active_steps, device,
-                                             mb_float_dtype,
-                                             &critic_staging[staging_slot]);
+          if (use_critic) {
+            active_step_batch =
+                (N_act == N)
+                    ? step_batch_dev
+                    : PackFttStepBatchToDevice(active_steps, device,
+                                               mb_float_dtype,
+                                               &critic_staging[staging_slot]);
+          }
           active_priv_batch = PackFttPrivilegedBatchToDevice(
               active_privs, device, mb_float_dtype,
               &critic_staging[staging_slot]);
@@ -1479,12 +1544,66 @@ FttUpdateStats RunFttUpdate(
             aux_loss = reg_loss + 0.25f * bce_loss;
           }
 
+          torch::Tensor belief_loss = torch::zeros({}, valid_dev.options());
+          if (need_opponent_belief &&
+              actor_out.opponent_belief_logits.defined()) {
+            TORCH_CHECK(
+                actor_out.opponent_belief_logits.size(3) ==
+                    kFttOpponentBeliefDim,
+                "Expected opponent_belief_dim == 188");
+            torch::Tensor belief_all =
+                actor_out.opponent_belief_logits.reshape(
+                    {N, 3, kFttOpponentBeliefDim});
+            torch::Tensor belief_act =
+                ((N_act == N) ? belief_all
+                              : belief_all.index_select(0, active_rows_dev))
+                    .to(torch::kFloat32);
+
+            torch::Tensor opp_hand =
+                active_priv_batch.opp_private_card_bags.select(2, 0)
+                    .to(torch::kFloat32);
+            torch::Tensor opp_draw =
+                active_priv_batch.opp_private_card_bags.select(2, 1)
+                    .to(torch::kFloat32);
+            torch::Tensor opp_pool = opp_hand + opp_draw;
+            torch::Tensor card_mask =
+                (opp_pool > 1e-4f).to(torch::kFloat32);
+            torch::Tensor card_target =
+                (opp_hand / opp_pool.clamp_min(1e-6f)).clamp(0.0f, 1.0f);
+            torch::Tensor card_bce = torch::binary_cross_entropy_with_logits(
+                belief_act.narrow(2, 0, kFttNumCardIds), card_target,
+                /*weight=*/{}, /*pos_weight=*/{}, torch::Reduction::None);
+            torch::Tensor card_loss =
+                (card_bce * card_mask).sum() /
+                card_mask.sum().clamp_min(1.0f);
+
+            torch::Tensor opp_intr =
+                active_priv_batch.opp_intrigue_bags.to(torch::kFloat32);
+            torch::Tensor intr_target =
+                (opp_intr > 1e-4f).to(torch::kFloat32);
+            torch::Tensor has_intr =
+                (opp_intr.sum(/*dim=*/-1, /*keepdim=*/true) > 1e-4f)
+                    .to(torch::kFloat32);
+            torch::Tensor intr_bce = torch::binary_cross_entropy_with_logits(
+                belief_act.narrow(2, kFttNumCardIds, kFttNumIntrigueIds),
+                intr_target, /*weight=*/{}, /*pos_weight=*/{},
+                torch::Reduction::None);
+            torch::Tensor intr_mask_sum =
+                (has_intr.sum() *
+                 static_cast<float>(kFttNumIntrigueIds))
+                    .clamp_min(1.0f);
+            torch::Tensor intr_loss =
+                (intr_bce * has_intr).sum() / intr_mask_sum;
+
+            belief_loss = 0.5f * (card_loss + intr_loss);
+          }
+
           torch::Tensor actor_total_loss =
               policy_loss + static_cast<float>(cfg.value_coef) * v_pub_loss;
           if (!is_distill) {
             actor_total_loss =
                 actor_total_loss -
-                static_cast<float>(cfg.entropy_coef) * entropy_loss +
+                static_cast<float>(effective_entropy_coef) * entropy_loss +
                 static_cast<float>(cfg.reverse_kl_coef) * reverse_kl_t +
                 static_cast<float>(cfg.ema_magnet_kl_coef) * magnet_kl_t;
           }
@@ -1494,6 +1613,12 @@ FttUpdateStats RunFttUpdate(
                 actor_total_loss +
                 static_cast<float>(cfg.future_readout_coef) * aux_loss;
           }
+          if (need_opponent_belief &&
+              actor_out.opponent_belief_logits.defined()) {
+            actor_total_loss =
+                actor_total_loss +
+                static_cast<float>(cfg.opponent_belief_coef) * belief_loss;
+          }
 
           {
             torch::NoGradGuard no_grad;
@@ -1502,6 +1627,8 @@ FttUpdateStats RunFttUpdate(
                            mb_valid_count);
             acc_aux_loss.add_(aux_loss.detach().to(torch::kFloat64),
                               mb_valid_count);
+            acc_belief_loss.add_(belief_loss.detach().to(torch::kFloat64),
+                                 mb_valid_count);
             acc_entropy.add_(entropy_loss.detach().to(torch::kFloat64),
                              actor_w);
             acc_approx_kl.add_(approx_kl_t.detach().to(torch::kFloat64), kl_w);
@@ -1608,10 +1735,10 @@ FttUpdateStats RunFttUpdate(
     torch::Tensor epoch_metrics_cpu =
         torch::stack({acc_loss, acc_ploss, acc_vloss, acc_qloss, acc_entropy,
                       acc_approx_kl, acc_rev_kl, acc_mag_kl, acc_aux_loss,
-                      epoch_kl_t})
+                      acc_belief_loss, epoch_kl_t})
             .to(torch::kCPU);
     const double* em = epoch_metrics_cpu.data_ptr<double>();
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 11; ++i) {
       if (!std::isfinite(em[i])) {
         std::ostringstream err;
         err << "RunFttUpdate non-finite metric at update=" << cfg.global_update
@@ -1619,10 +1746,10 @@ FttUpdateStats RunFttUpdate(
         SpielFatalError(err.str());
       }
     }
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
       last_em[i] = em[i];
     }
-    const double epoch_kl_sum = em[9];
+    const double epoch_kl_sum = em[10];
 
     stats.epochs_run += 1;
     if (!is_distill && cfg.target_kl > 0.0 && epoch_kl_weight_sum > 0.0) {
@@ -1639,6 +1766,7 @@ FttUpdateStats RunFttUpdate(
     stats.value_loss = last_em[2] / sum_weight;
     stats.q_loss = last_em[3] / sum_weight;
     stats.aux_loss = last_em[8] / sum_weight;
+    stats.opponent_belief_loss = last_em[9] / sum_weight;
     stats.grad_norm = sum_gnorm / sum_weight;
   }
   if (sum_actor_weight > 0.0) {

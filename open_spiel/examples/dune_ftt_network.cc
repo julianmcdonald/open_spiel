@@ -88,6 +88,12 @@ DuneFttActorImpl::DuneFttActorImpl(const FttConfig& cfg) : cfg_(cfg) {
         torch::nn::Linear(cfg_.d_model, cfg_.future_readout_dim));
     InitHeadOutLinear(future_readout_out);
   }
+  if (HasOpponentBeliefHead()) {
+    opponent_belief_out = register_module(
+        "opponent_belief_out",
+        torch::nn::Linear(cfg_.d_model, cfg_.opponent_belief_dim));
+    InitHeadOutLinear(opponent_belief_out);
+  }
 }
 
 void DuneFttActorImpl::PrepareInferenceCache(torch::ScalarType dtype,
@@ -284,6 +290,11 @@ FttActorSequenceOutput DuneFttActorImpl::ForwardSequence(
     future_readout =
         future_readout_out->forward(v_hidden).view({B, T, cfg_.future_readout_dim});
   }
+  torch::Tensor opponent_belief_logits;
+  if (HasOpponentBeliefHead() && opponent_belief_out) {
+    opponent_belief_logits = ForwardOpponentBeliefFromHidden(hidden_h).view(
+        {B, T, 3, cfg_.opponent_belief_dim});
+  }
 
   torch::Tensor cand_logits = CenterAndCapPackedLogits(
       action_head->forward(hidden_h, cands), cands.row_idx, B * T,
@@ -305,7 +316,21 @@ FttActorSequenceOutput DuneFttActorImpl::ForwardSequence(
         blocks_ms, heads_ms);
     std::cout << prof_buf << std::flush;
   }
-  return {cand_logits, v_pub, hidden_h, v_pub_cat_logits, future_readout};
+  return {cand_logits, v_pub, hidden_h, v_pub_cat_logits, future_readout,
+          opponent_belief_logits};
+}
+
+torch::Tensor DuneFttActorImpl::ForwardOpponentBeliefFromHidden(
+    const torch::Tensor& hidden_h) {
+  if (!HasOpponentBeliefHead() || !opponent_belief_out) {
+    return torch::Tensor();
+  }
+  TORCH_CHECK(hidden_h.dim() == 3 &&
+                  hidden_h.size(1) >= kFttFieldPlayerBase + 4,
+              "ForwardOpponentBeliefFromHidden expects [N, F>=4, D]");
+  torch::Tensor h_opp =
+      hidden_h.narrow(1, kFttFieldPlayerBase + 1, 3);  // [N, 3, D]
+  return opponent_belief_out->forward(h_opp);
 }
 
 FttTrunkStepOutput DuneFttActorImpl::ForwardStepTrunk(
@@ -634,6 +659,145 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToFutureReadout(
       item.value().copy_(
           src_b->to(item.value().device(), item.value().scalar_type()));
     }
+  }
+
+  dst->InvalidateInferenceCache();
+  return dst;
+}
+
+std::shared_ptr<DuneFttActorImpl> ConvertFttActorToOpponentBelief(
+    const DuneFttActorImpl& src, int64_t opponent_belief_dim,
+    torch::Device device) {
+  TORCH_CHECK(
+      !src.HasOpponentBeliefHead() && !src.opponent_belief_out,
+      "ConvertFttActorToOpponentBelief requires a source actor without opponent_belief_out");
+  TORCH_CHECK(opponent_belief_dim > 0,
+              "ConvertFttActorToOpponentBelief requires opponent_belief_dim > 0, got ",
+              opponent_belief_dim);
+
+  FttConfig dst_cfg = src.cfg_;
+  dst_cfg.opponent_belief_dim = opponent_belief_dim;
+
+  auto dst = std::make_shared<DuneFttActorImpl>(dst_cfg);
+  dst->to(device);
+
+  {
+    torch::NoGradGuard no_grad;
+    auto dst_params = dst->named_parameters(/*recurse=*/true);
+    std::unordered_set<std::string> copied_dst_params;
+    for (const auto& item : src.named_parameters(/*recurse=*/true)) {
+      auto* dst_t = dst_params.find(item.key());
+      TORCH_CHECK(dst_t != nullptr,
+                  "ConvertFttActorToOpponentBelief: missing destination parameter ",
+                  item.key());
+      dst_t->copy_(item.value().to(dst_t->device(), dst_t->scalar_type()));
+      copied_dst_params.insert(item.key());
+    }
+    for (const auto& item : dst_params) {
+      if (item.key().rfind("opponent_belief_out.", 0) == 0) {
+        continue;
+      }
+      TORCH_CHECK(
+          copied_dst_params.count(item.key()) == 1,
+          "ConvertFttActorToOpponentBelief: uncopied destination parameter ",
+          item.key());
+    }
+
+    auto src_buffers = src.named_buffers(/*recurse=*/true);
+    for (auto& item : dst->named_buffers(/*recurse=*/true)) {
+      const auto* src_b = src_buffers.find(item.key());
+      TORCH_CHECK(src_b != nullptr,
+                  "ConvertFttActorToOpponentBelief: missing source buffer ",
+                  item.key());
+      item.value().copy_(
+          src_b->to(item.value().device(), item.value().scalar_type()));
+    }
+  }
+
+  dst->InvalidateInferenceCache();
+  return dst;
+}
+
+std::shared_ptr<DuneFttActorImpl> ExpandFttActorDepth(
+    const DuneFttActorImpl& src, int64_t target_num_layers,
+    torch::Device device) {
+  TORCH_CHECK(src.cfg_.num_layers >= 1 && src.blocks &&
+                  static_cast<int64_t>(src.blocks->size()) ==
+                      src.cfg_.num_layers,
+              "ExpandFttActorDepth requires a valid source actor with >= 1 layer");
+  TORCH_CHECK(target_num_layers > src.cfg_.num_layers,
+              "ExpandFttActorDepth requires target_num_layers (",
+              target_num_layers, ") > src.cfg_.num_layers (",
+              src.cfg_.num_layers, ")");
+
+  FttConfig dst_cfg = src.cfg_;
+  dst_cfg.num_layers = target_num_layers;
+
+  auto dst = std::make_shared<DuneFttActorImpl>(dst_cfg);
+  dst->to(device);
+
+  {
+    torch::NoGradGuard no_grad;
+    CopyNamedModuleParams(*src.encoder, *dst->encoder);
+    CopyNamedModuleParams(*src.final_norm, *dst->final_norm);
+    CopyNamedModuleParams(*src.value_fc1, *dst->value_fc1);
+    if (src.HasCategoricalValueHead()) {
+      CopyNamedModuleParams(*src.cat_value_out, *dst->cat_value_out);
+      dst->cat_value_centers.copy_(src.cat_value_centers.to(
+          dst->cat_value_centers.device(),
+          dst->cat_value_centers.scalar_type()));
+    } else {
+      CopyNamedModuleParams(*src.value_out, *dst->value_out);
+    }
+    CopyNamedModuleParams(*src.action_head, *dst->action_head);
+    if (src.HasFutureReadoutHead()) {
+      CopyNamedModuleParams(*src.future_readout_out, *dst->future_readout_out);
+    }
+    if (src.HasOpponentBeliefHead()) {
+      CopyNamedModuleParams(*src.opponent_belief_out, *dst->opponent_belief_out);
+    }
+
+    // Interleaved LLaMA-Pro-style block placement using Bresenham spacing.
+    const int64_t src_l = src.cfg_.num_layers;
+    const int64_t total_new = target_num_layers - src_l;
+    int64_t dst_idx = 0;
+    for (int64_t s = 0; s < src_l; ++s) {
+      auto src_blk = src.blocks->ptr<FttBlockImpl>(s);
+      CopyNamedModuleParams(*src_blk, *dst->blocks->ptr<FttBlockImpl>(dst_idx));
+      ++dst_idx;
+
+      const int64_t num_insert =
+          ((s + 1) * total_new) / src_l - (s * total_new) / src_l;
+      for (int64_t k = 0; k < num_insert; ++k) {
+        auto dst_blk = dst->blocks->ptr<FttBlockImpl>(dst_idx);
+        if (k == 0) {
+          // Copy trained Dune norm/q/k/v/gate/up features from preceding block
+          // so step-1 gradients into o_proj and w_down have high SNR.
+          CopyNamedModuleParams(*src_blk, *dst_blk);
+        }
+        // For k >= 1 (>2x depth growth), keep fresh random init on
+        // q/k/v/gate/up to break symmetry between consecutive inserted blocks.
+        // Zero all residual output projections for bit-exact identity at step 0.
+        if (dst_blk->has_temporal_ && dst_blk->temporal_attn) {
+          dst_blk->temporal_attn->o_proj->weight.zero_();
+          if (dst_blk->temporal_attn->o_proj->bias.defined()) {
+            dst_blk->temporal_attn->o_proj->bias.zero_();
+          }
+        }
+        dst_blk->field_attn->o_proj->weight.zero_();
+        if (dst_blk->field_attn->o_proj->bias.defined()) {
+          dst_blk->field_attn->o_proj->bias.zero_();
+        }
+        dst_blk->ffn->w_down->weight.zero_();
+        if (dst_blk->ffn->w_down->bias.defined()) {
+          dst_blk->ffn->w_down->bias.zero_();
+        }
+        ++dst_idx;
+      }
+    }
+    TORCH_CHECK(dst_idx == target_num_layers,
+                "ExpandFttActorDepth block count mismatch: ", dst_idx, " vs ",
+                target_num_layers);
   }
 
   dst->InvalidateInferenceCache();

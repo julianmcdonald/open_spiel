@@ -131,6 +131,9 @@ void SaveFttCheckpoint(
   if (cfg.future_readout_dim > 0) {
     meta["future_readout_dim"] = cfg.future_readout_dim;
   }
+  if (cfg.opponent_belief_dim > 0) {
+    meta["opponent_belief_dim"] = cfg.opponent_belief_dim;
+  }
   meta["has_ema_actor"] = static_cast<bool>(ema_actor != nullptr);
   meta["has_critic"] = static_cast<bool>(critic != nullptr);
   meta["model_sha256"] = sha256;
@@ -226,6 +229,8 @@ void LoadFttCheckpoint(
       obj, "categorical_value_max", loaded_cfg.categorical_value_max));
   loaded_cfg.future_readout_dim =
       ReadJsonInt(obj, "future_readout_dim", loaded_cfg.future_readout_dim);
+  loaded_cfg.opponent_belief_dim =
+      ReadJsonInt(obj, "opponent_belief_dim", loaded_cfg.opponent_belief_dim);
   if (cfg != nullptr) {
     *cfg = loaded_cfg;
   }

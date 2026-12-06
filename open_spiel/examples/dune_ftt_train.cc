@@ -85,11 +85,23 @@ ABSL_FLAG(std::string, optimizer, "muon_adamw",
 ABSL_FLAG(double, adam_lr, 2e-4, "AdamW learning rate.");
 ABSL_FLAG(double, muon_lr, 2e-4, "Muon learning rate for 2D matrix weights.");
 ABSL_FLAG(int, schedule_t, 1000, "Warmup/inverse-sqrt schedule timescale T.");
+ABSL_FLAG(int64_t, wsd_cooldown_start_update, 0,
+          "Update index where WSD cosine cooldown begins (0 = disabled).");
+ABSL_FLAG(int64_t, wsd_cooldown_end_update, 0,
+          "Update index where WSD cosine cooldown finishes.");
+ABSL_FLAG(double, wsd_min_lr_scale, 0.1,
+          "Minimum relative LR scale floor at end of WSD cosine cooldown.");
 ABSL_FLAG(double, target_kl, 0.02,
           "KL early-stopping threshold per epoch (<=0 disables).");
 ABSL_FLAG(double, reverse_kl_coef, 0.05,
           "Reverse KL regularization coefficient KL(pi || pi_ref).");
 ABSL_FLAG(double, entropy_coef, 0.01, "Policy entropy bonus coefficient.");
+ABSL_FLAG(double, entropy_coef_final, -1.0,
+          "Final QRE linear-annealed entropy coefficient (<0 = disabled).");
+ABSL_FLAG(int64_t, entropy_anneal_start_update, 0,
+          "Update index where entropy linear annealing begins.");
+ABSL_FLAG(int64_t, entropy_anneal_end_update, 0,
+          "Update index where entropy linear annealing completes.");
 ABSL_FLAG(double, gae_lambda, 1.0, "GAE lambda.");
 ABSL_FLAG(bool, two_timescale_gae, true,
           "Use lambda=1.0 within a round and gae_lambda across round boundaries.");
@@ -162,6 +174,16 @@ ABSL_FLAG(double, ema_magnet_kl_coef, 0.0,
           "Forward KL regularization coefficient KL(pi_ema || pi).");
 ABSL_FLAG(bool, purchase_exploration, false,
           "Enable 10% two-round forced purchase exploration.");
+ABSL_FLAG(double, synergy_exploration_prob, 0.0,
+          "Per-game probability of SpireZero multi-card synergy exploration (0.0 = disabled).");
+ABSL_FLAG(double, restart_game_fraction, 0.0,
+          "Fraction of rollout games restarted from uncertainty-weighted mid/late-game snapshots (0.0 = disabled).");
+ABSL_FLAG(int, restart_min_round, 5,
+          "Minimum round (inclusive) to harvest restart snapshots.");
+ABSL_FLAG(int, restart_max_round, 8,
+          "Maximum round (inclusive) to harvest restart snapshots.");
+ABSL_FLAG(int, restart_pool_capacity, 512,
+          "Maximum number of snapshots retained in the rolling restart pool.");
 
 ABSL_FLAG(int64_t, seed, 11, "Base random seed.");
 ABSL_FLAG(int, seed_scheme_version, 2, "Seed derivation scheme version.");
@@ -192,6 +214,16 @@ ABSL_FLAG(double, future_readout_coef, 0.0,
           "Loss weight for public future-readout auxiliary head (0=disabled).");
 ABSL_FLAG(bool, allow_future_readout_transition, false,
           "Allow warm-start addition of public future-readout head (0 -> 5) on checkpoint resume.");
+ABSL_FLAG(int, opponent_belief_dim, 0,
+          "Temporal opponent-belief auxiliary head dimension (0=disabled, 188=enabled).");
+ABSL_FLAG(double, opponent_belief_coef, 0.0,
+          "Loss weight for temporal opponent-belief auxiliary head (0=disabled).");
+ABSL_FLAG(bool, allow_opponent_belief_transition, false,
+          "Allow warm-start addition of opponent-belief head (0 -> 188) on checkpoint resume.");
+ABSL_FLAG(bool, allow_depth_growth, false,
+          "When true in init_mode=checkpoint, surgically expand actor (and EMA) "
+          "depth from checkpoint num_layers to --num_layers via zero-shock "
+          "interleaved identity-initialized blocks and reset optimizer state.");
 ABSL_FLAG(bool, use_cpu, false, "Force CPU execution even when CUDA exists.");
 
 namespace {
@@ -280,6 +312,33 @@ std::string ComputeConfigFingerprint(
       absl::GetFlag(FLAGS_future_readout_coef) > 0.0) {
     obj["future_readout_dim"] = cfg.future_readout_dim;
     obj["future_readout_coef"] = absl::GetFlag(FLAGS_future_readout_coef);
+  }
+  if (cfg.opponent_belief_dim > 0 ||
+      absl::GetFlag(FLAGS_opponent_belief_coef) > 0.0) {
+    obj["opponent_belief_dim"] = cfg.opponent_belief_dim;
+    obj["opponent_belief_coef"] = absl::GetFlag(FLAGS_opponent_belief_coef);
+  }
+  if (absl::GetFlag(FLAGS_synergy_exploration_prob) > 0.0) {
+    obj["synergy_exploration_prob"] =
+        absl::GetFlag(FLAGS_synergy_exploration_prob);
+  }
+  if (absl::GetFlag(FLAGS_wsd_cooldown_start_update) > 0 &&
+      absl::GetFlag(FLAGS_wsd_cooldown_end_update) >
+          absl::GetFlag(FLAGS_wsd_cooldown_start_update)) {
+    obj["wsd_cooldown_start_update"] =
+        absl::GetFlag(FLAGS_wsd_cooldown_start_update);
+    obj["wsd_cooldown_end_update"] =
+        absl::GetFlag(FLAGS_wsd_cooldown_end_update);
+    obj["wsd_min_lr_scale"] = absl::GetFlag(FLAGS_wsd_min_lr_scale);
+  }
+  if (absl::GetFlag(FLAGS_entropy_coef_final) >= 0.0 &&
+      absl::GetFlag(FLAGS_entropy_anneal_end_update) >
+          absl::GetFlag(FLAGS_entropy_anneal_start_update)) {
+    obj["entropy_coef_final"] = absl::GetFlag(FLAGS_entropy_coef_final);
+    obj["entropy_anneal_start_update"] =
+        absl::GetFlag(FLAGS_entropy_anneal_start_update);
+    obj["entropy_anneal_end_update"] =
+        absl::GetFlag(FLAGS_entropy_anneal_end_update);
   }
   return open_spiel::ComputeStringSHA256(
       open_spiel::json::ToString(obj, /*wrap=*/false));
@@ -629,6 +688,40 @@ int main(int argc, char** argv) {
               << aux_dim << ").\n";
     return 1;
   }
+  const int opp_belief_dim = absl::GetFlag(FLAGS_opponent_belief_dim);
+  const double opp_belief_coef = absl::GetFlag(FLAGS_opponent_belief_coef);
+  if (opp_belief_dim != 0 &&
+      opp_belief_dim != open_spiel::dune_ftt::kFttOpponentBeliefDim) {
+    std::cerr << "Fatal: --opponent_belief_dim must be 0 or "
+              << open_spiel::dune_ftt::kFttOpponentBeliefDim << " (got "
+              << opp_belief_dim << ").\n";
+    return 1;
+  }
+  if (opp_belief_coef < 0.0) {
+    std::cerr << "Fatal: --opponent_belief_coef must be >= 0 (got "
+              << opp_belief_coef << ").\n";
+    return 1;
+  }
+  if (opp_belief_coef > 0.0 &&
+      opp_belief_dim != open_spiel::dune_ftt::kFttOpponentBeliefDim) {
+    std::cerr << "Fatal: --opponent_belief_coef > 0 requires "
+              << "--opponent_belief_dim="
+              << open_spiel::dune_ftt::kFttOpponentBeliefDim << " (got "
+              << opp_belief_dim << ").\n";
+    return 1;
+  }
+  const double syn_prob = absl::GetFlag(FLAGS_synergy_exploration_prob);
+  if (syn_prob < 0.0 || syn_prob > 1.0) {
+    std::cerr << "Fatal: --synergy_exploration_prob must be in [0, 1] (got "
+              << syn_prob << ").\n";
+    return 1;
+  }
+  const double wsd_min_lr = absl::GetFlag(FLAGS_wsd_min_lr_scale);
+  if (wsd_min_lr < 0.0 || wsd_min_lr > 1.0) {
+    std::cerr << "Fatal: --wsd_min_lr_scale must be in [0, 1] (got "
+              << wsd_min_lr << ").\n";
+    return 1;
+  }
 
   if (absl::GetFlag(FLAGS_deterministic)) {
     at::globalContext().setDeterministicAlgorithms(true, /*silent=*/true);
@@ -670,6 +763,7 @@ int main(int argc, char** argv) {
   ftt_cfg.categorical_value_min = static_cast<float>(cat_vmin);
   ftt_cfg.categorical_value_max = static_cast<float>(cat_vmax);
   ftt_cfg.future_readout_dim = aux_dim;
+  ftt_cfg.opponent_belief_dim = opp_belief_dim;
 
   std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl> actor;
   std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl> ema_actor;
@@ -681,6 +775,8 @@ int main(int argc, char** argv) {
   int64_t ema_updates_absorbed = 0;
   bool did_categorical_transition = false;
   bool did_future_readout_transition = false;
+  bool did_opponent_belief_transition = false;
+  bool did_depth_growth = false;
 
   if (init_mode == "checkpoint") {
     const std::string model_ckpt = absl::GetFlag(FLAGS_model_checkpoint);
@@ -696,6 +792,37 @@ int main(int argc, char** argv) {
     ftt_cfg = loaded_cfg;
     ftt_cfg.logit_cap = static_cast<float>(absl::GetFlag(FLAGS_logit_cap));
     ftt_cfg.use_privileged_critic = absl::GetFlag(FLAGS_use_privileged_critic);
+
+    const int64_t req_num_layers =
+        static_cast<int64_t>(absl::GetFlag(FLAGS_num_layers));
+    if (req_num_layers != loaded_cfg.num_layers) {
+      if (req_num_layers > loaded_cfg.num_layers &&
+          absl::GetFlag(FLAGS_allow_depth_growth)) {
+        if (ftt_cfg.use_privileged_critic) {
+          std::cerr << "Fatal: --allow_depth_growth=true requires "
+                       "--use_privileged_critic=false.\n";
+          return 1;
+        }
+        actor = open_spiel::dune_ftt::ExpandFttActorDepth(
+            *actor, req_num_layers, device);
+        if (ema_actor) {
+          ema_actor = open_spiel::dune_ftt::ExpandFttActorDepth(
+              *ema_actor, req_num_layers, device);
+        }
+        ftt_cfg.num_layers = req_num_layers;
+        did_depth_growth = true;
+        std::cout << "[DepthGrowth] Surgically expanded actor"
+                  << (ema_actor ? " and EMA" : "") << " from "
+                  << loaded_cfg.num_layers << " to " << req_num_layers
+                  << " layers (zero-shock interleaved identity init).\n";
+      } else {
+        std::cerr << "Fatal: checkpoint num_layers=" << loaded_cfg.num_layers
+                  << " does not match requested --num_layers=" << req_num_layers
+                  << " (pass --allow_depth_growth=true only for strict depth "
+                     "expansion).\n";
+        return 1;
+      }
+    }
 
     const int64_t req_bins = static_cast<int64_t>(cat_bins);
     if (req_bins != loaded_cfg.categorical_value_bins) {
@@ -768,6 +895,33 @@ int main(int argc, char** argv) {
       }
     }
 
+    const int64_t req_opp_belief_dim = static_cast<int64_t>(opp_belief_dim);
+    if (req_opp_belief_dim != loaded_cfg.opponent_belief_dim) {
+      if (loaded_cfg.opponent_belief_dim == 0 &&
+          req_opp_belief_dim == open_spiel::dune_ftt::kFttOpponentBeliefDim &&
+          absl::GetFlag(FLAGS_allow_opponent_belief_transition)) {
+        actor = open_spiel::dune_ftt::ConvertFttActorToOpponentBelief(
+            *actor, req_opp_belief_dim, device);
+        if (ema_actor) {
+          ema_actor = open_spiel::dune_ftt::ConvertFttActorToOpponentBelief(
+              *ema_actor, req_opp_belief_dim, device);
+        }
+        ftt_cfg.opponent_belief_dim = req_opp_belief_dim;
+        did_opponent_belief_transition = true;
+        std::cout << "[OpponentBelief] Added temporal opponent-belief head ("
+                  << req_opp_belief_dim << " dims) to actor"
+                  << (ema_actor ? " and EMA" : "") << ".\n";
+      } else {
+        std::cerr << "Fatal: checkpoint opponent_belief_dim="
+                  << loaded_cfg.opponent_belief_dim
+                  << " does not match requested --opponent_belief_dim="
+                  << req_opp_belief_dim
+                  << " (pass --allow_opponent_belief_transition=true only for "
+                     "0 -> 188 warm-start).\n";
+        return 1;
+      }
+    }
+
     if (ftt_cfg.use_privileged_critic && !critic) {
       critic =
           std::make_shared<open_spiel::dune_ftt::DuneFttPrivilegedCriticImpl>(
@@ -823,9 +977,16 @@ int main(int argc, char** argv) {
 
   if (init_mode == "checkpoint") {
     const std::string optim_ckpt = absl::GetFlag(FLAGS_optim_checkpoint);
-    if (!optim_ckpt.empty() && std::filesystem::exists(optim_ckpt)) {
+    if (did_depth_growth) {
+      if (!optim_ckpt.empty()) {
+        std::cout << "[DepthGrowth] Skipping optimizer checkpoint load on "
+                     "depth transition (parameter layout shifted); starting "
+                     "with fresh optimizer moments.\n";
+      }
+    } else if (!optim_ckpt.empty() && std::filesystem::exists(optim_ckpt)) {
       optimizer.Load(optim_ckpt, did_categorical_transition ||
-                                     did_future_readout_transition);
+                                     did_future_readout_transition ||
+                                     did_opponent_belief_transition);
     }
   }
 
@@ -934,6 +1095,8 @@ int main(int argc, char** argv) {
 
   int last_completed_update = start_update - 1;
   bool saved_last_checkpoint = false;
+  open_spiel::dune_ftt::FttRestartPool restart_pool(
+      static_cast<size_t>(std::max(0, absl::GetFlag(FLAGS_restart_pool_capacity))));
 
   for (int update = start_update; update <= target_end_update; ++update) {
     if (CheckStopRequested(run_prefix)) {
@@ -956,6 +1119,7 @@ int main(int argc, char** argv) {
     rcfg.logit_cap = ftt_cfg.logit_cap;
     rcfg.random_leader_draft = absl::GetFlag(FLAGS_random_leader_draft);
     rcfg.purchase_exploration = absl::GetFlag(FLAGS_purchase_exploration);
+    rcfg.synergy_exploration_prob = syn_prob;
     rcfg.deterministic_eval = false;
     rcfg.terminal_reward_mode = absl::GetFlag(FLAGS_terminal_reward_mode);
     rcfg.reward_scale = absl::GetFlag(FLAGS_reward_scale);
@@ -971,13 +1135,20 @@ int main(int argc, char** argv) {
     rcfg.pool_game_fraction = absl::GetFlag(FLAGS_pool_game_fraction);
     rcfg.pool_opponents_per_game = absl::GetFlag(FLAGS_pool_opponents_per_game);
     rcfg.pool_type = pool_type;
-    rcfg.extract_privileged_overlay = (critic != nullptr);
+    rcfg.extract_privileged_overlay =
+        (critic != nullptr) ||
+        (opp_belief_coef > 0.0 && ftt_cfg.opponent_belief_dim > 0);
+    rcfg.restart_game_fraction = absl::GetFlag(FLAGS_restart_game_fraction);
+    rcfg.restart_min_round = absl::GetFlag(FLAGS_restart_min_round);
+    rcfg.restart_max_round = absl::GetFlag(FLAGS_restart_max_round);
+    rcfg.restart_pool_capacity = absl::GetFlag(FLAGS_restart_pool_capacity);
 
     const auto t_collect0 = std::chrono::steady_clock::now();
     open_spiel::dune_ftt::FttRolloutSummary rollout =
         open_spiel::dune_ftt::CollectFttRollouts(
             *game, rcfg, learner_eval, pool_ftt_evals, pool_mlp_evals,
-            teacher_eval, teacher_ftt_eval);
+            teacher_eval, teacher_ftt_eval,
+            (rcfg.restart_game_fraction > 0.0) ? &restart_pool : nullptr);
     const auto t_collect1 = std::chrono::steady_clock::now();
     const double collect_s =
         std::chrono::duration<double>(t_collect1 - t_collect0).count();
@@ -1023,6 +1194,17 @@ int main(int argc, char** argv) {
         static_cast<double>(ftt_cfg.categorical_value_max);
     ucfg.categorical_value_sigma_ratio = cat_sigma_ratio;
     ucfg.future_readout_coef = aux_coef;
+    ucfg.opponent_belief_coef = opp_belief_coef;
+    ucfg.wsd_cooldown_start_update =
+        absl::GetFlag(FLAGS_wsd_cooldown_start_update);
+    ucfg.wsd_cooldown_end_update =
+        absl::GetFlag(FLAGS_wsd_cooldown_end_update);
+    ucfg.wsd_min_lr_scale = wsd_min_lr;
+    ucfg.entropy_coef_final = absl::GetFlag(FLAGS_entropy_coef_final);
+    ucfg.entropy_anneal_start_update =
+        absl::GetFlag(FLAGS_entropy_anneal_start_update);
+    ucfg.entropy_anneal_end_update =
+        absl::GetFlag(FLAGS_entropy_anneal_end_update);
     ucfg.global_update = update;
     ucfg.seed = master_seed;
 
@@ -1045,7 +1227,7 @@ int main(int argc, char** argv) {
                      "MeanRet: %.4f | Loss: %.6f | PolicyLoss: %.6f | "
                      "ValueLoss: %.6f | QLoss: %.6f | ExplVar: %.4f | "
                      "Entropy: %.4f | ReverseKL: %.6f | MagnetKL: %.6f | "
-                     "mean(V-G_MC)=%.5f | GradNorm: %.4f | LrScale: %.5f%s%s\n",
+                     "mean(V-G_MC)=%.5f | GradNorm: %.4f | LrScale: %.5f%s%s%s\n",
                      update, target_end_update, rollout.games_completed,
                      static_cast<unsigned long long>(rollout.total_learner_steps),
                      collect_s, train_s, rollout.avg_ending_round,
@@ -1056,6 +1238,15 @@ int main(int argc, char** argv) {
                      ucfg.future_readout_coef > 0.0
                          ? absl::StrFormat(" | AuxLoss: %.6f", stats.aux_loss)
                          : std::string(),
+                     (ucfg.opponent_belief_coef > 0.0
+                          ? absl::StrFormat(" | BeliefLoss: %.6f",
+                                            stats.opponent_belief_loss)
+                          : std::string()) +
+                         (rcfg.restart_game_fraction > 0.0
+                              ? absl::StrFormat(" | restarts=%d pool=%zu",
+                                                rollout.restart_games_completed,
+                                                restart_pool.Size())
+                              : std::string()),
                      stats.early_stopped ? " | early-stop" : "")
               << std::flush;
 

@@ -381,7 +381,7 @@ void RunAdaptiveV2JointRolloutSearch(
       params.prior_log_ratio_weight, params.stage1_high_conf_prior_skip,
       &second_actions, &graft_actions, params.round_ms_est, &chosen_c_idx,
       params.search_v2_tuning, params.win_speed_tiebreak_eps,
-      params.ceiling_aware_margin);
+      params.ceiling_aware_margin, params.gumbel_q_scale);
 
   Action chosen_first = ordered_cands[chosen_c_idx];
   Action chosen_graft = graft_actions[chosen_c_idx];
@@ -457,7 +457,7 @@ void RunAdaptiveV2SingleRolloutSearch(
                 /*second_actions=*/nullptr, /*graft_actions=*/nullptr,
                 params.round_ms_est, /*chosen_candidate_index=*/nullptr,
                 params.search_v2_tuning, params.win_speed_tiebreak_eps,
-                params.ceiling_aware_margin);
+                params.ceiling_aware_margin, params.gumbel_q_scale);
 
   result.diagnostics.selected_action = c_res.action;
   result.diagnostics.mcts_proposed_action = c_res.action;
@@ -513,6 +513,19 @@ V1RolloutConfigs BuildV1RolloutConfigs(
     cfg.belief_cfg.mean_age = ev.mean_age;
     cfg.belief_cfg.close_passes = ev.close_passes;
   }
+  cfg.belief_cfg.use_learned_belief = params.enable_learned_opponent_belief;
+  cfg.belief_cfg.learned_sir_candidates =
+      std::max(1, params.learned_belief_sir_candidates);
+  cfg.belief_cfg.learned_temperature =
+      std::max(0.05, params.learned_belief_temperature);
+  cfg.belief_cfg.has_learned_logits = params.has_learned_belief_logits;
+  if (params.has_learned_belief_logits) {
+    static_assert(
+        sizeof(cfg.belief_cfg.learned_logits) ==
+            sizeof(params.learned_belief_logits),
+        "Learned opponent belief logit buffer size mismatch");
+    cfg.belief_cfg.learned_logits = params.learned_belief_logits;
+  }
 
   cfg.sh_s2_cfg.enable_three_arm_stage2 = params.enable_three_arm_stage2;
   cfg.sh_s2_cfg.three_arm_max_s1_gap = params.three_arm_max_s1_gap;
@@ -522,6 +535,7 @@ V1RolloutConfigs BuildV1RolloutConfigs(
   cfg.sh_s2_cfg.min_override_t_stat = params.min_override_t_stat;
   cfg.sh_s2_cfg.stage1_futility_stop_margin = params.stage1_futility_stop_margin;
   cfg.sh_s2_cfg.stage1_futility_min_worlds = params.stage1_futility_min_worlds;
+  cfg.sh_s2_cfg.gumbel_q_scale = params.gumbel_q_scale;
   return cfg;
 }
 
@@ -554,7 +568,9 @@ void RunAdaptiveV1RolloutSearch(
             params.win_speed_tiebreak_eps, params.ceiling_aware_margin,
             cfgs.macro_cfg, params.forced_include_action,
             /*prior_eval_override=*/prior_eval, &cfgs.ply2_cfg,
-            cfgs.belief_cfg.enabled ? &cfgs.belief_cfg : nullptr,
+            (cfgs.belief_cfg.enabled || cfgs.belief_cfg.use_learned_belief)
+                ? &cfgs.belief_cfg
+                : nullptr,
             cfgs.eff_rescue_abilities, cfgs.sh_s2_cfg, resume_ponder,
             params.cancel_flag)
       : dune_imperium::AdaptiveRolloutSearchDecision(
@@ -739,7 +755,7 @@ void PlanV1SearchBudget(
       700.0, 620.0, 520.0, 430.0, 340.0, 260.0, 190.0, 150.0, 120.0, 100.0, 90.0};
   const int cur_r_clamped = std::clamp(dune_state.GetCurrentRound(), 1, 10);
   const double wave_block_scale = rollout_is_ftt
-      ? 2.8
+      ? 2.0
       : ((rollout_num_blocks > 16)
              ? (static_cast<double>(rollout_num_blocks) / 16.0)
              : 1.0);

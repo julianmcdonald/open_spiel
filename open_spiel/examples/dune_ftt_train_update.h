@@ -80,6 +80,13 @@ struct FttUpdateConfig {
   double categorical_value_max = 1.0;
   double categorical_value_sigma_ratio = 0.75;
   double future_readout_coef = 0.0;
+  double opponent_belief_coef = 0.0;
+  int64_t wsd_cooldown_start_update = 0;
+  int64_t wsd_cooldown_end_update = 0;
+  double wsd_min_lr_scale = 0.1;
+  double entropy_coef_final = -1.0;
+  int64_t entropy_anneal_start_update = 0;
+  int64_t entropy_anneal_end_update = 0;
   int64_t global_update = 1;
   uint64_t seed = 11;
 };
@@ -90,6 +97,7 @@ struct FttUpdateStats {
   double value_loss = 0.0;
   double q_loss = 0.0;
   double aux_loss = 0.0;
+  double opponent_belief_loss = 0.0;
   double expl_var = 0.0;
   double entropy = 0.0;
   double approx_kl = 0.0;
@@ -98,6 +106,7 @@ struct FttUpdateStats {
   double mean_v_minus_g = 0.0;
   double grad_norm = 0.0;
   double lr_scale = 1.0;
+  double effective_entropy_coef = 0.0;
   bool early_stopped = false;
   int64_t valid_steps = 0;
   int64_t num_sequences = 0;

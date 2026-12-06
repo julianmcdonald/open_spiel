@@ -106,6 +106,48 @@ class DuneMuonAdamW {
     return std::sqrt(static_cast<double>(schedule_T) / static_cast<double>(s));
   }
 
+  static double ComputeWsdLrScale(int64_t step,
+                                  int64_t schedule_T,
+                                  int64_t cooldown_start_update,
+                                  int64_t cooldown_end_update,
+                                  double min_lr_scale) {
+    if (cooldown_start_update <= 0 ||
+        cooldown_end_update <= cooldown_start_update ||
+        step <= cooldown_start_update) {
+      return ComputeInvSqrtSchedule(step, schedule_T);
+    }
+    const double base_scale =
+        ComputeInvSqrtSchedule(cooldown_start_update, schedule_T);
+    const double floor_scale = std::clamp(min_lr_scale, 0.0, base_scale);
+    const double progress = std::clamp(
+        static_cast<double>(step - cooldown_start_update) /
+            static_cast<double>(cooldown_end_update - cooldown_start_update),
+        0.0, 1.0);
+    constexpr double kPi = 3.14159265358979323846;
+    return floor_scale +
+           0.5 * (base_scale - floor_scale) * (1.0 + std::cos(kPi * progress));
+  }
+
+  static double ComputeLinearAnneal(int64_t step,
+                                    double start_val,
+                                    double end_val,
+                                    int64_t start_update,
+                                    int64_t end_update) {
+    if (end_val < 0.0 || end_update <= start_update) {
+      return start_val;
+    }
+    if (step <= start_update) {
+      return start_val;
+    }
+    if (step >= end_update) {
+      return end_val;
+    }
+    const double frac =
+        static_cast<double>(step - start_update) /
+        static_cast<double>(end_update - start_update);
+    return start_val + frac * (end_val - start_val);
+  }
+
   explicit DuneMuonAdamW(std::shared_ptr<torch::nn::Module> actor,
                          FttOptimConfig cfg = {})
       : DuneMuonAdamW(std::vector<std::shared_ptr<torch::nn::Module>>{

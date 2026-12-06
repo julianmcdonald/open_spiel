@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -16,6 +17,7 @@
 
 #include <ATen/Parallel.h>
 
+#include "open_spiel/examples/dune_endgame_subgame_resolver.h"
 #include "open_spiel/examples/dune_ftt_network.h"
 #include "open_spiel/examples/dune_ftt_search_evaluator.h"
 #include "open_spiel/examples/dune_network.h"
@@ -4194,8 +4196,26 @@ void FttCheckpointSessionAndEvaluatorTest(
     dune_search_session_internal::InitCudaSuperhumanPriors(
         ftt_ms, ftt_ema, 6, ftt_init, /*enable_fp8_trunk=*/false, /*is_ftt=*/true);
     SPIEL_CHECK_TRUE(ftt_init);
-    SPIEL_CHECK_GT(ftt_ms[0], 35.0);
-    SPIEL_CHECK_GT(ftt_ema, 11.0);
+    SPIEL_CHECK_EQ(ftt_ms[1], 24.8);
+    SPIEL_CHECK_EQ(ftt_ema, 14.1);
+    SPIEL_CHECK_GT(ftt_ms[0], 20.0);
+    SPIEL_CHECK_LT(ftt_ms[0], 30.0);
+    SPIEL_CHECK_GT(ftt_ms[0], ftt_ms[5]);
+    SPIEL_CHECK_GT(ftt_ms[5], ftt_ms[9]);
+    SPIEL_CHECK_GT(ftt_ema, 12.0);
+    SPIEL_CHECK_LT(ftt_ema, 20.0);
+
+    std::array<double, 12> ftt_ms_e2{};
+    double ftt_ema_e2 = 0.0;
+    bool ftt_init_e2 = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ftt_ms_e2, ftt_ema_e2, 6, ftt_init_e2, /*enable_fp8_trunk=*/false,
+        /*is_ftt=*/true, /*num_evaluators=*/2);
+    SPIEL_CHECK_TRUE(ftt_init_e2);
+    SPIEL_CHECK_EQ(ftt_ms_e2[1], 20.0);
+    SPIEL_CHECK_EQ(ftt_ema_e2, 12.2);
+    SPIEL_CHECK_EQ(DuneSearchSessionConfig::Superhuman().prior_log_ratio_weight, 0.0);
+    SPIEL_CHECK_EQ(session.prior_log_ratio_weight(), 0.0);
 
     // Root KV-Cache Warm-Up Parity:
     // 1) Non-trivial temporal divergence check at a deep decision state S_0.
@@ -4417,6 +4437,74 @@ void FttCheckpointSessionAndEvaluatorTest(
         std::abs(static_cast<double>(seq_1_alt.value) -
                  s_res_1_alt.diagnostics.root_value),
         1e-3);
+
+    // 4) Stateful 4-seat DuneFttNNEvaluator parity on s0, sequential s1, and
+    // reset on a fresh NewInitialState().
+    auto check_nn_eval_matches_session = [&](const State& target) {
+      const Player target_p = target.CurrentPlayer();
+      SPIEL_CHECK_GE(target_p, 0);
+      SPIEL_CHECK_LT(target_p, 4);
+      const PolicyPriorDetails sess_det = session.PriorWithDetails(target);
+      SPIEL_CHECK_TRUE(sess_det.ok);
+      auto [ev_policy, ev_vals] = nn_eval->PriorAndEvaluate(target);
+      SPIEL_CHECK_EQ(ev_policy.size(), sess_det.actions.size());
+      SPIEL_CHECK_EQ(ev_vals.size(), 4u);
+      for (size_t i = 0; i < ev_policy.size(); ++i) {
+        SPIEL_CHECK_EQ(ev_policy[i].first, sess_det.actions[i]);
+        SPIEL_CHECK_LT(
+            std::abs(ev_policy[i].second -
+                     static_cast<double>(sess_det.probabilities[i])),
+            1e-4);
+      }
+      SPIEL_CHECK_LT(
+          std::abs(ev_vals[target_p] - static_cast<double>(sess_det.value)),
+          1e-4);
+    };
+
+    check_nn_eval_matches_session(*s0);
+    check_nn_eval_matches_session(*s1);
+
+    std::unique_ptr<State> fresh_state = game->NewInitialState();
+    while (fresh_state->IsChanceNode()) {
+      const auto outs = fresh_state->ChanceOutcomes();
+      SPIEL_CHECK_FALSE(outs.empty());
+      fresh_state->ApplyAction(outs.front().first);
+    }
+    SPIEL_CHECK_FALSE(fresh_state->IsTerminal());
+    check_nn_eval_matches_session(*fresh_state);
+
+    // 5) FTT R1 agent-turn budget check with 3500 ms remaining does not starve.
+    std::unique_ptr<State> r1_state = game->NewInitialState();
+    auto* r1_dune = static_cast<DuneImperiumState*>(r1_state.get());
+    for (int steps = 0;; ++steps) {
+      SPIEL_CHECK_LT(steps, 1000);
+      if (!r1_state->IsChanceNode() &&
+          r1_dune->phase() == GamePhase::kAgentTurns) {
+        break;
+      }
+      r1_state->ApplyAction(r1_state->IsChanceNode()
+                                ? r1_state->ChanceOutcomes().front().first
+                                : r1_state->LegalActions().front());
+    }
+    SPIEL_CHECK_EQ(r1_dune->GetCurrentRound(), 1);
+    const Player r1_player = r1_state->CurrentPlayer();
+    const std::vector<Action> r1_legal = r1_state->LegalActions();
+    SPIEL_CHECK_FALSE(r1_legal.empty());
+    const ActionsAndProbs r1_prior = nn_eval->Prior(*r1_state);
+    FixedPriorEvaluator r1_prior_eval(/*tied=*/true);
+    DuneSearchResult r1_budget_res;
+    double r1_target_ms = 0.0;
+    int r1_ref_rollouts = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *r1_state, *r1_dune, r1_player, r1_legal, r1_prior,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/10000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/3500.0,
+        /*remaining_time_ms=*/3500.0, /*round_ms_est=*/ftt_ms[1],
+        /*prior_eval=*/&r1_prior_eval, r1_budget_res, r1_target_ms,
+        r1_ref_rollouts, /*rollout_num_blocks=*/6, /*rollout_is_ftt=*/true);
+    SPIEL_CHECK_GE(r1_ref_rollouts, 4);
   } catch (...) {
     at::set_num_threads(previous_cpu_threads);
     std::filesystem::remove_all(temp_dir);
@@ -4892,6 +4980,400 @@ void RootCandidateTranspositionDeduplicationTest(
   }
 }
 
+void GumbelPriorPenaltyAndStage1GateTest(const std::shared_ptr<const Game>& game) {
+  // 1. Verify legacy clamped formula when gumbel_q_scale == 0.0.
+  SPIEL_CHECK_FLOAT_NEAR(
+      ComputePriorPenaltyForCandidate(0.45, 0.42, 0.0, 0.0), 0.0, 1e-12);
+  SPIEL_CHECK_FLOAT_NEAR(
+      ComputePriorPenaltyForCandidate(0.30, 0.50, 0.02, 0.0), 0.0, 1e-12);
+  {
+    const double expected_near_tie = 0.02 * std::clamp(std::log(0.45 / 0.42), 0.0, 4.0);
+    SPIEL_CHECK_FLOAT_NEAR(
+        ComputePriorPenaltyForCandidate(0.45, 0.42, 0.02, 0.0),
+        expected_near_tie, 1e-12);
+  }
+  {
+    // Strong prior vs rare action hits the legacy 4.0 clamp: 0.02 * 4.0 = 0.08.
+    const double legacy_capped =
+        ComputePriorPenaltyForCandidate(0.95, 0.002, 0.02, 0.0);
+    SPIEL_CHECK_FLOAT_NEAR(legacy_capped, 0.08, 1e-12);
+  }
+
+  // 2. Verify unclamped Gumbel/KL penalty when gumbel_q_scale = 20.0.
+  {
+    const double gumbel_near_tie =
+        ComputePriorPenaltyForCandidate(0.45, 0.42, 0.02, 20.0);
+    SPIEL_CHECK_LT(std::abs(gumbel_near_tie - (std::log(0.45 / 0.42) / 20.0)), 1e-9);
+    SPIEL_CHECK_LT(gumbel_near_tie, 0.004);
+
+    const double gumbel_rare =
+        ComputePriorPenaltyForCandidate(0.95, 0.002, 0.02, 20.0);
+    const double expected_rare = std::log(0.95 / 0.002) / 20.0;
+    SPIEL_CHECK_LT(std::abs(gumbel_rare - expected_rare), 1e-9);
+    SPIEL_CHECK_GT(gumbel_rare, 0.30);
+    SPIEL_CHECK_GT(gumbel_rare, 0.08);
+  }
+
+  // 3. Verify EvaluateSHStage1Gate selection/rejection aligns with
+  //    log(pi_c) + gumbel_q_scale * Q_c.
+  {
+    // 3 candidates: raw (0.95), challenger A (0.048, Q diff +0.20), rare B (0.002, Q diff +0.25).
+    // With gumbel_q_scale = 20.0:
+    //   pen_A = log(0.95 / 0.048) / 20 ~ 0.1493 -> adv_A = 0.20 - 0.1493 = +0.0507 > 0
+    //   pen_B = log(0.95 / 0.002) / 20 ~ 0.3082 -> adv_B = 0.25 - 0.3082 = -0.0582 < 0
+    // Under legacy clamped (weight=0.02), B had pen = 0.08 so B beat A (0.17 vs 0.1403);
+    // under Gumbel, A wins and B is penalized properly.
+    const std::vector<double> priors = {0.95, 0.048, 0.002};
+    const std::vector<std::vector<double>> rollouts = {
+        std::vector<double>(16, 0.0),
+        std::vector<double>(16, 0.20),
+        std::vector<double>(16, 0.25),
+    };
+    SHStage2Config sh_cfg;
+    sh_cfg.gumbel_q_scale = 20.0;
+
+    std::vector<double> gumbel_pen(3, 0.0);
+    std::vector<double> legacy_pen(3, 0.0);
+    for (size_t i = 1; i < 3; ++i) {
+      gumbel_pen[i] = ComputePriorPenaltyForCandidate(priors[0], priors[i], 0.02, 20.0);
+      legacy_pen[i] = ComputePriorPenaltyForCandidate(priors[0], priors[i], 0.02, 0.0);
+    }
+
+    const auto gate_legacy = EvaluateSHStage1Gate(
+        rollouts, 16, priors, legacy_pen, /*stage1_high_conf_prior_skip=*/0.0,
+        /*full_clock_stage2=*/true, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, SHStage2Config{});
+    SPIEL_CHECK_EQ(gate_legacy.best_c_idx, 2u);
+    SPIEL_CHECK_FALSE(gate_legacy.should_early_stop);
+
+    const auto gate_gumbel = EvaluateSHStage1Gate(
+        rollouts, 16, priors, gumbel_pen, /*stage1_high_conf_prior_skip=*/0.0,
+        /*full_clock_stage2=*/true, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, sh_cfg);
+    SPIEL_CHECK_EQ(gate_gumbel.best_c_idx, 1u);
+    SPIEL_CHECK_FALSE(gate_gumbel.should_early_stop);
+
+    // If only rare B (+0.25) challenges raw (0.95 vs 0.002), Gumbel rejects B on
+    // non-full_clock_stage2 because log(0.002) + 20*0.25 < log(0.95) + 20*0.0.
+    const std::vector<double> two_priors = {0.95, 0.002};
+    const std::vector<std::vector<double>> two_rollouts = {
+        std::vector<double>(16, 0.0),
+        std::vector<double>(16, 0.25),
+    };
+    const std::vector<double> two_pen = {
+        0.0, ComputePriorPenaltyForCandidate(0.95, 0.002, 0.02, 20.0)};
+    const auto gate_reject = EvaluateSHStage1Gate(
+        two_rollouts, 16, two_priors, two_pen, /*stage1_high_conf_prior_skip=*/0.0,
+        /*full_clock_stage2=*/false, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, sh_cfg);
+    SPIEL_CHECK_TRUE(gate_reject.should_early_stop);
+
+    // End-to-end SuccessiveHalvingRolloutSearchDecision respects gumbel_q_scale.
+    const std::vector<Action> actions = {10, 11};
+    std::vector<std::vector<double>> table(2, std::vector<double>(48, 0.0));
+    for (int r = 0; r < 48; ++r) table[1][r] = 0.25;
+    auto eval = std::make_shared<TablePriorEvaluator>(
+        std::unordered_map<Action, double>{{10, 0.95}, {11, 0.002}});
+    MultiActionWorldTableState s_legacy(game, actions, table);
+    SHStage2Config sh_legacy;
+    sh_legacy.min_override_margin = 0.05;
+    sh_legacy.gumbel_q_scale = 0.0;
+    const auto res_legacy = SuccessiveHalvingRolloutSearchDecision(
+        s_legacy, 0, nullptr, {eval}, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/707ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/-1.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/16,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
+        /*prior_log_ratio_weight=*/0.02, /*stage1_high_conf_prior_skip=*/0.0,
+        nullptr, false, 0.0, true, {}, kInvalidAction, nullptr, nullptr,
+        nullptr, false, sh_legacy);
+    SPIEL_CHECK_TRUE(res_legacy.overridden);
+    SPIEL_CHECK_EQ(res_legacy.action, 11);
+
+    MultiActionWorldTableState s_gumbel(game, actions, table);
+    SHStage2Config sh_gumbel;
+    sh_gumbel.min_override_margin = 0.05;
+    sh_gumbel.gumbel_q_scale = 20.0;
+    const auto res_gumbel = SuccessiveHalvingRolloutSearchDecision(
+        s_gumbel, 0, nullptr, {eval}, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/707ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/-1.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/16,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
+        /*prior_log_ratio_weight=*/0.02, /*stage1_high_conf_prior_skip=*/0.0,
+        nullptr, false, 0.0, true, {}, kInvalidAction, nullptr, nullptr,
+        nullptr, false, sh_gumbel);
+    SPIEL_CHECK_FALSE(res_gumbel.overridden);
+    SPIEL_CHECK_EQ(res_gumbel.action, 10);
+  }
+
+  // 4. Config defaults and DuneAdaptiveRolloutSession round-trip.
+  {
+    const SHStage2Config sh_def{};
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.gumbel_q_scale, 0.0, 1e-12);
+    const auto sess_def = DuneSearchSessionConfig::Superhuman();
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.gumbel_q_scale, 0.0, 1e-12);
+  }
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_gumbel_session_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const auto checkpoint = (temp_dir / "tiny.pt").string();
+    auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+        kLegacyInformationStateSize, /*hidden_dim=*/16,
+        kNumDistinctPlayerActions, /*num_blocks=*/1);
+    {
+      torch::NoGradGuard no_grad;
+      for (auto& parameter : model->parameters()) parameter.zero_();
+    }
+    torch::save(model, checkpoint);
+    {
+      const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+      std::ofstream metadata(temp_dir / "tiny.json");
+      metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+               << ",\"hidden_dim\":16,\"num_blocks\":1,"
+               << "\"market_appendix_mode\":\"none\","
+               << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+               << "\"enable_semantic_scorer\":false}\n";
+    }
+    DuneAdaptiveRolloutSession session(
+        checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261205ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+    SPIEL_CHECK_FLOAT_NEAR(session.gumbel_q_scale(), 0.0, 1e-12);
+    DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+    cfg.gumbel_q_scale = 20.0;
+    session.ApplySessionConfig(cfg);
+    SPIEL_CHECK_FLOAT_NEAR(session.gumbel_q_scale(), 20.0, 1e-12);
+    const DuneSearchSessionConfig roundtrip = session.GetSessionConfig();
+    SPIEL_CHECK_FLOAT_NEAR(roundtrip.gumbel_q_scale, 20.0, 1e-12);
+    session.set_gumbel_q_scale(-5.0);
+    SPIEL_CHECK_FLOAT_NEAR(session.gumbel_q_scale(), 0.0, 1e-12);
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
+void LearnedOpponentBeliefSirDeterminizationTest(
+    const std::shared_ptr<const Game>& game) {
+  std::unique_ptr<State> state = game->NewInitialState();
+  auto* dune = dynamic_cast<DuneImperiumState*>(state.get());
+  SPIEL_CHECK_TRUE(dune != nullptr);
+  for (int step = 0;
+       step < 200 && !state->IsTerminal() &&
+       dune->phase() != GamePhase::kAgentTurns;
+       ++step) {
+    if (state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    } else {
+      const auto leg = state->LegalActions();
+      if (leg.empty()) break;
+      state->ApplyAction(leg.front());
+    }
+  }
+  while (state->IsChanceNode() && !state->IsTerminal()) {
+    state->ApplyAction(state->ChanceOutcomes().front().first);
+  }
+  SPIEL_CHECK_TRUE(!dune->IsTerminal());
+  SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+  SPIEL_CHECK_FALSE(dune->GetPlayerHandForTesting(1).empty());
+  SPIEL_CHECK_FALSE(dune->GetPlayerDrawDeckForTesting(1).empty());
+
+  dune->SetPlayerIntrigueHandForTesting(0, {1});
+  dune->SetPlayerIntrigueHandForTesting(1, {0});
+  dune->SetPlayerIntrigueHandForTesting(2, {2});
+  dune->SetPlayerIntrigueHandForTesting(3, {3});
+  dune->SetIntrigueDrawDeckForTesting({5, 14, 20, 29, 43});
+
+  // Identify a card in opponent 1's hidden hand+draw pool (preferring unique/low count).
+  int favored_card = -1;
+  {
+    std::mt19937_64 tmp_rng(777ULL);
+    auto rf = [&tmp_rng]() {
+      return std::generate_canonical<double, 53>(tmp_rng);
+    };
+    auto probe = dune->ResampleFromInfostate(0, rf);
+    auto* pd = dynamic_cast<DuneImperiumState*>(probe.get());
+    SPIEL_CHECK_TRUE(pd != nullptr);
+    const auto& h1 = pd->GetPlayerHandForTesting(1);
+    const auto& d1 = pd->GetPlayerDrawDeckForTesting(1);
+    for (int c : h1) {
+      const int cnt = static_cast<int>(std::count(h1.begin(), h1.end(), c) +
+                                       std::count(d1.begin(), d1.end(), c));
+      if (cnt == 1) {
+        favored_card = c;
+        break;
+      }
+    }
+    if (favored_card < 0 && !h1.empty()) {
+      favored_card = h1.front();
+    }
+  }
+  SPIEL_CHECK_GE(favored_card, 0);
+
+  IntrigueBeliefConfig sir_cfg;
+  sir_cfg.use_learned_belief = true;
+  sir_cfg.learned_sir_candidates = 16;
+  sir_cfg.learned_temperature = 0.4;
+  sir_cfg.has_learned_logits = true;
+  sir_cfg.learned_logits.fill(-4.0f);
+  sir_cfg.learned_logits[favored_card] = 6.0f;
+  sir_cfg.learned_logits[kLearnedBeliefCardIds + 0] = 6.0f;
+
+  IntrigueBeliefConfig uni_cfg = sir_cfg;
+  uni_cfg.use_learned_belief = false;
+
+  int sir_hits = 0;
+  int uni_hits = 0;
+  const auto obs_hand_before = dune->GetPlayerHandForTesting(0);
+  for (int t = 0; t < 80; ++t) {
+    const uint64_t seed = 9000ULL + static_cast<uint64_t>(t);
+    auto w_sir = SampleBeliefGuidedWorld(*dune, 0, &sir_cfg, seed);
+    auto w_uni = SampleBeliefGuidedWorld(*dune, 0, &uni_cfg, seed);
+    SPIEL_CHECK_TRUE(w_sir != nullptr && w_uni != nullptr);
+    auto* ds = dynamic_cast<DuneImperiumState*>(w_sir.get());
+    auto* du = dynamic_cast<DuneImperiumState*>(w_uni.get());
+    SPIEL_CHECK_TRUE(ds->GetPlayerHandForTesting(0) == obs_hand_before);
+
+    const auto& sh1 = ds->GetPlayerHandForTesting(1);
+    const auto& uh1 = du->GetPlayerHandForTesting(1);
+    const auto& si1 = ds->GetIntrigueHandForTesting(1);
+    const auto& ui1 = du->GetIntrigueHandForTesting(1);
+    if (std::find(sh1.begin(), sh1.end(), favored_card) != sh1.end() &&
+        std::find(si1.begin(), si1.end(), 0) != si1.end()) {
+      ++sir_hits;
+    }
+    if (std::find(uh1.begin(), uh1.end(), favored_card) != uh1.end() &&
+        std::find(ui1.begin(), ui1.end(), 0) != ui1.end()) {
+      ++uni_hits;
+    }
+  }
+  SPIEL_CHECK_GT(sir_hits, uni_hits);
+}
+
+class SubgameLeafTestEvaluator : public open_spiel::algorithms::Evaluator {
+ public:
+  SubgameLeafTestEvaluator(Player hero, Action favored_history_action)
+      : hero_(hero), favored_action_(favored_history_action) {}
+
+  std::vector<double> Evaluate(const State& state) override {
+    const auto hist = state.History();
+    const bool played_favored =
+        std::find(hist.begin(), hist.end(), favored_action_) != hist.end();
+    std::vector<double> vals(kNumPlayers, played_favored ? -0.2 : 0.1);
+    if (hero_ >= 0 && hero_ < kNumPlayers) {
+      vals[hero_] = played_favored ? 0.6 : -0.3;
+    }
+    return vals;
+  }
+
+  ActionsAndProbs Prior(const State& state) override {
+    const auto leg = state.LegalActions();
+    ActionsAndProbs out;
+    out.reserve(leg.size());
+    const double p = leg.empty() ? 0.0 : (1.0 / static_cast<double>(leg.size()));
+    for (Action a : leg) {
+      out.push_back({a, p});
+    }
+    return out;
+  }
+
+ private:
+  Player hero_;
+  Action favored_action_;
+};
+
+void NarrowEndgameSafeSubgameResolverTest(
+    const std::shared_ptr<const Game>& game) {
+  std::unique_ptr<State> state = game->NewInitialState();
+  auto* dune = dynamic_cast<DuneImperiumState*>(state.get());
+  SPIEL_CHECK_TRUE(dune != nullptr);
+  for (int step = 0;
+       step < 200 && !state->IsTerminal() &&
+       dune->phase() != GamePhase::kAgentTurns;
+       ++step) {
+    if (state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    } else {
+      const auto leg = state->LegalActions();
+      if (leg.empty()) break;
+      state->ApplyAction(leg.front());
+    }
+  }
+  while (state->IsChanceNode() && !state->IsTerminal()) {
+    state->ApplyAction(state->ChanceOutcomes().front().first);
+  }
+  SPIEL_CHECK_TRUE(!dune->IsTerminal());
+  SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+  const Player hero = dune->CurrentPlayer();
+  SPIEL_CHECK_GE(hero, 0);
+
+  // Non-combat state or disabled config must not be eligible.
+  EndgameSubgameResolveConfig off_cfg;
+  SPIEL_CHECK_FALSE(IsEligibleEndgameCombatSubgame(*state, hero, off_cfg));
+
+  dune->SetPhaseForTesting(GamePhase::kCombat);
+  dune->SetPlayerTroopsInCombatForTesting(hero, 2);
+  dune->SetPlayerTroopsInCombatForTesting((hero + 1) % 4, 2);
+  dune->SetPlayerIntrigueHandForTesting(hero, {0});  // 0 = Ambush (kCombat)
+  const auto leg = state->LegalActions();
+  const Action ambush_act = kActionPlayIntrigueCombatCard0 + 0;
+  SPIEL_CHECK_TRUE(std::find(leg.begin(), leg.end(), ambush_act) != leg.end());
+  SPIEL_CHECK_TRUE(
+      std::find(leg.begin(), leg.end(), kActionCombatPass) != leg.end());
+
+  // Low VP + high threshold -> ineligible.
+  dune->SetPlayerVpForTesting(hero, 1);
+  EndgameSubgameResolveConfig gate_cfg;
+  gate_cfg.enabled = true;
+  gate_cfg.min_round = 9;
+  gate_cfg.min_max_vp = 7;
+  SPIEL_CHECK_FALSE(IsEligibleEndgameCombatSubgame(*state, hero, gate_cfg));
+
+  // Endgame VP >= 7 -> eligible!
+  dune->SetPlayerVpForTesting(hero, 8);
+  SPIEL_CHECK_TRUE(IsEligibleEndgameCombatSubgame(*state, hero, gate_cfg));
+
+  gate_cfg.num_belief_worlds = 4;
+  gate_cfg.max_tree_depth = 6;
+  gate_cfg.max_iterations = 24;
+  gate_cfg.pkl_lambda = 0.5;
+  gate_cfg.min_override_margin = 0.05;
+
+  SubgameLeafTestEvaluator eval(hero, ambush_act);
+  const ActionsAndProbs root_prior = {{kActionCombatPass, 0.8}, {ambush_act, 0.2}};
+  const auto res = ResolveEndgameCombatSubgame(
+      *state, hero, gate_cfg, &eval, /*belief_cfg=*/nullptr, root_prior,
+      /*baseline_action=*/kActionCombatPass, 4242ULL);
+  SPIEL_CHECK_TRUE(res.solved);
+  SPIEL_CHECK_TRUE(res.overrode);
+  SPIEL_CHECK_EQ(res.chosen_action, ambush_act);
+  double p_sum = 0.0;
+  for (const auto& ap : res.resolved_policy) {
+    SPIEL_CHECK_TRUE(std::isfinite(ap.second) && ap.second > 0.0);
+    p_sum += ap.second;
+  }
+  SPIEL_CHECK_FLOAT_NEAR(p_sum, 1.0, 1e-6);
+
+  // Tight safety gate blocks override when threshold exceeds value gain.
+  gate_cfg.min_override_margin = 2.0;
+  const auto res_safe = ResolveEndgameCombatSubgame(
+      *state, hero, gate_cfg, &eval, /*belief_cfg=*/nullptr, root_prior,
+      /*baseline_action=*/kActionCombatPass, 4242ULL);
+  SPIEL_CHECK_TRUE(res_safe.solved);
+  SPIEL_CHECK_FALSE(res_safe.overrode);
+  SPIEL_CHECK_EQ(res_safe.chosen_action, kActionCombatPass);
+}
+
 }  // namespace
 }  // namespace dune_imperium
 }  // namespace open_spiel
@@ -4921,6 +5403,10 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "transposition") {
     RootCandidateTranspositionDeduplicationTest(game);
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "gumbel-prior") {
+    GumbelPriorPenaltyAndStage1GateTest(game);
     return 0;
   }
   NativeLegacyDelegationTest(game);
@@ -4971,5 +5457,11 @@ int main(int argc, char** argv) {
   FttCheckpointSessionAndEvaluatorTest(game);
   std::cout << "[RUNNING] RootCandidateTranspositionDeduplicationTest" << std::endl;
   RootCandidateTranspositionDeduplicationTest(game);
+  std::cout << "[RUNNING] GumbelPriorPenaltyAndStage1GateTest" << std::endl;
+  GumbelPriorPenaltyAndStage1GateTest(game);
+  std::cout << "[RUNNING] LearnedOpponentBeliefSirDeterminizationTest" << std::endl;
+  LearnedOpponentBeliefSirDeterminizationTest(game);
+  std::cout << "[RUNNING] NarrowEndgameSafeSubgameResolverTest" << std::endl;
+  NarrowEndgameSafeSubgameResolverTest(game);
   std::cout << "[ALL TESTS PASSED]" << std::endl;
 }

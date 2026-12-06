@@ -379,6 +379,20 @@ inline CompoundSearchDecisionResult AdaptiveRolloutSearchDecision(
       win_speed_tiebreak_eps, ceiling_aware_margin, cancel_flag);
 }
 
+inline double ComputePriorPenaltyForCandidate(
+    double p0, double pc,
+    double prior_log_ratio_weight,
+    double gumbel_q_scale) {
+  const double log_ratio = std::log(std::max(p0, 1e-6) / std::max(pc, 1e-6));
+  if (gumbel_q_scale > 0.0) {
+    // AlphaDefect / Gumbel-KL score: argmax_a [log pi(a) + gumbel_q_scale * Q(a)]
+    // Equivalent Q-advantage penalty vs raw action 0 (no artificial 4.0 clamp).
+    return std::max(0.0, log_ratio) / gumbel_q_scale;
+  }
+  if (prior_log_ratio_weight <= 0.0) return 0.0;
+  return prior_log_ratio_weight * std::clamp(log_ratio, 0.0, 4.0);
+}
+
 struct SHCandidateSetup {
   std::vector<Action> ordered_candidates;
   std::vector<double> candidate_priors;
@@ -403,7 +417,8 @@ inline SHCandidateSetup BuildSHCandidateSetup(
     const MacroSpaceConfig& macro_cfg,
     double prior_log_ratio_weight,
     double stage1_high_conf_prior_skip,
-    BatchedNNEvaluator* rollout_eval = nullptr) {
+    BatchedNNEvaluator* rollout_eval = nullptr,
+    double gumbel_q_scale = 0.0) {
   SHCandidateSetup setup;
   setup.eff_stage1_high_conf_prior_skip = stage1_high_conf_prior_skip;
 
@@ -433,9 +448,10 @@ inline SHCandidateSetup BuildSHCandidateSetup(
   const size_t K = ordered_candidates.size();
   std::vector<double> prior_penalty(K, 0.0);
   for (size_t c_idx = 1; c_idx < K; ++c_idx) {
-    if (prior_log_ratio_weight > 0.0 && !candidate_priors.empty()) {
-      double log_ratio = std::log((candidate_priors[0] + 1e-6) / (candidate_priors[c_idx] + 1e-6));
-      prior_penalty[c_idx] = prior_log_ratio_weight * std::clamp(log_ratio, 0.0, 4.0);
+    if (!candidate_priors.empty() && c_idx < candidate_priors.size()) {
+      prior_penalty[c_idx] = ComputePriorPenaltyForCandidate(
+          candidate_priors[0], candidate_priors[c_idx],
+          prior_log_ratio_weight, gumbel_q_scale);
     }
   }
 
@@ -648,7 +664,8 @@ inline PonderChunkResult RunSHPonderChunk(
         prior_eval, fixed_top_k, all_buy_candidates, rescue_optional_abilities,
         kInvalidAction, macro_cfg, prior_log_ratio_weight,
         stage1_high_conf_prior_skip,
-        evaluators.empty() ? prior_eval : evaluators.front().get());
+        evaluators.empty() ? prior_eval : evaluators.front().get(),
+        sh_s2_cfg.gumbel_q_scale);
     if (setup.ordered_candidates.size() <= 1) {
       pstate.s1_finished = true;
       pstate.early_stopped = true;
@@ -731,10 +748,14 @@ inline PonderChunkResult RunSHPonderChunk(
       }
       std::vector<size_t> candidate_indices(K);
       std::iota(candidate_indices.begin(), candidate_indices.end(), 0);
+      const int s1_eval_scale =
+          std::max<int>(1, static_cast<int>(evaluators.size()));
       const int s1_inflight = caller_small_cap
           ? max_inflight_worlds
           : (full_clock_stage2
-                 ? std::min(128, std::max(max_inflight_worlds, 256 / static_cast<int>(K)))
+                 ? std::min(128 * s1_eval_scale,
+                            std::max(max_inflight_worlds,
+                                     (256 * s1_eval_scale) / static_cast<int>(K)))
                  : max_inflight_worlds);
       run_wave_with_progress(candidate_indices, wave_worlds, pstate.s1_seed_offset,
                              s1_inflight, eff_ply2_s1, sims_added);
@@ -894,7 +915,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
       prior_eval, fixed_top_k, all_buy_candidates, rescue_optional_abilities,
       forced_include_action, macro_cfg, prior_log_ratio_weight,
       stage1_high_conf_prior_skip,
-      evaluators.empty() ? prior_eval : evaluators.front().get());
+      evaluators.empty() ? prior_eval : evaluators.front().get(),
+      sh_s2_cfg.gumbel_q_scale);
   std::vector<Action>& ordered_candidates = setup.ordered_candidates;
   std::vector<double>& candidate_priors = setup.candidate_priors;
   std::vector<Action>& graft_actions = setup.graft_actions;

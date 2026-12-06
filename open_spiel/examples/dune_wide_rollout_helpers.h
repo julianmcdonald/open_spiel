@@ -561,20 +561,8 @@ inline int RunClockedPairedRolloutStage(
 
     std::unique_ptr<State> base_world_state = nullptr;
     if (dune && resample_from_infostate) {
-      std::mt19937_64 wrng(wseed);
-      auto rng_func = [&wrng]() {
-        return std::generate_canonical<double, 53>(wrng);
-      };
-      base_world_state = dune->ResampleFromInfostate(search_player, rng_func);
-      if (base_world_state && belief_cfg != nullptr && belief_cfg->enabled) {
-        auto* sampled_dune = dynamic_cast<DuneImperiumState*>(base_world_state.get());
-        if (sampled_dune != nullptr &&
-            !sampled_dune->SteamIntrigueSimulationForSearch() &&
-            sampled_dune->GetPendingHundroSetupPlayer() < 0 &&
-            sampled_dune->GetHundroPlayerForTesting() < 0) {
-          ApplyOpponentIntrigueBeliefReweighting(*sampled_dune, search_player, *belief_cfg, wseed);
-        }
-      }
+      base_world_state = SampleBeliefGuidedWorld(
+          *dune, search_player, belief_cfg, wseed);
     }
     if (!base_world_state) {
       base_world_state = state.Clone();
@@ -793,20 +781,8 @@ inline void RunUnboundedPairedRolloutTasks(
           State* s_ptr = prebuilt_ptr;
           if (s_ptr == nullptr) {
             if (dune != nullptr) {
-              std::mt19937_64 wrng(wseed);
-              auto rng_func = [&wrng]() {
-                return std::generate_canonical<double, 53>(wrng);
-              };
-              sim_state = dune->ResampleFromInfostate(search_player, rng_func);
-              if (sim_state && belief_cfg != nullptr && belief_cfg->enabled) {
-                auto* sampled_dune = dynamic_cast<DuneImperiumState*>(sim_state.get());
-                if (sampled_dune != nullptr &&
-                    !sampled_dune->SteamIntrigueSimulationForSearch() &&
-                    sampled_dune->GetPendingHundroSetupPlayer() < 0 &&
-                    sampled_dune->GetHundroPlayerForTesting() < 0) {
-                  ApplyOpponentIntrigueBeliefReweighting(*sampled_dune, search_player, *belief_cfg, wseed);
-                }
-              }
+              sim_state = SampleBeliefGuidedWorld(
+                  *dune, search_player, belief_cfg, wseed);
             }
             if (!sim_state) {
               sim_state = root_state_ptr->Clone();
@@ -934,10 +910,14 @@ inline int RunSHStage1ClockedWaves(
   std::iota(candidate_indices.begin(), candidate_indices.end(), 0);
   const bool caller_small_cap =
       (max_inflight_worlds > 0 && max_inflight_worlds < 64);
+  const int s1_eval_scale =
+      std::max<int>(1, static_cast<int>(evaluators.size()));
   const int s1_inflight = caller_small_cap
       ? max_inflight_worlds
       : (full_clock_stage2
-             ? std::min(128, std::max(max_inflight_worlds, 256 / static_cast<int>(K)))
+             ? std::min(128 * s1_eval_scale,
+                        std::max(max_inflight_worlds,
+                                 (256 * s1_eval_scale) / static_cast<int>(K)))
              : max_inflight_worlds);
 
   int s1_waves_completed = 0;

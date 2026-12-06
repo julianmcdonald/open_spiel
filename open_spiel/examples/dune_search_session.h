@@ -303,7 +303,7 @@ struct DuneSearchSessionConfig {
   double win_speed_tiebreak_eps = 0.0;
   double kl_policy_tau = 0.0;
   double reserve_ms = 10000.0;
-  double prior_log_ratio_weight = 0.02;
+  double prior_log_ratio_weight = 0.0;
   double stage1_high_conf_prior_skip = 0.95;
 
   bool enable_macro_space_candidates = false;
@@ -316,6 +316,16 @@ struct DuneSearchSessionConfig {
   double intrigue_belief_age_combat_slope = 0.25;
   double intrigue_belief_age_endgame_slope = 0.30;
   double intrigue_belief_close_pass_combat_penalty = -1.20;
+  bool enable_learned_opponent_belief = false;
+  int learned_belief_sir_candidates = 8;
+  double learned_belief_temperature = 1.0;
+  bool enable_endgame_subgame_resolve = false;
+  int endgame_subgame_min_round = 7;
+  int endgame_subgame_min_vp = 7;
+  int endgame_subgame_worlds = 8;
+  int endgame_subgame_iterations = 64;
+  double endgame_subgame_pkl_lambda = 1.0;
+  double endgame_subgame_min_margin = 0.05;
   bool rescue_optional_abilities = false;
   bool enable_fp8_trunk = false;
   bool enable_fast_greedy = false;
@@ -327,6 +337,7 @@ struct DuneSearchSessionConfig {
   double min_override_t_stat = 1.00;
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
+  double gumbel_q_scale = 0.0;
   std::string rollout_checkpoint = "";
 
   static DuneSearchSessionConfig Superhuman() {
@@ -358,7 +369,7 @@ class DuneAdaptiveRolloutSession {
       uint64_t seed = 20261014ULL,
       bool use_successive_halving = true,
       bool fixed_top5_candidates = true,
-      int max_inflight_worlds = 128,
+      int max_inflight_worlds = 192,
       int num_evaluators = 1,
       int top5_min_budget = 576,
       bool all_buy_candidates = true,
@@ -437,6 +448,8 @@ class DuneAdaptiveRolloutSession {
   void set_stage1_futility_stop_margin(double val) { stage1_futility_stop_margin_ = val; }
   int stage1_futility_min_worlds() const { return stage1_futility_min_worlds_; }
   void set_stage1_futility_min_worlds(int val) { stage1_futility_min_worlds_ = std::max(2, val); }
+  double gumbel_q_scale() const { return gumbel_q_scale_; }
+  void set_gumbel_q_scale(double val) { gumbel_q_scale_ = std::max(0.0, val); }
   bool search_v2() const { return search_v2_; }
   void set_search_v2(bool val) {
     search_v2_ = val;
@@ -502,6 +515,28 @@ class DuneAdaptiveRolloutSession {
   bool rescue_optional_abilities() const { return rescue_optional_abilities_; }
   void set_rescue_optional_abilities(bool val) { rescue_optional_abilities_ = val; }
 
+  bool enable_learned_opponent_belief() const { return enable_learned_opponent_belief_; }
+  void set_enable_learned_opponent_belief(bool val) { enable_learned_opponent_belief_ = val; }
+  int learned_belief_sir_candidates() const { return learned_belief_sir_candidates_; }
+  void set_learned_belief_sir_candidates(int val) { learned_belief_sir_candidates_ = std::max(1, val); }
+  double learned_belief_temperature() const { return learned_belief_temperature_; }
+  void set_learned_belief_temperature(double val) { learned_belief_temperature_ = std::max(0.05, val); }
+
+  bool enable_endgame_subgame_resolve() const { return enable_endgame_subgame_resolve_; }
+  void set_enable_endgame_subgame_resolve(bool val) { enable_endgame_subgame_resolve_ = val; }
+  int endgame_subgame_min_round() const { return endgame_subgame_min_round_; }
+  void set_endgame_subgame_min_round(int val) { endgame_subgame_min_round_ = std::max(1, val); }
+  int endgame_subgame_min_vp() const { return endgame_subgame_min_vp_; }
+  void set_endgame_subgame_min_vp(int val) { endgame_subgame_min_vp_ = std::max(1, val); }
+  int endgame_subgame_worlds() const { return endgame_subgame_worlds_; }
+  void set_endgame_subgame_worlds(int val) { endgame_subgame_worlds_ = std::max(1, val); }
+  int endgame_subgame_iterations() const { return endgame_subgame_iterations_; }
+  void set_endgame_subgame_iterations(int val) { endgame_subgame_iterations_ = std::max(1, val); }
+  double endgame_subgame_pkl_lambda() const { return endgame_subgame_pkl_lambda_; }
+  void set_endgame_subgame_pkl_lambda(double val) { endgame_subgame_pkl_lambda_ = std::max(1e-3, val); }
+  double endgame_subgame_min_margin() const { return endgame_subgame_min_margin_; }
+  void set_endgame_subgame_min_margin(double val) { endgame_subgame_min_margin_ = val; }
+
   const std::vector<std::shared_ptr<BatchedNNEvaluator>>& ActiveRolloutEvaluators() const;
 
  private:
@@ -524,7 +559,7 @@ class DuneAdaptiveRolloutSession {
   uint64_t seed_;
   bool use_successive_halving_ = true;
   bool fixed_top5_candidates_ = true;
-  int max_inflight_worlds_ = 128;
+  int max_inflight_worlds_ = 192;
   int num_evaluators_ = 1;
   int top5_min_budget_ = 576;
   bool all_buy_candidates_ = true;
@@ -535,7 +570,7 @@ class DuneAdaptiveRolloutSession {
   bool ceiling_aware_margin_ = true;
   bool unbiased_stage2_gate_ = false;
   double kl_policy_tau_ = 0.0;
-  double prior_log_ratio_weight_ = 0.02;
+  double prior_log_ratio_weight_ = 0.0;
   double stage1_high_conf_prior_skip_ = 0.95;
   bool use_event_keyed_crn_ = true;
   bool enable_fp8_trunk_ = false;
@@ -548,6 +583,7 @@ class DuneAdaptiveRolloutSession {
   double min_override_t_stat_ = 1.00;
   double stage1_futility_stop_margin_ = -1e9;
   int stage1_futility_min_worlds_ = 12;
+  double gumbel_q_scale_ = 0.0;
   bool search_v2_ = false;
   bool search_v2_round_priors_initialized_ = false;
   dune_imperium::SearchV2TuningConfig search_v2_tuning_{};
@@ -572,6 +608,16 @@ class DuneAdaptiveRolloutSession {
   double intrigue_belief_age_combat_slope_ = 0.25;
   double intrigue_belief_age_endgame_slope_ = 0.30;
   double intrigue_belief_close_pass_combat_penalty_ = -1.20;
+  bool enable_learned_opponent_belief_ = false;
+  int learned_belief_sir_candidates_ = 8;
+  double learned_belief_temperature_ = 1.0;
+  bool enable_endgame_subgame_resolve_ = false;
+  int endgame_subgame_min_round_ = 7;
+  int endgame_subgame_min_vp_ = 7;
+  int endgame_subgame_worlds_ = 8;
+  int endgame_subgame_iterations_ = 64;
+  double endgame_subgame_pkl_lambda_ = 1.0;
+  double endgame_subgame_min_margin_ = 0.05;
   bool rescue_optional_abilities_ = false;
 
   struct CachedJointFollowupStep {

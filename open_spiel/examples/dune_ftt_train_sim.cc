@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -16,6 +17,7 @@
 #include "open_spiel/examples/dune_specimen_conversion.h"
 #include "open_spiel/games/dune_imperium/dune_imperium.h"
 #include "open_spiel/games/dune_imperium/dune_imperium_content.h"
+#include "open_spiel/games/dune_imperium/dune_imperium_content_generated.h"
 #include "open_spiel/spiel_utils.h"
 
 namespace open_spiel {
@@ -237,9 +239,17 @@ EvalResult EvaluateMlpState(
   return res;
 }
 
+struct HarvestedSnapshotEntry {
+  uint64_t episode_id = 0;
+  size_t index_in_ep = 0;
+  FttRestartSnapshot snapshot;
+};
+
 struct WorkerRolloutOutput {
   std::vector<FttEpisodeSeatTrajectory> trajectories;
+  std::vector<HarvestedSnapshotEntry> harvested_snapshots;
   int games_completed = 0;
+  int restart_games_completed = 0;
   uint64_t total_learner_steps = 0;
   uint64_t total_env_steps = 0;
   double sum_ending_round = 0.0;
@@ -261,6 +271,7 @@ void RunSingleFttEpisode(
     const std::vector<std::shared_ptr<open_spiel::IGameEvaluator>>& pool_mlp_evals,
     const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval,
     const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval,
+    const FttRestartPool* restart_pool,
     WorkerRolloutOutput* out,
     TrainRolloutScratch* scratch) {
   const bool use_ftt_pool = (cfg.pool_type == "ftt");
@@ -318,14 +329,137 @@ void RunSingleFttEpisode(
     }
   }
 
+  bool do_synergy_explore = false;
+  int synergy_seat = -1;
+  FttSynergyFamily synergy_family = FttSynergyFamily::kNone;
+  int synergy_forced_count = 0;
+  constexpr int kMaxSynergyForced = 4;
+  std::mt19937_64 synergy_rng;
+  if (cfg.synergy_exploration_prob > 0.0 && cfg.mode != "distill" &&
+      !cfg.deterministic_eval) {
+    synergy_rng = dune_seed::MakeRng64(dune_seed::DeriveSeed(
+        cfg.master_seed, dune_seed::kDomainTrain, episode_id, 0x53594E45ULL));
+    std::uniform_real_distribution<double> u_syn(0.0, 1.0);
+    if (u_syn(synergy_rng) < cfg.synergy_exploration_prob) {
+      std::vector<int> learner_seats;
+      for (int p = 0; p < 4; ++p) {
+        if (seats.is_learner_seat[p]) learner_seats.push_back(p);
+      }
+      if (!learner_seats.empty()) {
+        std::uniform_int_distribution<size_t> s_dist(0,
+                                                     learner_seats.size() - 1);
+        synergy_seat = learner_seats[s_dist(synergy_rng)];
+        std::uniform_int_distribution<int> f_dist(1, 3);
+        synergy_family = static_cast<FttSynergyFamily>(f_dist(synergy_rng));
+        do_synergy_explore = true;
+      }
+    }
+  }
+
   std::array<std::vector<FttTransition>, 4> seat_steps;
   std::array<bool, 4> learner_slot_started = {false, false, false, false};
   std::array<bool, 4> pool_slot_started = {false, false, false, false};
 
-  std::unique_ptr<State> state = game.NewInitialState();
+  const bool restarts_enabled =
+      (restart_pool != nullptr && cfg.restart_game_fraction > 0.0 &&
+       teacher_eval == nullptr && teacher_ftt_eval == nullptr);
+  const bool can_restart = restarts_enabled && (restart_pool->Size() > 0);
+  std::mt19937_64 restart_rng;
+  if (restarts_enabled) {
+    restart_rng = dune_seed::MakeRng64(dune_seed::DeriveSeed(
+        cfg.master_seed, dune_seed::kDomainTrain, episode_id, 0x52535452ULL));
+  }
+  const FttRestartSnapshot* restart_snap = nullptr;
+  if (can_restart) {
+    std::uniform_real_distribution<double> u_dist(0.0, 1.0);
+    if (u_dist(restart_rng) < cfg.restart_game_fraction) {
+      restart_snap = restart_pool->SampleWeighted(restart_rng);
+    }
+  }
+
+  std::unique_ptr<State> state = (restart_snap != nullptr)
+                                     ? restart_snap->state->Clone()
+                                     : game.NewInitialState();
   const auto* dune_state =
       dynamic_cast<const di::DuneImperiumState*>(state.get());
   SPIEL_CHECK_TRUE(dune_state != nullptr);
+
+  if (restart_snap != nullptr) {
+    out->restart_games_completed += 1;
+    const dune_semantic::CandidateActionData empty_cands;
+    const std::vector<int64_t> empty_fidx;
+    for (int p = 0; p < 4; ++p) {
+      const auto& prefix = restart_snap->seat_prefix[p];
+      if (seats.is_learner_seat[p]) {
+        if (!prefix.empty()) {
+          const int64_t p_slot_id =
+              static_cast<int64_t>(worker_id) * 4 + static_cast<int64_t>(p);
+          for (size_t idx = 0; idx < prefix.size(); ++idx) {
+            const bool reset_slot = (idx == 0);
+            const FttEvalResult warm_res =
+                cfg.deterministic_eval
+                    ? learner_eval->EvaluateStepSync(
+                          p_slot_id, prefix[idx], empty_cands, empty_fidx,
+                          reset_slot, /*advance_pos=*/true)
+                    : learner_eval->EvaluateStep(
+                          p_slot_id, prefix[idx], empty_cands, empty_fidx,
+                          reset_slot, /*advance_pos=*/true);
+            SPIEL_CHECK_TRUE(warm_res.ok);
+          }
+          learner_slot_started[p] = true;
+        }
+        for (const FttStepInput& prefix_step : prefix) {
+          FttTransition tr;
+          tr.step = prefix_step;
+          tr.episode_id = static_cast<int64_t>(episode_id);
+          tr.round_number = restart_snap->round_number;
+          tr.player = p;
+          tr.done = false;
+          tr.is_learner = true;
+          tr.is_context_prefix = true;
+          tr.reward = 0.0f;
+          seat_steps[p].push_back(std::move(tr));
+        }
+      } else if (use_ftt_pool &&
+                 seats.opponent_pool_indices[p] < pool_ftt_evals.size() &&
+                 pool_ftt_evals[seats.opponent_pool_indices[p]] != nullptr) {
+        if (!prefix.empty()) {
+          const auto& opp_eval = pool_ftt_evals[seats.opponent_pool_indices[p]];
+          const int p_slot = seat_to_pool_slot[p];
+          SPIEL_CHECK_GE(p_slot, 0);
+          SPIEL_CHECK_LT(p_slot, pool_k);
+          const int64_t pool_slot_id =
+              static_cast<int64_t>(worker_id) * static_cast<int64_t>(pool_k) +
+              static_cast<int64_t>(p_slot);
+          for (size_t idx = 0; idx < prefix.size(); ++idx) {
+            const bool reset_slot = (idx == 0);
+            const FttEvalResult warm_res =
+                cfg.deterministic_eval
+                    ? opp_eval->EvaluateStepSync(
+                          pool_slot_id, prefix[idx], empty_cands, empty_fidx,
+                          reset_slot, /*advance_pos=*/true)
+                    : opp_eval->EvaluateStep(
+                          pool_slot_id, prefix[idx], empty_cands, empty_fidx,
+                          reset_slot, /*advance_pos=*/true);
+            SPIEL_CHECK_TRUE(warm_res.ok);
+          }
+          pool_slot_started[p] = true;
+        }
+      }
+    }
+  }
+
+  const bool all_learner =
+      seats.is_learner_seat[0] && seats.is_learner_seat[1] &&
+      seats.is_learner_seat[2] && seats.is_learner_seat[3];
+  const bool harvest_snapshots =
+      restarts_enabled && (restart_snap == nullptr) && all_learner;
+  const int max_prefix = std::max(
+      0, static_cast<int>(learner_eval->Config().temporal_window) - 1);
+  std::array<std::deque<FttStepInput>, 4> recent_steps;
+  constexpr size_t kMaxSnapshotsPerGame = 2;
+  std::vector<FttRestartSnapshot> ep_harvested;
+  size_t eligible_seen = 0;
 
   const bool is_distill = (cfg.mode == "distill");
   const bool need_priv = cfg.extract_privileged_overlay;
@@ -523,6 +657,26 @@ void RunSingleFttEpisode(
           }
         }
       }
+      if (is_learner && !is_distill && do_synergy_explore &&
+          !step_is_off_policy && current_player == synergy_seat &&
+          synergy_forced_count < kMaxSynergyForced &&
+          dune_state->GetCurrentRound() <= 6 && legal_actions.size() >= 2) {
+        const auto syn_cands = BuildFttSynergyExplorationCandidates(
+            *dune_state, current_player, legal_actions, synergy_family);
+        if (!syn_cands.empty()) {
+          std::uniform_int_distribution<size_t> syn_pick(
+              0, syn_cands.size() - 1);
+          const Action forced_act = syn_cands[syn_pick(synergy_rng)];
+          for (size_t k = 0; k < legal_actions.size(); ++k) {
+            if (legal_actions[k] == forced_act) {
+              chosen_idx = k;
+              step_is_off_policy = true;
+              ++synergy_forced_count;
+              break;
+            }
+          }
+        }
+      }
       step_v_pub = eval_res.value;
     }
 
@@ -531,6 +685,45 @@ void RunSingleFttEpisode(
         static_cast<float>(std::log(std::max(1e-12, probs[chosen_idx])));
 
     if (is_learner) {
+      if (harvest_snapshots) {
+        const int cur_round = dune_state->GetCurrentRound();
+        const auto cur_phase = dune_state->phase();
+        if (cur_round >= cfg.restart_min_round &&
+            cur_round <= cfg.restart_max_round &&
+            legal_actions.size() >= 2 &&
+            cur_phase != di::GamePhase::kLeaderDraft &&
+            cur_phase != di::GamePhase::kLeaderOfferChance) {
+          auto make_snapshot = [&]() -> FttRestartSnapshot {
+            FttRestartSnapshot snap;
+            snap.state = state->Clone();
+            for (int q = 0; q < 4; ++q) {
+              snap.seat_prefix[q].assign(recent_steps[q].begin(),
+                                         recent_steps[q].end());
+            }
+            snap.weight = ComputeFttRestartUncertaintyWeight(step_v_pub);
+            snap.round_number = cur_round;
+            return snap;
+          };
+          if (ep_harvested.size() < kMaxSnapshotsPerGame) {
+            ep_harvested.push_back(make_snapshot());
+          } else {
+            std::uniform_int_distribution<size_t> r_dist(0, eligible_seen);
+            const size_t j = r_dist(restart_rng);
+            if (j < kMaxSnapshotsPerGame) {
+              ep_harvested[j] = make_snapshot();
+            }
+          }
+          ++eligible_seen;
+        }
+        if (max_prefix > 0) {
+          recent_steps[current_player].push_back(scratch->step_input);
+          if (static_cast<int>(recent_steps[current_player].size()) >
+              max_prefix) {
+            recent_steps[current_player].pop_front();
+          }
+        }
+      }
+
       FttTransition tr;
       tr.step = scratch->step_input;
       if (need_priv) {
@@ -597,6 +790,11 @@ void RunSingleFttEpisode(
     ++out->total_env_steps;
   }
 
+  for (size_t hi = 0; hi < ep_harvested.size(); ++hi) {
+    out->harvested_snapshots.push_back(
+        {episode_id, hi, std::move(ep_harvested[hi])});
+  }
+
   const std::vector<double> raw_returns = state->Returns();
   const std::vector<double> terminal_returns = ComputeTerminalReturnsLocal(
       *state, cfg.terminal_reward_mode, cfg.round7_speed_bonus,
@@ -623,13 +821,18 @@ void RunSingleFttEpisode(
   out->sum_ending_round += static_cast<double>(ending_round);
 
   for (int p = 0; p < game.NumPlayers() && p < 4; ++p) {
-    if (!seats.is_learner_seat[p] || seat_steps[p].empty()) {
+    if (!seats.is_learner_seat[p] || seat_steps[p].empty() ||
+        seat_steps[p].back().is_context_prefix) {
       continue;
     }
     seat_steps[p].back().reward += static_cast<float>(terminal_returns[p]);
     seat_steps[p].back().done = true;
+    size_t active_steps = 0;
     for (auto& tr : seat_steps[p]) {
-      tr.reward = std::clamp(tr.reward / effective_scale, -1.0f, 1.0f);
+      if (!tr.is_context_prefix) {
+        tr.reward = std::clamp(tr.reward / effective_scale, -1.0f, 1.0f);
+        ++active_steps;
+      }
     }
 
     int better_count = 0;
@@ -651,6 +854,9 @@ void RunSingleFttEpisode(
     int vp_at_start_of_last_round = final_vp[p];
     for (size_t idx = seat_steps[p].size(); idx > 0; --idx) {
       auto& tr = seat_steps[p][idx - 1];
+      if (tr.is_context_prefix) {
+        break;
+      }
       if (tr.round_number < last_seen_round) {
         next_r_vp = vp_at_start_of_last_round;
         last_seen_round = tr.round_number;
@@ -676,7 +882,7 @@ void RunSingleFttEpisode(
     traj.placement = placement;
     traj.ending_round = ending_round;
 
-    out->total_learner_steps += traj.steps.size();
+    out->total_learner_steps += active_steps;
     out->sum_episode_return += static_cast<double>(traj.terminal_return);
     out->count_episode_returns += 1;
     out->trajectories.push_back(std::move(traj));
@@ -713,6 +919,136 @@ std::vector<Action> BuildFttPurchaseExplorationCandidates(
     }
   }
   if (candidates.size() < 2) return {};
+  return candidates;
+}
+
+bool IsFttSynergyFamilyCard(int card_id, FttSynergyFamily family) {
+  namespace di = ::open_spiel::dune_imperium;
+  switch (family) {
+    case FttSynergyFamily::kGraft:
+      switch (card_id) {
+        case di::kCardInterstellarConspiracy:
+        case di::kCardPlannedCoupling:
+        case di::kCardReplacementEyes:
+        case di::kCardBeneTleilaxResearcher:
+        case di::kCardDissectingKit:
+        case di::kCardBeguilingPheromones:
+        case di::kCardChairdog:
+        case di::kCardFaceDancer:
+        case di::kCardFaceDancerInitiate:
+        case di::kCardGhola:
+        case di::kCardGuildImpersonator:
+        case di::kCardSligFarmer:
+        case di::kCardStitchedHorror:
+        case di::kCardTleilaxuInfiltrator:
+        case di::kCardTwistedMentat:
+        case di::kCardUnnaturalReflexes:
+        case di::kCardUsurp:
+          return true;
+        default:
+          return false;
+      }
+    case FttSynergyFamily::kTleilaxu:
+      if (card_id >= di::kCardDissectingKit && card_id <= di::kCardUsurp) {
+        return true;
+      }
+      switch (card_id) {
+        case di::kCardBeneTleilaxLab:
+        case di::kCardBeneTleilaxResearcher:
+        case di::kCardOrganMerchants:
+        case di::kCardTleilaxuMaster:
+        case di::kCardTleilaxuSurgeon:
+        case di::kCardKeysToPower:
+        case di::kCardExperimentation:
+          return true;
+        default:
+          return false;
+      }
+    case FttSynergyFamily::kTrash:
+      switch (card_id) {
+        case di::kCardGeneManipulation:
+        case di::kCardGuildAdministrator:
+        case di::kCardBeneGesseritSister:
+        case di::kCardFirmGrip:
+        case di::kCardReverendMotherMohiam:
+        case di::kCardSietchReverendMother:
+        case di::kCardShiftingAllegiances:
+        case di::kCardMissionariaProtectiva:
+        case di::kCardTestOfHumanity:
+        case di::kCardBeneTleilaxLab:
+        case di::kCardDissectingKit:
+        case di::kCardBlankSlate:
+        case di::kCardOrganMerchants:
+        case di::kCardStitchedHorror:
+        case di::kCardSubjectX137:
+        case di::kCardFaceDancer:
+        case di::kCardFaceDancerInitiate:
+        case di::kCardGuildImpersonator:
+        case di::kCardTleilaxuMaster:
+          return true;
+        default:
+          return false;
+      }
+    case FttSynergyFamily::kNone:
+    default:
+      return false;
+  }
+}
+
+std::vector<Action> BuildFttSynergyExplorationCandidates(
+    const dune_imperium::DuneImperiumState& state,
+    Player player,
+    const std::vector<Action>& legal_actions,
+    FttSynergyFamily family) {
+  namespace di = ::open_spiel::dune_imperium;
+  std::vector<Action> candidates;
+  if (family == FttSynergyFamily::kNone || player < 0 || player >= 4) {
+    return candidates;
+  }
+  auto is_starter_card = [](int cid) {
+    return cid == di::kCardDagger || cid == di::kCardDiplomacy ||
+           cid == di::kCardExperimentation || cid == di::kCardReconnaissance ||
+           cid == di::kCardConvincingArgument || cid == di::kCardSeekAllies;
+  };
+  for (Action a : legal_actions) {
+    if (a >= di::kActionBuyImperiumRow0 &&
+        a < di::kActionBuyImperiumRow0 + 8) {
+      const int slot = static_cast<int>(a - di::kActionBuyImperiumRow0);
+      const int cid = state.GetImperiumRowCardForTesting(slot);
+      if (IsFttSynergyFamilyCard(cid, family)) {
+        candidates.push_back(a);
+      }
+    } else if (a >= di::kActionBuyHelenaReserve0 &&
+               a < di::kActionBuyHelenaReserve0 + 8) {
+      const size_t slot = static_cast<size_t>(a - di::kActionBuyHelenaReserve0);
+      const auto& hcards = state.GetHelenaReservedCards(player);
+      if (slot < hcards.size() && IsFttSynergyFamilyCard(hcards[slot], family)) {
+        candidates.push_back(a);
+      }
+    } else if (a >= di::kActionTleilaxuAcquire0 &&
+               a < di::kActionTleilaxuAcquireSkip) {
+      const int slot = static_cast<int>(a - di::kActionTleilaxuAcquire0);
+      const int cid = state.GetTleilaxuRowCardForTesting(slot);
+      if (family == FttSynergyFamily::kTleilaxu ||
+          IsFttSynergyFamilyCard(cid, family)) {
+        candidates.push_back(a);
+      }
+    } else if (family == FttSynergyFamily::kTrash) {
+      if (a >= di::kActionTrashHandCard0 &&
+          a < di::kActionTrashHandCard0 + di::kTrashActionCardSpan) {
+        const int cid = static_cast<int>(a - di::kActionTrashHandCard0);
+        if (is_starter_card(cid)) {
+          candidates.push_back(a);
+        }
+      } else if (a >= di::kActionTrashDiscardCard0 &&
+                 a < di::kActionTrashDiscardCard0 + di::kTrashActionCardSpan) {
+        const int cid = static_cast<int>(a - di::kActionTrashDiscardCard0);
+        if (is_starter_card(cid)) {
+          candidates.push_back(a);
+        }
+      }
+    }
+  }
   return candidates;
 }
 
@@ -799,7 +1135,8 @@ FttRolloutSummary CollectFttRollouts(
     const std::vector<std::shared_ptr<DuneFttBatchedEvaluator>>& pool_ftt_evals,
     const std::vector<std::shared_ptr<open_spiel::IGameEvaluator>>& pool_mlp_evals,
     const std::shared_ptr<open_spiel::IGameEvaluator>& teacher_eval,
-    const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval) {
+    const std::shared_ptr<DuneFttBatchedEvaluator>& teacher_ftt_eval,
+    FttRestartPool* restart_pool) {
   SPIEL_CHECK_TRUE(learner_eval != nullptr);
   SPIEL_CHECK_FALSE(teacher_eval != nullptr && teacher_ftt_eval != nullptr);
   const int num_games = std::max(0, cfg.rollout_games);
@@ -832,7 +1169,7 @@ FttRolloutSummary CollectFttRollouts(
         const uint64_t ep_id = cfg.start_episode_id + static_cast<uint64_t>(g);
         RunSingleFttEpisode(w, ep_id, game, cfg, learner_eval, pool_ftt_evals,
                             pool_mlp_evals, teacher_eval, teacher_ftt_eval,
-                            &w_out, &scratch);
+                            restart_pool, &w_out, &scratch);
       }
     });
   }
@@ -849,8 +1186,10 @@ FttRolloutSummary CollectFttRollouts(
   double sum_ret = 0.0;
   uint64_t count_ret = 0;
 
+  std::vector<HarvestedSnapshotEntry> merged_harvested;
   for (auto& w_out : worker_outputs) {
     summary.games_completed += w_out.games_completed;
+    summary.restart_games_completed += w_out.restart_games_completed;
     summary.total_learner_steps += w_out.total_learner_steps;
     summary.total_env_steps += w_out.total_env_steps;
     summary.shaping_penalties_applied += w_out.shaping_penalties_applied;
@@ -863,6 +1202,27 @@ FttRolloutSummary CollectFttRollouts(
     for (auto& traj : w_out.trajectories) {
       summary.trajectories.push_back(std::move(traj));
     }
+    for (auto& h : w_out.harvested_snapshots) {
+      merged_harvested.push_back(std::move(h));
+    }
+  }
+
+  if (restart_pool != nullptr && !merged_harvested.empty()) {
+    std::sort(merged_harvested.begin(), merged_harvested.end(),
+              [](const HarvestedSnapshotEntry& a,
+                 const HarvestedSnapshotEntry& b) {
+                if (a.episode_id != b.episode_id) {
+                  return a.episode_id < b.episode_id;
+                }
+                return a.index_in_ep < b.index_in_ep;
+              });
+    std::vector<FttRestartSnapshot> batch;
+    batch.reserve(merged_harvested.size());
+    for (auto& entry : merged_harvested) {
+      batch.push_back(std::move(entry.snapshot));
+    }
+    summary.restart_snapshots_harvested = static_cast<int>(batch.size());
+    restart_pool->AddBatch(std::move(batch));
   }
 
   std::sort(summary.trajectories.begin(), summary.trajectories.end(),

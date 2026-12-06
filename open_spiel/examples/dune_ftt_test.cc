@@ -27,11 +27,13 @@
 #include "open_spiel/examples/dune_ftt_fields.h"
 #include "open_spiel/examples/dune_ftt_network.h"
 #include "open_spiel/examples/dune_ftt_optimizer.h"
+#include "open_spiel/examples/dune_ftt_search_evaluator.h"
 #include "open_spiel/examples/dune_ftt_train_sim.h"
 #include "open_spiel/examples/dune_ftt_train_update.h"
 #include "open_spiel/examples/dune_network_helpers.h"
 #include "open_spiel/games/dune_imperium/dune_imperium.h"
 #include "open_spiel/games/dune_imperium/dune_imperium_content.h"
+#include "open_spiel/games/dune_imperium/dune_imperium_content_generated.h"
 #include "open_spiel/spiel.h"
 #include "open_spiel/spiel_utils.h"
 #include "open_spiel/utils/json.h"
@@ -4783,6 +4785,894 @@ void TestLosslessBf16EvalKernelsParity() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 16. Track A: Uncertainty-Weighted Restarts & Context Prefix Tests
+// ---------------------------------------------------------------------------
+void TestRestartUncertaintyWeightAndPool() {
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  FTT_CHECK(std::abs(ComputeFttRestartUncertaintyWeight(0.0f) - 1.1) < 1e-9);
+  FTT_CHECK(std::abs(ComputeFttRestartUncertaintyWeight(1.0f) - 0.1) < 1e-9);
+  FTT_CHECK(std::abs(ComputeFttRestartUncertaintyWeight(-1.0f) - 0.1) < 1e-9);
+  FTT_CHECK(std::abs(ComputeFttRestartUncertaintyWeight(0.5f) - 0.85) < 1e-9);
+
+  FttRestartPool pool(3);
+  FTT_CHECK(pool.Capacity() == 3);
+  FTT_CHECK(pool.Size() == 0);
+  std::mt19937_64 rng(42);
+  FTT_CHECK(pool.SampleWeighted(rng) == nullptr);
+
+  auto make_snap = [&](int round_num, double weight) {
+    FttRestartSnapshot snap;
+    snap.state = game->NewInitialState();
+    snap.round_number = round_num;
+    snap.weight = weight;
+    return snap;
+  };
+
+  std::vector<FttRestartSnapshot> batch1;
+  batch1.push_back(make_snap(1, 0.5));
+  batch1.push_back(make_snap(2, 0.5));
+  pool.AddBatch(std::move(batch1));
+  FTT_CHECK(pool.Size() == 2);
+
+  std::vector<FttRestartSnapshot> batch2;
+  batch2.push_back(make_snap(3, 0.5));
+  batch2.push_back(make_snap(4, 0.5));
+  pool.AddBatch(std::move(batch2));
+  FTT_CHECK(pool.Size() == 3);
+  FTT_CHECK(pool.At(0).round_number == 2);
+  FTT_CHECK(pool.At(1).round_number == 3);
+  FTT_CHECK(pool.At(2).round_number == 4);
+
+  FttRestartPool wpool(2);
+  std::vector<FttRestartSnapshot> wbatch;
+  wbatch.push_back(make_snap(5, ComputeFttRestartUncertaintyWeight(0.0f)));
+  wbatch.push_back(make_snap(6, ComputeFttRestartUncertaintyWeight(1.0f)));
+  wpool.AddBatch(std::move(wbatch));
+  int count_r5 = 0;
+  for (int i = 0; i < 2000; ++i) {
+    const FttRestartSnapshot* picked = wpool.SampleWeighted(rng);
+    FTT_CHECK(picked != nullptr);
+    if (picked->round_number == 5) {
+      ++count_r5;
+    }
+  }
+  FTT_CHECK_MSG(count_r5 > 1500, "count_r5=" + std::to_string(count_r5));
+
+  wpool.Clear();
+  FTT_CHECK(wpool.Size() == 0);
+  FTT_CHECK(wpool.SampleWeighted(rng) == nullptr);
+
+  FttRestartPool zero_pool(0);
+  std::vector<FttRestartSnapshot> zbatch;
+  zbatch.push_back(make_snap(1, 1.0));
+  zero_pool.AddBatch(std::move(zbatch));
+  FTT_CHECK(zero_pool.Size() == 0);
+}
+
+void TestContextPrefixMaskingAndTemporalDependence() {
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  std::vector<CollectedStepSample> raw_samples =
+      CollectRandomDecisionSamples(*game, 48, 9801);
+  std::vector<CollectedStepSample> samples;
+  for (auto& s : raw_samples) {
+    if (s.cands.size() >= 2) {
+      samples.push_back(std::move(s));
+      if (samples.size() == 7) break;
+    }
+  }
+  FTT_CHECK(samples.size() == 7);
+
+  auto build_traj = [&](float prefix_perturb) {
+    FttEpisodeSeatTrajectory traj;
+    traj.episode_id = 50;
+    traj.seat = 0;
+    traj.terminal_return = 1.0f;
+    traj.placement = 1;
+    traj.ending_round = 5;
+    traj.steps.resize(7);
+    for (int k = 0; k < 7; ++k) {
+      FttTransition& tr = traj.steps[k];
+      tr.step = samples[k].step;
+      tr.episode_id = traj.episode_id;
+      tr.round_number = 5;
+      tr.player = 0;
+      tr.is_learner = true;
+      if (k < 3) {
+        tr.is_context_prefix = true;
+        tr.done = false;
+        tr.reward = 0.0f;
+        tr.v_pub = 0.0f;
+        tr.step.player_scalars[0][0] += prefix_perturb;
+        tr.step.global_scalars[0] += prefix_perturb;
+      } else {
+        tr.is_context_prefix = false;
+        tr.priv = samples[k].priv;
+        tr.cands = samples[k].cands;
+        tr.field_indices = samples[k].field_indices;
+        tr.chosen_cand_idx = 0;
+        tr.chosen_action = tr.cands.actions[0];
+        tr.behavior_log_prob = -1.0f;
+        tr.v_pub = 0.1f;
+        tr.done = (k == 6);
+        tr.reward = (k == 6) ? 1.0f : 0.0f;
+        tr.decision_role = k % 7;
+        tr.future_targets = {0.1f, 0.5f, 0.2f, 0.0f, 1.0f};
+      }
+    }
+    return std::vector<FttEpisodeSeatTrajectory>{std::move(traj)};
+  };
+
+  torch::manual_seed(9802);
+  FttConfig cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  cfg.future_readout_dim = kFttFutureReadoutDim;
+
+  auto actor1 = std::make_shared<DuneFttActorImpl>(cfg);
+  auto ema1 = std::make_shared<DuneFttActorImpl>(cfg);
+  auto critic1 = std::make_shared<DuneFttPrivilegedCriticImpl>(cfg);
+  ema1->CopyParametersFrom(*actor1);
+
+  auto actor2 = std::make_shared<DuneFttActorImpl>(cfg);
+  auto ema2 = std::make_shared<DuneFttActorImpl>(cfg);
+  auto critic2 = std::make_shared<DuneFttPrivilegedCriticImpl>(cfg);
+  actor2->CopyParametersFrom(*actor1);
+  ema2->CopyParametersFrom(*ema1);
+  {
+    torch::NoGradGuard ng;
+    auto sp = critic1->named_parameters(true);
+    for (auto& item : critic2->named_parameters(true)) {
+      item.value().copy_(*sp.find(item.key()));
+    }
+    auto sb = critic1->named_buffers(true);
+    for (auto& item : critic2->named_buffers(true)) {
+      item.value().copy_(*sb.find(item.key()));
+    }
+  }
+
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = true;
+  opt_cfg.muon_lr = 1e-3;
+  opt_cfg.adam_lr = 1e-3;
+  DuneMuonAdamW opt1(actor1, critic1, opt_cfg);
+  DuneMuonAdamW opt2(actor2, critic2, opt_cfg);
+
+  FttUpdateConfig ucfg;
+  ucfg.mode = "vrpo";
+  ucfg.use_privileged_critic = true;
+  ucfg.seq_chunk_len = 2;
+  ucfg.microbatch_seqs = 1;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.trim_padded_chunks = true;
+  ucfg.future_readout_coef = 0.1;
+  ucfg.global_update = 1;
+  ucfg.seed = 777;
+
+  const auto trajs1 = build_traj(0.0f);
+  const auto trajs2 = build_traj(5.0f);
+  const FttUpdateStats st1 = RunFttUpdate(
+      trajs1, ucfg, actor1, ema1, critic1, opt1, torch::kCPU);
+  const FttUpdateStats st2 = RunFttUpdate(
+      trajs2, ucfg, actor2, ema2, critic2, opt2, torch::kCPU);
+
+  FTT_CHECK_MSG(st1.valid_steps == 4,
+                "valid_steps=" + std::to_string(st1.valid_steps));
+  FTT_CHECK_MSG(st2.valid_steps == 4,
+                "valid_steps=" + std::to_string(st2.valid_steps));
+  FTT_CHECK(std::isfinite(st1.loss) && std::isfinite(st1.aux_loss));
+  FTT_CHECK(std::isfinite(st2.loss) && std::isfinite(st2.aux_loss));
+  FTT_CHECK(std::abs(st2.policy_loss - st1.policy_loss) > 1e-6 ||
+            std::abs(st2.loss - st1.loss) > 1e-6);
+}
+
+void TestCollectFttRolloutsWithRestarts() {
+  torch::manual_seed(9901);
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  FttConfig cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  cfg.use_privileged_critic = false;
+  cfg.enable_q_head = false;
+  auto actor = std::make_shared<DuneFttActorImpl>(cfg);
+  actor->to(torch::kCPU);
+  actor->eval();
+  auto eval = std::make_shared<DuneFttBatchedEvaluator>(
+      actor, cfg, torch::kCPU, /*max_slots=*/4, /*max_batch_size=*/4,
+      /*timeout_ms=*/1, /*rollout_amp=*/false, /*allow_tf32=*/false,
+      /*enable_cuda_graphs=*/false);
+
+  FttRestartPool restart_pool(64);
+  FttRolloutConfig rcfg;
+  rcfg.mode = "ppo";
+  rcfg.rollout_games = 4;
+  rcfg.threads = 1;
+  rcfg.master_seed = 9901;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = false;
+  rcfg.restart_game_fraction = 0.5;
+  rcfg.restart_min_round = 1;
+  rcfg.restart_max_round = 8;
+  rcfg.restart_pool_capacity = 64;
+
+  const FttRolloutSummary r1 = CollectFttRollouts(
+      *game, rcfg, eval, {}, {}, nullptr, nullptr, &restart_pool);
+  FTT_CHECK(r1.games_completed == 4);
+  FTT_CHECK(r1.restart_games_completed == 0);
+  FTT_CHECK(r1.restart_snapshots_harvested > 0);
+  FTT_CHECK(restart_pool.Size() > 0);
+
+  rcfg.start_episode_id = r1.next_episode_id;
+  FttRolloutSummary r2 = CollectFttRollouts(
+      *game, rcfg, eval, {}, {}, nullptr, nullptr, &restart_pool);
+  for (int attempt = 0; attempt < 4 && r2.restart_games_completed == 0;
+       ++attempt) {
+    rcfg.start_episode_id = r2.next_episode_id;
+    r2 = CollectFttRollouts(
+        *game, rcfg, eval, {}, {}, nullptr, nullptr, &restart_pool);
+  }
+  FTT_CHECK(r2.games_completed == 4);
+  FTT_CHECK(r2.restart_games_completed > 0);
+
+  bool saw_context_prefix = false;
+  for (const auto& traj : r2.trajectories) {
+    FTT_CHECK(!traj.steps.empty());
+    FTT_CHECK(!traj.steps.back().is_context_prefix);
+    bool seen_active = false;
+    for (const auto& tr : traj.steps) {
+      if (tr.is_context_prefix) {
+        FTT_CHECK(!seen_active);
+        saw_context_prefix = true;
+      } else {
+        seen_active = true;
+      }
+    }
+    FTT_CHECK(seen_active);
+  }
+  FTT_CHECK(saw_context_prefix);
+  eval->Shutdown();
+
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = true;
+  opt_cfg.muon_lr = 1e-3;
+  opt_cfg.adam_lr = 1e-3;
+  DuneMuonAdamW opt(actor, opt_cfg);
+
+  FttUpdateConfig ucfg;
+  ucfg.mode = "ppo";
+  ucfg.use_privileged_critic = false;
+  ucfg.seq_chunk_len = 8;
+  ucfg.microbatch_seqs = 2;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.global_update = 1;
+  const FttUpdateStats st = RunFttUpdate(
+      r2.trajectories, ucfg, actor, /*ema_actor=*/nullptr, /*critic=*/nullptr,
+      opt, torch::kCPU);
+  FTT_CHECK(st.valid_steps > 0);
+  FTT_CHECK(std::isfinite(st.loss));
+}
+
+// ---------------------------------------------------------------------------
+// 19. TestSurgicalDepthGrowth
+// ---------------------------------------------------------------------------
+void TestSurgicalDepthGrowth() {
+  torch::manual_seed(9901);
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  std::vector<CollectedStepSample> raw_samples =
+      CollectRandomDecisionSamples(*game, 48, 9901);
+  std::vector<CollectedStepSample> multi_samples;
+  for (auto& s : raw_samples) {
+    if (s.cands.size() >= 2) {
+      multi_samples.push_back(std::move(s));
+    }
+  }
+  FTT_CHECK(multi_samples.size() >= 10);
+
+  constexpr int64_t kB = 2;
+  constexpr int64_t kT = 5;
+  std::vector<const FttStepInput*> step_ptrs;
+  std::vector<const dune_semantic::CandidateActionData*> cand_ptrs;
+  std::vector<std::vector<int64_t>> fidx_rows;
+  step_ptrs.reserve(kB * kT);
+  cand_ptrs.reserve(kB * kT);
+  fidx_rows.reserve(kB * kT);
+  for (int64_t i = 0; i < kB * kT; ++i) {
+    step_ptrs.push_back(&multi_samples[i].step);
+    cand_ptrs.push_back(&multi_samples[i].cands);
+    fidx_rows.push_back(multi_samples[i].field_indices);
+  }
+  const FttStepBatch seq_batch = PackFttStepBatch(step_ptrs);
+  const FttPackedCandidates seq_pc = PackFttCandidates(cand_ptrs, fidx_rows);
+  const torch::Tensor ep_ids =
+      torch::tensor({{1, 1, 1, 2, 2}, {3, 3, 4, 4, 4}}, torch::kInt64);
+
+  FttConfig src_cfg;
+  src_cfg.d_model = 64;
+  src_cfg.num_layers = 2;
+  src_cfg.num_heads = 2;
+  src_cfg.ffn_mult = 2;
+  src_cfg.entity_embed_dim = 16;
+  src_cfg.temporal_window = 8;
+  src_cfg.max_rope_len = 64;
+  src_cfg.use_privileged_critic = false;
+  src_cfg.enable_q_head = false;
+  src_cfg.future_readout_dim = kFttFutureReadoutDim;
+
+  auto src = std::make_shared<DuneFttActorImpl>(src_cfg);
+  src->to(torch::kCPU);
+  src->eval();
+
+  // Verify source projections are non-zero before expansion.
+  for (int64_t l = 0; l < src_cfg.num_layers; ++l) {
+    const auto blk = src->blocks->ptr<FttBlockImpl>(l);
+    FTT_CHECK(blk->temporal_attn->o_proj->weight.norm().item<float>() > 0.0f);
+    FTT_CHECK(blk->field_attn->o_proj->weight.norm().item<float>() > 0.0f);
+    FTT_CHECK(blk->ffn->w_down->weight.norm().item<float>() > 0.0f);
+  }
+
+  auto dst4 = ExpandFttActorDepth(*src, /*target_num_layers=*/4, torch::kCPU);
+  auto dst3 = ExpandFttActorDepth(*src, /*target_num_layers=*/3, torch::kCPU);
+  dst4->eval();
+  dst3->eval();
+
+  FTT_CHECK(dst4->cfg_.num_layers == 4);
+  FTT_CHECK(dst4->blocks->size() == 4);
+  FTT_CHECK(dst3->cfg_.num_layers == 3);
+  FTT_CHECK(dst3->blocks->size() == 3);
+
+  auto check_zero_residual_out = [](const std::shared_ptr<FttBlockImpl>& blk) {
+    FTT_CHECK(blk->temporal_attn->o_proj->weight.abs().max().item<float>() ==
+              0.0f);
+    FTT_CHECK(blk->field_attn->o_proj->weight.abs().max().item<float>() ==
+              0.0f);
+    FTT_CHECK(blk->ffn->w_down->weight.abs().max().item<float>() == 0.0f);
+  };
+  // 2 -> 4 inserts after block 0 (index 1) and after block 1 (index 3).
+  check_zero_residual_out(dst4->blocks->ptr<FttBlockImpl>(1));
+  check_zero_residual_out(dst4->blocks->ptr<FttBlockImpl>(3));
+  // 2 -> 3 Bresenham ((s+1)*1)/2 - (s*1)/2 gives [0, 1] -> inserted at index 2.
+  check_zero_residual_out(dst3->blocks->ptr<FttBlockImpl>(2));
+  FTT_CHECK(dst4->blocks->ptr<FttBlockImpl>(0)->ffn->w_down->weight.norm().item<float>() > 0.0f);
+  FTT_CHECK(dst4->blocks->ptr<FttBlockImpl>(2)->ffn->w_down->weight.norm().item<float>() > 0.0f);
+
+  // Bit-exact step-0 parity in ForwardSequence for both 2 -> 4 and 2 -> 3.
+  FttActorSequenceOutput src_seq;
+  FttActorSequenceOutput dst4_seq;
+  FttActorSequenceOutput dst3_seq;
+  {
+    torch::NoGradGuard no_grad;
+    src_seq = src->ForwardSequence(kB, kT, seq_batch, seq_pc, ep_ids);
+    dst4_seq = dst4->ForwardSequence(kB, kT, seq_batch, seq_pc, ep_ids);
+    dst3_seq = dst3->ForwardSequence(kB, kT, seq_batch, seq_pc, ep_ids);
+  }
+  FTT_CHECK((dst4_seq.cand_logits - src_seq.cand_logits)
+                .abs()
+                .max()
+                .item<float>() < 1e-6f);
+  FTT_CHECK((dst4_seq.v_pub - src_seq.v_pub).abs().max().item<float>() < 1e-6f);
+  FTT_CHECK((dst4_seq.future_readout - src_seq.future_readout)
+                .abs()
+                .max()
+                .item<float>() < 1e-6f);
+  FTT_CHECK((dst3_seq.cand_logits - src_seq.cand_logits)
+                .abs()
+                .max()
+                .item<float>() < 1e-6f);
+  FTT_CHECK((dst3_seq.v_pub - src_seq.v_pub).abs().max().item<float>() < 1e-6f);
+  FTT_CHECK((dst3_seq.future_readout - src_seq.future_readout)
+                .abs()
+                .max()
+                .item<float>() < 1e-6f);
+
+  // Bit-exact step-0 parity in ForwardStep across 4 sequential KV-cache steps.
+  FttKvCache cache_src;
+  FttKvCache cache_dst4;
+  cache_src.Allocate(/*batch_slots=*/1, src->cfg_, torch::kCPU, torch::kFloat32);
+  cache_dst4.Allocate(/*batch_slots=*/1, dst4->cfg_, torch::kCPU, torch::kFloat32);
+  cache_src.ResetSlots({0});
+  cache_dst4.ResetSlots({0});
+  const torch::Tensor slot0 = torch::tensor({0}, torch::kInt64);
+  {
+    torch::NoGradGuard no_grad;
+    for (int t = 0; t < 4; ++t) {
+      const std::vector<const FttStepInput*> s1 = {&multi_samples[t].step};
+      const std::vector<const dune_semantic::CandidateActionData*> c1 = {
+          &multi_samples[t].cands};
+      const std::vector<std::vector<int64_t>> f1 = {
+          multi_samples[t].field_indices};
+      const FttStepBatch sb = PackFttStepBatch(s1);
+      const FttPackedCandidates pc = PackFttCandidates(c1, f1);
+      const FttActorStepOutput out_src =
+          src->ForwardStep(sb, pc, cache_src, slot0, /*advance_pos=*/true);
+      const FttActorStepOutput out_dst4 =
+          dst4->ForwardStep(sb, pc, cache_dst4, slot0, /*advance_pos=*/true);
+      FTT_CHECK((out_dst4.cand_logits - out_src.cand_logits)
+                    .abs()
+                    .max()
+                    .item<float>() < 1e-6f);
+      FTT_CHECK((out_dst4.v_pub - out_src.v_pub).abs().max().item<float>() <
+                1e-6f);
+    }
+  }
+
+  // SaveFttCheckpoint -> LoadFttCheckpoint round-trip for expanded 4-layer model.
+  auto dst4_ema = ExpandFttActorDepth(*src, /*target_num_layers=*/4, torch::kCPU);
+  const std::string ckpt_base = "/tmp/dune_ftt_depth_growth_test_ckpt";
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+  SaveFttCheckpoint(ckpt_base, dst4, dst4_ema, nullptr, dst4->cfg_);
+
+  std::shared_ptr<DuneFttActorImpl> loaded;
+  std::shared_ptr<DuneFttActorImpl> loaded_ema;
+  FttConfig loaded_cfg;
+  LoadFttCheckpoint(ckpt_base, &loaded, &loaded_ema, nullptr, &loaded_cfg,
+                    torch::kCPU);
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+
+  FTT_CHECK(loaded != nullptr && loaded_ema != nullptr);
+  FTT_CHECK(loaded_cfg.num_layers == 4);
+  FTT_CHECK(loaded->blocks->size() == 4);
+  loaded->eval();
+  {
+    torch::NoGradGuard no_grad;
+    const FttActorSequenceOutput load_seq =
+        loaded->ForwardSequence(kB, kT, seq_batch, seq_pc, ep_ids);
+    FTT_CHECK((load_seq.cand_logits - dst4_seq.cand_logits)
+                  .abs()
+                  .max()
+                  .item<float>() < 1e-6f);
+    FTT_CHECK((load_seq.v_pub - dst4_seq.v_pub).abs().max().item<float>() <
+              1e-6f);
+    FTT_CHECK((load_seq.future_readout - dst4_seq.future_readout)
+                  .abs()
+                  .max()
+                  .item<float>() < 1e-6f);
+  }
+
+  // Gradient flow & 2-step AdamW wake-up on both inserted blocks (1 and 3).
+  dst4->train();
+  struct SavedPreWeights {
+    torch::Tensor q;
+    torch::Tensor k;
+    torch::Tensor v;
+    torch::Tensor gate;
+    torch::Tensor up;
+  };
+  std::vector<SavedPreWeights> pre_weights;
+  for (int64_t idx : {1, 3}) {
+    const auto blk = dst4->blocks->ptr<FttBlockImpl>(idx);
+    pre_weights.push_back({
+        blk->temporal_attn->q_proj->weight.detach().clone(),
+        blk->temporal_attn->k_proj->weight.detach().clone(),
+        blk->temporal_attn->v_proj->weight.detach().clone(),
+        blk->ffn->w_gate->weight.detach().clone(),
+        blk->ffn->w_up->weight.detach().clone(),
+    });
+  }
+
+  torch::optim::AdamW adamw(dst4->parameters(),
+                            torch::optim::AdamWOptions(1e-2));
+  const torch::Tensor target_logits =
+      torch::sin(torch::arange(seq_pc.action_id.size(0), torch::kFloat32) *
+                     0.7f +
+                 0.3f);
+  const torch::Tensor target_v =
+      torch::cos(torch::arange(kB * kT, torch::kFloat32) * 0.5f)
+          .view({kB, kT}) *
+      0.5f;
+  const torch::Tensor target_aux =
+      torch::sin(torch::arange(kB * kT * kFttFutureReadoutDim, torch::kFloat32) *
+                     0.4f)
+          .view({kB, kT, kFttFutureReadoutDim}) *
+      0.5f;
+
+  for (int step = 0; step < 2; ++step) {
+    adamw.zero_grad();
+    const FttActorSequenceOutput out =
+        dst4->ForwardSequence(kB, kT, seq_batch, seq_pc, ep_ids);
+    torch::Tensor loss = torch::mse_loss(out.cand_logits, target_logits) +
+                         torch::mse_loss(out.v_pub, target_v) +
+                         torch::mse_loss(out.future_readout, target_aux);
+    loss.backward();
+    adamw.step();
+
+    if (step == 0) {
+      for (int64_t idx : {1, 3}) {
+        const auto blk = dst4->blocks->ptr<FttBlockImpl>(idx);
+        FTT_CHECK(blk->temporal_attn->o_proj->weight.norm().item<float>() >
+                  0.0f);
+        FTT_CHECK(blk->field_attn->o_proj->weight.norm().item<float>() > 0.0f);
+        FTT_CHECK(blk->ffn->w_down->weight.norm().item<float>() > 0.0f);
+      }
+    }
+  }
+
+  const std::array<int64_t, 2> inserted_indices = {1, 3};
+  for (size_t i = 0; i < inserted_indices.size(); ++i) {
+    const auto blk = dst4->blocks->ptr<FttBlockImpl>(inserted_indices[i]);
+    const auto& pre = pre_weights[i];
+    FTT_CHECK((blk->temporal_attn->q_proj->weight.detach() - pre.q)
+                  .abs()
+                  .max()
+                  .item<float>() > 0.0f);
+    FTT_CHECK((blk->temporal_attn->k_proj->weight.detach() - pre.k)
+                  .abs()
+                  .max()
+                  .item<float>() > 0.0f);
+    FTT_CHECK((blk->temporal_attn->v_proj->weight.detach() - pre.v)
+                  .abs()
+                  .max()
+                  .item<float>() > 0.0f);
+    FTT_CHECK((blk->ffn->w_gate->weight.detach() - pre.gate)
+                  .abs()
+                  .max()
+                  .item<float>() > 0.0f);
+    FTT_CHECK((blk->ffn->w_up->weight.detach() - pre.up)
+                  .abs()
+                  .max()
+                  .item<float>() > 0.0f);
+  }
+  for (const auto& item : dst4->named_parameters(/*recurse=*/true)) {
+    FTT_CHECK_MSG(torch::isfinite(item.value()).all().item<bool>(), item.key());
+  }
+}
+
+void TestOpponentBeliefAuxHead() {
+  torch::manual_seed(9701);
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  FTT_CHECK(game != nullptr);
+
+  // 1. Collect a CPU rollout with extract_privileged_overlay=true even without a critic,
+  // verifying fractional normalization (0.125f / 0.10f) is extracted.
+  FttConfig sim_cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  sim_cfg.use_privileged_critic = false;
+  sim_cfg.enable_q_head = false;
+  sim_cfg.opponent_belief_dim = 0;
+
+  auto sim_actor = std::make_shared<DuneFttActorImpl>(sim_cfg);
+  sim_actor->to(torch::kCPU);
+  sim_actor->eval();
+  auto sim_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      sim_actor, sim_cfg, torch::kCPU, /*max_slots=*/4,
+      /*max_batch_size=*/4, /*timeout_ms=*/1, /*rollout_amp=*/false,
+      /*allow_tf32=*/false, /*enable_cuda_graphs=*/false);
+
+  FttRolloutConfig rcfg;
+  rcfg.mode = "ppo";
+  rcfg.rollout_games = 1;
+  rcfg.threads = 1;
+  rcfg.master_seed = 9701;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = true;
+
+  const FttRolloutSummary rollout =
+      CollectFttRollouts(*game, rcfg, sim_eval, {}, {});
+  sim_eval->Shutdown();
+  FTT_CHECK(rollout.games_completed == 1);
+  FTT_CHECK(rollout.trajectories.size() == 4);
+
+  bool saw_subhalf_card_bag = false;
+  for (const auto& traj : rollout.trajectories) {
+    for (const auto& tr : traj.steps) {
+      for (int opp = 0; opp < 3; ++opp) {
+        for (int c = 0; c < kFttNumCardIds; ++c) {
+          const float v = tr.priv.opp_private_card_bags[opp][0][c];
+          if (v > 1e-4f && v < 0.5f) {
+            saw_subhalf_card_bag = true;
+          }
+        }
+      }
+    }
+  }
+  FTT_CHECK_MSG(saw_subhalf_card_bag,
+                "Expected normalized fractional card frequencies in priv overlay");
+
+  // 2. ConvertFttActorToOpponentBelief parity & parameter ordering check.
+  std::vector<CollectedStepSample> samples =
+      CollectRandomDecisionSamples(*game, 16, 9702);
+  std::vector<CollectedStepSample> multi_samples;
+  for (auto& s : samples) {
+    if (s.cands.size() >= 2) {
+      multi_samples.push_back(std::move(s));
+    }
+  }
+  FTT_CHECK(multi_samples.size() >= 6);
+
+  std::vector<const FttStepInput*> step_ptrs;
+  std::vector<const dune_semantic::CandidateActionData*> cand_ptrs;
+  std::vector<std::vector<int64_t>> fidx_rows;
+  for (int i = 0; i < 6; ++i) {
+    step_ptrs.push_back(&multi_samples[i].step);
+    cand_ptrs.push_back(&multi_samples[i].cands);
+    fidx_rows.push_back(multi_samples[i].field_indices);
+  }
+  const FttStepBatch batch = PackFttStepBatch(step_ptrs);
+  const FttPackedCandidates pc = PackFttCandidates(cand_ptrs, fidx_rows);
+  const torch::Tensor ep_ids =
+      torch::tensor({{1, 1, 1}, {2, 2, 2}}, torch::kInt64);
+
+  FttConfig src_cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  src_cfg.use_privileged_critic = false;
+  src_cfg.enable_q_head = false;
+  src_cfg.future_readout_dim = kFttFutureReadoutDim;
+  src_cfg.opponent_belief_dim = 0;
+
+  auto src = std::make_shared<DuneFttActorImpl>(src_cfg);
+  src->to(torch::kCPU);
+  src->eval();
+  FTT_CHECK(!src->HasOpponentBeliefHead());
+
+  auto dst = ConvertFttActorToOpponentBelief(*src, kFttOpponentBeliefDim,
+                                             torch::kCPU);
+  dst->eval();
+  FTT_CHECK(dst->HasOpponentBeliefHead());
+  FTT_CHECK(static_cast<bool>(dst->opponent_belief_out));
+  {
+    const auto src_params = src->named_parameters(/*recurse=*/true);
+    const auto dst_params = dst->named_parameters(/*recurse=*/true);
+    FTT_CHECK(dst_params.size() == src_params.size() + 2);
+    for (size_t i = 0; i < src_params.size(); ++i) {
+      FTT_CHECK(dst_params[i].key() == src_params[i].key());
+    }
+    FTT_CHECK(dst_params[src_params.size()].key() ==
+              "opponent_belief_out.weight");
+    FTT_CHECK(dst_params[src_params.size() + 1].key() ==
+              "opponent_belief_out.bias");
+  }
+
+  FttActorSequenceOutput src_out;
+  FttActorSequenceOutput dst_out;
+  {
+    torch::NoGradGuard no_grad;
+    src_out = src->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+    dst_out = dst->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+  }
+  FTT_CHECK(!src_out.opponent_belief_logits.defined());
+  VerifyTensorShapeAndFinite(dst_out.opponent_belief_logits,
+                             {2, 3, 3, kFttOpponentBeliefDim}, torch::kFloat32);
+  FTT_CHECK((dst_out.cand_logits - src_out.cand_logits)
+                .abs()
+                .max()
+                .item<float>() < 1e-6f);
+  FTT_CHECK((dst_out.v_pub - src_out.v_pub).abs().max().item<float>() < 1e-6f);
+
+  // 3. Depth growth preserves opponent_belief_out and checkpoint round-trip works.
+  auto grown = ExpandFttActorDepth(*dst, /*target_num_layers=*/4, torch::kCPU);
+  grown->eval();
+  FTT_CHECK(grown->HasOpponentBeliefHead());
+  {
+    torch::NoGradGuard no_grad;
+    const auto grown_out =
+        grown->ForwardSequence(/*B=*/2, /*T=*/3, batch, pc, ep_ids);
+    FTT_CHECK(
+        (grown_out.opponent_belief_logits - dst_out.opponent_belief_logits)
+            .abs()
+            .max()
+            .item<float>() < 1e-6f);
+  }
+
+  const std::string ckpt_base = "/tmp/dune_ftt_opp_belief_test_ckpt";
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+  SaveFttCheckpoint(ckpt_base, dst, nullptr, nullptr, dst->cfg_);
+  std::shared_ptr<DuneFttActorImpl> loaded;
+  FttConfig loaded_cfg;
+  LoadFttCheckpoint(ckpt_base, &loaded, nullptr, nullptr, &loaded_cfg,
+                    torch::kCPU);
+  std::filesystem::remove(ckpt_base + ".pt");
+  std::filesystem::remove(ckpt_base + ".json");
+  FTT_CHECK(loaded != nullptr && loaded_cfg.opponent_belief_dim == kFttOpponentBeliefDim);
+
+  // 4. Optimizer 0 -> 188 partial load + RunFttUpdate without critic updates opponent_belief_out.
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = true;
+  opt_cfg.muon_lr = 1e-3;
+  opt_cfg.adam_lr = 1e-3;
+  const std::string opt_path = "/tmp/dune_ftt_opp_belief_test_opt.pt";
+  std::filesystem::remove(opt_path);
+  {
+    DuneMuonAdamW src_opt(src, opt_cfg);
+    FttUpdateConfig src_ucfg;
+    src_ucfg.mode = "ppo";
+    src_ucfg.use_privileged_critic = false;
+    src_ucfg.seq_chunk_len = 8;
+    src_ucfg.microbatch_seqs = 2;
+    src_ucfg.grad_accum_steps = 1;
+    src_ucfg.epochs = 1;
+    src_ucfg.train_amp = false;
+    src_ucfg.global_update = 1;
+    (void)RunFttUpdate(rollout.trajectories, src_ucfg, src, nullptr, nullptr,
+                       src_opt, torch::kCPU);
+    src_opt.Save(opt_path);
+  }
+
+  DuneMuonAdamW opt(dst, opt_cfg);
+  opt.Load(opt_path, /*allow_partial_mismatch=*/true);
+  std::filesystem::remove(opt_path);
+
+  const torch::Tensor w_before =
+      dst->opponent_belief_out->weight.detach().clone();
+  FttUpdateConfig ucfg;
+  ucfg.mode = "ppo";
+  ucfg.use_privileged_critic = false;
+  ucfg.seq_chunk_len = 8;
+  ucfg.microbatch_seqs = 2;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.opponent_belief_coef = 0.25;
+  ucfg.global_update = 2;
+
+  const FttUpdateStats st = RunFttUpdate(
+      rollout.trajectories, ucfg, dst, nullptr, nullptr, opt, torch::kCPU);
+  FTT_CHECK(std::isfinite(st.opponent_belief_loss) &&
+            st.opponent_belief_loss > 0.0);
+  FTT_CHECK(
+      (dst->opponent_belief_out->weight.detach() - w_before)
+          .abs()
+          .max()
+          .item<float>() > 0.0f);
+
+  // 5. PredictFttOpponentBeliefsFromHistory returns 564 finite logits.
+  std::unique_ptr<State> probe = game->NewInitialState();
+  for (int step = 0; step < 12 && !probe->IsTerminal(); ++step) {
+    if (probe->IsChanceNode()) {
+      probe->ApplyAction(probe->ChanceOutcomes().front().first);
+    } else {
+      const auto leg = probe->LegalActions();
+      if (leg.empty()) break;
+      probe->ApplyAction(leg.front());
+    }
+  }
+  while (probe->IsChanceNode() && !probe->IsTerminal()) {
+    probe->ApplyAction(probe->ChanceOutcomes().front().first);
+  }
+  if (!probe->IsTerminal() && probe->CurrentPlayer() >= 0) {
+    std::array<float, 3 * kFttOpponentBeliefDim> pred{};
+    dst->eval();
+    const bool ok = PredictFttOpponentBeliefsFromHistory(
+        dst, dst->cfg_, torch::kCPU, torch::kFloat32, *probe,
+        probe->CurrentPlayer(), &pred);
+    FTT_CHECK(ok);
+    for (float x : pred) {
+      FTT_CHECK(std::isfinite(x));
+    }
+  }
+}
+
+void TestSynergyExplorationAndWsdQreSchedules() {
+  namespace di = ::open_spiel::dune_imperium;
+
+  // 1. WSD LR cooldown schedule & linear entropy annealing math.
+  FTT_CHECK(std::abs(DuneMuonAdamW::ComputeWsdLrScale(10, 100, 0, 0, 0.1) - 1.0) <
+            1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeWsdLrScale(50, 100, 50, 90, 0.1) - 1.0) <
+      1e-9);
+  const double mid_lr = DuneMuonAdamW::ComputeWsdLrScale(70, 100, 50, 90, 0.1);
+  FTT_CHECK(std::abs(mid_lr - 0.55) < 1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeWsdLrScale(90, 100, 50, 90, 0.1) - 0.1) <
+      1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeWsdLrScale(110, 100, 50, 90, 0.1) - 0.1) <
+      1e-9);
+
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeLinearAnneal(3, 0.02, -1.0, 1, 5) - 0.02) <
+      1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeLinearAnneal(1, 0.02, 0.0, 1, 5) - 0.02) <
+      1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeLinearAnneal(3, 0.02, 0.0, 1, 5) - 0.01) <
+      1e-9);
+  FTT_CHECK(
+      std::abs(DuneMuonAdamW::ComputeLinearAnneal(6, 0.02, 0.0, 1, 5) - 0.0) <
+      1e-9);
+
+  // 2. SpireZero family membership & candidate builder.
+  FTT_CHECK(IsFttSynergyFamilyCard(di::kCardChairdog, FttSynergyFamily::kGraft));
+  FTT_CHECK(IsFttSynergyFamilyCard(di::kCardUsurp, FttSynergyFamily::kGraft));
+  FTT_CHECK(!IsFttSynergyFamilyCard(di::kCardDagger, FttSynergyFamily::kGraft));
+  FTT_CHECK(
+      IsFttSynergyFamilyCard(di::kCardTleilaxuMaster, FttSynergyFamily::kTleilaxu));
+  FTT_CHECK(
+      IsFttSynergyFamilyCard(di::kCardGeneManipulation, FttSynergyFamily::kTrash));
+
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  std::unique_ptr<State> state = game->NewInitialState();
+  auto* dune = dynamic_cast<di::DuneImperiumState*>(state.get());
+  FTT_CHECK(dune != nullptr);
+  dune->SetImperiumRowForTesting(
+      {di::kCardChairdog, di::kCardTheSpiceMustFlow, di::kCardDagger,
+       di::kCardGeneManipulation, di::kCardDiplomacy});
+  dune->SetTleilaxuRowForTesting({di::kCardSubjectX137, di::kCardGhola});
+
+  const std::vector<Action> legals = {
+      di::kActionBuyImperiumRow0,
+      di::kActionBuyImperiumRow0 + 1,
+      di::kActionBuyImperiumRow0 + 3,
+      di::kActionTleilaxuAcquire0,
+      di::kActionTrashHandCard0 + di::kCardDagger,
+      di::kActionTrashHandCard0 + di::kCardSignetRing,
+      di::kActionEndTurn,
+  };
+  const auto graft_cands = BuildFttSynergyExplorationCandidates(
+      *dune, 0, legals, FttSynergyFamily::kGraft);
+  FTT_CHECK(graft_cands.size() == 1 &&
+            graft_cands[0] == di::kActionBuyImperiumRow0);
+
+  const auto tlx_cands = BuildFttSynergyExplorationCandidates(
+      *dune, 0, legals, FttSynergyFamily::kTleilaxu);
+  FTT_CHECK(tlx_cands.size() == 2 &&
+            tlx_cands[0] == di::kActionBuyImperiumRow0 &&
+            tlx_cands[1] == di::kActionTleilaxuAcquire0);
+
+  const auto trash_cands = BuildFttSynergyExplorationCandidates(
+      *dune, 0, legals, FttSynergyFamily::kTrash);
+  FTT_CHECK(trash_cands.size() == 3 &&
+            trash_cands[0] == di::kActionBuyImperiumRow0 + 3 &&
+            trash_cands[1] == di::kActionTleilaxuAcquire0 &&
+            trash_cands[2] == di::kActionTrashHandCard0 + di::kCardDagger);
+
+  // 3. RunFttUpdate stats propagate WSD lr_scale & effective_entropy_coef.
+  FttConfig cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  cfg.use_privileged_critic = false;
+  cfg.enable_q_head = false;
+  auto actor = std::make_shared<DuneFttActorImpl>(cfg);
+  actor->to(torch::kCPU);
+  actor->eval();
+  auto sim_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      actor, cfg, torch::kCPU, /*max_slots=*/4, /*max_batch_size=*/4,
+      /*timeout_ms=*/1, /*rollout_amp=*/false, /*allow_tf32=*/false,
+      /*enable_cuda_graphs=*/false);
+
+  FttRolloutConfig rcfg;
+  rcfg.mode = "ppo";
+  rcfg.rollout_games = 1;
+  rcfg.threads = 1;
+  rcfg.master_seed = 9703;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = false;
+  const FttRolloutSummary rollout =
+      CollectFttRollouts(*game, rcfg, sim_eval, {}, {});
+  sim_eval->Shutdown();
+
+  DuneMuonAdamW opt(actor, FttOptimConfig{});
+  FttUpdateConfig ucfg;
+  ucfg.mode = "ppo";
+  ucfg.use_privileged_critic = false;
+  ucfg.seq_chunk_len = 8;
+  ucfg.microbatch_seqs = 2;
+  ucfg.grad_accum_steps = 1;
+  ucfg.epochs = 1;
+  ucfg.train_amp = false;
+  ucfg.schedule_t = 100;
+  ucfg.wsd_cooldown_start_update = 1;
+  ucfg.wsd_cooldown_end_update = 5;
+  ucfg.wsd_min_lr_scale = 0.2;
+  ucfg.entropy_coef = 0.02;
+  ucfg.entropy_coef_final = 0.0;
+  ucfg.entropy_anneal_start_update = 1;
+  ucfg.entropy_anneal_end_update = 5;
+  ucfg.global_update = 3;
+
+  const FttUpdateStats st = RunFttUpdate(
+      rollout.trajectories, ucfg, actor, nullptr, nullptr, opt, torch::kCPU);
+  FTT_CHECK(std::abs(st.lr_scale - 0.6) < 1e-6);
+  FTT_CHECK(std::abs(st.effective_entropy_coef - 0.01) < 1e-6);
+}
+
 template <typename Fn>
 bool RunTest(const char* name, Fn fn) {
   try {
@@ -4880,6 +5770,36 @@ int main() {
   if (!open_spiel::dune_ftt::RunTest(
           "TestLosslessBf16EvalKernelsParity",
           open_spiel::dune_ftt::TestLosslessBf16EvalKernelsParity)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestRestartUncertaintyWeightAndPool",
+          open_spiel::dune_ftt::TestRestartUncertaintyWeightAndPool)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestContextPrefixMaskingAndTemporalDependence",
+          open_spiel::dune_ftt::TestContextPrefixMaskingAndTemporalDependence)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestCollectFttRolloutsWithRestarts",
+          open_spiel::dune_ftt::TestCollectFttRolloutsWithRestarts)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestSurgicalDepthGrowth",
+          open_spiel::dune_ftt::TestSurgicalDepthGrowth)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestOpponentBeliefAuxHead",
+          open_spiel::dune_ftt::TestOpponentBeliefAuxHead)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestSynergyExplorationAndWsdQreSchedules",
+          open_spiel::dune_ftt::TestSynergyExplorationAndWsdQreSchedules)) {
     ++failures;
   }
 

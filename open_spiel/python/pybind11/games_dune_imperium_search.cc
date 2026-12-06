@@ -248,7 +248,7 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
            py::arg("seed") = 20261014ULL,
            py::arg("use_successive_halving") = true,
            py::arg("fixed_top5_candidates") = true,
-           py::arg("max_inflight_worlds") = 128,
+           py::arg("max_inflight_worlds") = 192,
            py::arg("num_evaluators") = 1,
            py::arg("top5_min_budget") = 576,
            py::arg("all_buy_candidates") = true,
@@ -436,6 +436,12 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
       .def("set_stage1_futility_min_worlds",
            &open_spiel::DuneAdaptiveRolloutSession::set_stage1_futility_min_worlds,
            py::arg("val"))
+      .def_property("gumbel_q_scale",
+                    &open_spiel::DuneAdaptiveRolloutSession::gumbel_q_scale,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_gumbel_q_scale)
+      .def("set_gumbel_q_scale",
+           &open_spiel::DuneAdaptiveRolloutSession::set_gumbel_q_scale,
+           py::arg("val"))
       .def_property("rollout_checkpoint",
                     &open_spiel::DuneAdaptiveRolloutSession::rollout_checkpoint,
                     &open_spiel::DuneAdaptiveRolloutSession::set_rollout_checkpoint)
@@ -495,6 +501,66 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
                     &open_spiel::DuneAdaptiveRolloutSession::set_rescue_optional_abilities)
       .def("set_rescue_optional_abilities",
            &open_spiel::DuneAdaptiveRolloutSession::set_rescue_optional_abilities,
+           py::arg("val"))
+      .def_property("enable_learned_opponent_belief",
+                    &open_spiel::DuneAdaptiveRolloutSession::enable_learned_opponent_belief,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_enable_learned_opponent_belief)
+      .def("set_enable_learned_opponent_belief",
+           &open_spiel::DuneAdaptiveRolloutSession::set_enable_learned_opponent_belief,
+           py::arg("val"))
+      .def_property("learned_belief_sir_candidates",
+                    &open_spiel::DuneAdaptiveRolloutSession::learned_belief_sir_candidates,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_sir_candidates)
+      .def("set_learned_belief_sir_candidates",
+           &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_sir_candidates,
+           py::arg("val"))
+      .def_property("learned_belief_temperature",
+                    &open_spiel::DuneAdaptiveRolloutSession::learned_belief_temperature,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_temperature)
+      .def("set_learned_belief_temperature",
+           &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_temperature,
+           py::arg("val"))
+      .def_property("enable_endgame_subgame_resolve",
+                    &open_spiel::DuneAdaptiveRolloutSession::enable_endgame_subgame_resolve,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_enable_endgame_subgame_resolve)
+      .def("set_enable_endgame_subgame_resolve",
+           &open_spiel::DuneAdaptiveRolloutSession::set_enable_endgame_subgame_resolve,
+           py::arg("val"))
+      .def_property("endgame_subgame_min_round",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_min_round,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_round)
+      .def("set_endgame_subgame_min_round",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_round,
+           py::arg("val"))
+      .def_property("endgame_subgame_min_vp",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_min_vp,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_vp)
+      .def("set_endgame_subgame_min_vp",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_vp,
+           py::arg("val"))
+      .def_property("endgame_subgame_worlds",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_worlds,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_worlds)
+      .def("set_endgame_subgame_worlds",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_worlds,
+           py::arg("val"))
+      .def_property("endgame_subgame_iterations",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_iterations,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_iterations)
+      .def("set_endgame_subgame_iterations",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_iterations,
+           py::arg("val"))
+      .def_property("endgame_subgame_pkl_lambda",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_pkl_lambda,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_pkl_lambda)
+      .def("set_endgame_subgame_pkl_lambda",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_pkl_lambda,
+           py::arg("val"))
+      .def_property("endgame_subgame_min_margin",
+                    &open_spiel::DuneAdaptiveRolloutSession::endgame_subgame_min_margin,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_margin)
+      .def("set_endgame_subgame_min_margin",
+           &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_margin,
            py::arg("val"))
       .def("get_search_v2_tuning", [](const open_spiel::DuneAdaptiveRolloutSession& self) {
         py::dict d;
