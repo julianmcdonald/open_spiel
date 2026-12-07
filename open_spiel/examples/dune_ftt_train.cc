@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -28,6 +29,7 @@
 
 #include "open_spiel/abseil-cpp/absl/flags/flag.h"
 #include "open_spiel/abseil-cpp/absl/flags/parse.h"
+#include "open_spiel/abseil-cpp/absl/strings/numbers.h"
 #include "open_spiel/abseil-cpp/absl/strings/str_format.h"
 #include "open_spiel/abseil-cpp/absl/strings/str_split.h"
 #include "open_spiel/examples/dune_ftt_evaluator.h"
@@ -173,9 +175,9 @@ ABSL_FLAG(double, ema_decay, 0.999, "EMA decay factor.");
 ABSL_FLAG(double, ema_magnet_kl_coef, 0.0,
           "Forward KL regularization coefficient KL(pi_ema || pi).");
 ABSL_FLAG(bool, purchase_exploration, false,
-          "Enable 10% two-round forced purchase exploration.");
-ABSL_FLAG(double, synergy_exploration_prob, 0.0,
-          "Per-game probability of SpireZero multi-card synergy exploration (0.0 = disabled).");
+          "Enable per-category purchase exploration (Imperium, Tleilaxu, Tech) in Rounds 1..6.");
+ABSL_FLAG(double, purchase_exploration_prob, 0.25,
+          "Per-game probability of single-seat purchase exploration when --purchase_exploration=true.");
 ABSL_FLAG(double, restart_game_fraction, 0.0,
           "Fraction of rollout games restarted from uncertainty-weighted mid/late-game snapshots (0.0 = disabled).");
 ABSL_FLAG(int, restart_min_round, 5,
@@ -224,6 +226,15 @@ ABSL_FLAG(bool, allow_depth_growth, false,
           "When true in init_mode=checkpoint, surgically expand actor (and EMA) "
           "depth from checkpoint num_layers to --num_layers via zero-shock "
           "interleaved identity-initialized blocks and reset optimizer state.");
+ABSL_FLAG(double, new_block_lr, 0.0,
+          "Optional learning rate for newly inserted depth-growth blocks (<=0 disables).");
+ABSL_FLAG(std::string, new_block_indices, "",
+          "Comma-separated 0-based block indices using --new_block_lr.");
+ABSL_FLAG(bool, run_diagnostics_only, false,
+          "Collect 1 rollout batch, print ComputeFttPreUpdateDiagnostics JSON, "
+          "and exit without stepping the optimizer or writing checkpoints.");
+ABSL_FLAG(int, diag_grad_microbatches, 16,
+          "Maximum microbatches for Pass 2 gradient interference diagnostics.");
 ABSL_FLAG(bool, use_cpu, false, "Force CPU execution even when CUDA exists.");
 
 namespace {
@@ -263,7 +274,9 @@ float ComputeRewardLambdaLocal(uint64_t env_steps, int64_t decay_steps) {
 }
 
 std::string ComputeConfigFingerprint(
-    const open_spiel::dune_ftt::FttConfig& cfg) {
+    const open_spiel::dune_ftt::FttConfig& cfg,
+    double new_block_lr,
+    const std::vector<int64_t>& new_block_indices) {
   open_spiel::json::Object obj;
   obj["schema_version"] = cfg.schema_version;
   obj["mode"] = absl::GetFlag(FLAGS_mode);
@@ -318,9 +331,9 @@ std::string ComputeConfigFingerprint(
     obj["opponent_belief_dim"] = cfg.opponent_belief_dim;
     obj["opponent_belief_coef"] = absl::GetFlag(FLAGS_opponent_belief_coef);
   }
-  if (absl::GetFlag(FLAGS_synergy_exploration_prob) > 0.0) {
-    obj["synergy_exploration_prob"] =
-        absl::GetFlag(FLAGS_synergy_exploration_prob);
+  if (absl::GetFlag(FLAGS_purchase_exploration)) {
+    obj["purchase_exploration_prob"] =
+        absl::GetFlag(FLAGS_purchase_exploration_prob);
   }
   if (absl::GetFlag(FLAGS_wsd_cooldown_start_update) > 0 &&
       absl::GetFlag(FLAGS_wsd_cooldown_end_update) >
@@ -339,6 +352,15 @@ std::string ComputeConfigFingerprint(
         absl::GetFlag(FLAGS_entropy_anneal_start_update);
     obj["entropy_anneal_end_update"] =
         absl::GetFlag(FLAGS_entropy_anneal_end_update);
+  }
+  if (new_block_lr > 0.0 && !new_block_indices.empty()) {
+    obj["new_block_lr"] = new_block_lr;
+    open_spiel::json::Array idx_arr;
+    idx_arr.reserve(new_block_indices.size());
+    for (int64_t idx : new_block_indices) {
+      idx_arr.push_back(idx);
+    }
+    obj["new_block_indices"] = std::move(idx_arr);
   }
   return open_spiel::ComputeStringSHA256(
       open_spiel::json::ToString(obj, /*wrap=*/false));
@@ -393,6 +415,8 @@ void SaveFttTrainingBundle(
     int64_t ema_updates_absorbed,
     const std::string& config_fingerprint,
     const open_spiel::dune_ftt::FttConfig& cfg,
+    double new_block_lr,
+    const std::vector<int64_t>& new_block_indices,
     const std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl>& actor,
     const std::shared_ptr<open_spiel::dune_ftt::DuneFttActorImpl>& ema_actor,
     const std::shared_ptr<open_spiel::dune_ftt::DuneFttPrivilegedCriticImpl>& critic,
@@ -444,6 +468,15 @@ void SaveFttTrainingBundle(
   }
   if (cfg.future_readout_dim > 0) {
     extra_meta["future_readout_coef"] = absl::GetFlag(FLAGS_future_readout_coef);
+  }
+  if (new_block_lr > 0.0 && !new_block_indices.empty()) {
+    extra_meta["new_block_lr"] = new_block_lr;
+    open_spiel::json::Array idx_arr;
+    idx_arr.reserve(new_block_indices.size());
+    for (int64_t idx : new_block_indices) {
+      idx_arr.push_back(idx);
+    }
+    extra_meta["new_block_indices"] = std::move(idx_arr);
   }
   extra_meta["optimizer_filename"] =
       std::filesystem::path(optim_path).filename().string();
@@ -710,10 +743,11 @@ int main(int argc, char** argv) {
               << opp_belief_dim << ").\n";
     return 1;
   }
-  const double syn_prob = absl::GetFlag(FLAGS_synergy_exploration_prob);
-  if (syn_prob < 0.0 || syn_prob > 1.0) {
-    std::cerr << "Fatal: --synergy_exploration_prob must be in [0, 1] (got "
-              << syn_prob << ").\n";
+  const double purchase_exp_prob =
+      absl::GetFlag(FLAGS_purchase_exploration_prob);
+  if (purchase_exp_prob < 0.0 || purchase_exp_prob > 1.0) {
+    std::cerr << "Fatal: --purchase_exploration_prob must be in [0, 1] (got "
+              << purchase_exp_prob << ").\n";
     return 1;
   }
   const double wsd_min_lr = absl::GetFlag(FLAGS_wsd_min_lr_scale);
@@ -721,6 +755,57 @@ int main(int argc, char** argv) {
     std::cerr << "Fatal: --wsd_min_lr_scale must be in [0, 1] (got "
               << wsd_min_lr << ").\n";
     return 1;
+  }
+  const double new_block_lr = absl::GetFlag(FLAGS_new_block_lr);
+  if (new_block_lr < 0.0) {
+    std::cerr << "Fatal: --new_block_lr must be >= 0 (got " << new_block_lr
+              << ").\n";
+    return 1;
+  }
+  const int diag_grad_microbatches = absl::GetFlag(FLAGS_diag_grad_microbatches);
+  if (diag_grad_microbatches < 1) {
+    std::cerr << "Fatal: --diag_grad_microbatches must be >= 1 (got "
+              << diag_grad_microbatches << ").\n";
+    return 1;
+  }
+  const int64_t req_num_layers =
+      static_cast<int64_t>(absl::GetFlag(FLAGS_num_layers));
+  if (req_num_layers < 1) {
+    std::cerr << "Fatal: --num_layers must be >= 1 (got " << req_num_layers
+              << ").\n";
+    return 1;
+  }
+  std::vector<int64_t> parsed_new_block_indices;
+  const std::string raw_new_block_indices =
+      absl::GetFlag(FLAGS_new_block_indices);
+  if (!raw_new_block_indices.empty()) {
+    for (absl::string_view sv : absl::StrSplit(raw_new_block_indices, ',')) {
+      while (!sv.empty() &&
+             std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() &&
+             std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+      }
+      int64_t idx = -1;
+      if (sv.empty() || !absl::SimpleAtoi(sv, &idx)) {
+        std::cerr << "Fatal: invalid integer in --new_block_indices='"
+                  << raw_new_block_indices << "'.\n";
+        return 1;
+      }
+      if (idx < 0 || idx >= req_num_layers) {
+        std::cerr << "Fatal: --new_block_indices entry " << idx
+                  << " out of range [0, " << req_num_layers - 1 << "].\n";
+        return 1;
+      }
+      parsed_new_block_indices.push_back(idx);
+    }
+    std::sort(parsed_new_block_indices.begin(), parsed_new_block_indices.end());
+    parsed_new_block_indices.erase(
+        std::unique(parsed_new_block_indices.begin(),
+                    parsed_new_block_indices.end()),
+        parsed_new_block_indices.end());
   }
 
   if (absl::GetFlag(FLAGS_deterministic)) {
@@ -793,8 +878,6 @@ int main(int argc, char** argv) {
     ftt_cfg.logit_cap = static_cast<float>(absl::GetFlag(FLAGS_logit_cap));
     ftt_cfg.use_privileged_critic = absl::GetFlag(FLAGS_use_privileged_critic);
 
-    const int64_t req_num_layers =
-        static_cast<int64_t>(absl::GetFlag(FLAGS_num_layers));
     if (req_num_layers != loaded_cfg.num_layers) {
       if (req_num_layers > loaded_cfg.num_layers &&
           absl::GetFlag(FLAGS_allow_depth_growth)) {
@@ -815,6 +898,17 @@ int main(int argc, char** argv) {
                   << (ema_actor ? " and EMA" : "") << " from "
                   << loaded_cfg.num_layers << " to " << req_num_layers
                   << " layers (zero-shock interleaved identity init).\n";
+        if (new_block_lr > 0.0 && parsed_new_block_indices.empty()) {
+          parsed_new_block_indices =
+              open_spiel::dune_ftt::ComputeExpandedNewBlockIndices(
+                  loaded_cfg.num_layers, req_num_layers);
+          std::cout << "[DepthGrowth] Auto-populated --new_block_indices=";
+          for (size_t i = 0; i < parsed_new_block_indices.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << parsed_new_block_indices[i];
+          }
+          std::cout << " with new_block_lr=" << new_block_lr << ".\n";
+        }
       } else {
         std::cerr << "Fatal: checkpoint num_layers=" << loaded_cfg.num_layers
                   << " does not match requested --num_layers=" << req_num_layers
@@ -967,6 +1061,8 @@ int main(int argc, char** argv) {
   opt_cfg.use_muon = (opt_name == "muon_adamw");
   opt_cfg.adam_lr = absl::GetFlag(FLAGS_adam_lr);
   opt_cfg.muon_lr = absl::GetFlag(FLAGS_muon_lr);
+  opt_cfg.new_block_lr = new_block_lr;
+  opt_cfg.new_block_indices = parsed_new_block_indices;
 
   std::vector<std::shared_ptr<torch::nn::Module>> opt_modules;
   opt_modules.push_back(actor);
@@ -1088,9 +1184,13 @@ int main(int argc, char** argv) {
     }
   }
 
-  const std::string config_fingerprint = ComputeConfigFingerprint(ftt_cfg);
+  const std::string config_fingerprint = ComputeConfigFingerprint(
+      ftt_cfg, new_block_lr, parsed_new_block_indices);
   const std::string run_prefix = absl::GetFlag(FLAGS_run_prefix);
+  const bool run_diagnostics_only = absl::GetFlag(FLAGS_run_diagnostics_only);
   const int target_end_update = absl::GetFlag(FLAGS_target_end_update);
+  const int loop_end_update =
+      run_diagnostics_only ? start_update : target_end_update;
   const int ckpt_interval = absl::GetFlag(FLAGS_checkpoint_interval);
 
   int last_completed_update = start_update - 1;
@@ -1098,7 +1198,7 @@ int main(int argc, char** argv) {
   open_spiel::dune_ftt::FttRestartPool restart_pool(
       static_cast<size_t>(std::max(0, absl::GetFlag(FLAGS_restart_pool_capacity))));
 
-  for (int update = start_update; update <= target_end_update; ++update) {
+  for (int update = start_update; update <= loop_end_update; ++update) {
     if (CheckStopRequested(run_prefix)) {
       std::cout << "[dune_ftt_train] Stop requested before update " << update
                 << ".\n"
@@ -1119,7 +1219,7 @@ int main(int argc, char** argv) {
     rcfg.logit_cap = ftt_cfg.logit_cap;
     rcfg.random_leader_draft = absl::GetFlag(FLAGS_random_leader_draft);
     rcfg.purchase_exploration = absl::GetFlag(FLAGS_purchase_exploration);
-    rcfg.synergy_exploration_prob = syn_prob;
+    rcfg.purchase_exploration_prob = purchase_exp_prob;
     rcfg.deterministic_eval = false;
     rcfg.terminal_reward_mode = absl::GetFlag(FLAGS_terminal_reward_mode);
     rcfg.reward_scale = absl::GetFlag(FLAGS_reward_scale);
@@ -1208,6 +1308,62 @@ int main(int argc, char** argv) {
     ucfg.global_update = update;
     ucfg.seed = master_seed;
 
+    if (run_diagnostics_only) {
+      const auto t_diag0 = std::chrono::steady_clock::now();
+      const open_spiel::dune_ftt::FttPreUpdateDiagnostics diag =
+          open_spiel::dune_ftt::ComputeFttPreUpdateDiagnostics(
+              rollout.trajectories, ucfg, actor, device,
+              diag_grad_microbatches);
+      const auto t_diag1 = std::chrono::steady_clock::now();
+      const double diag_s =
+          std::chrono::duration<double>(t_diag1 - t_diag0).count();
+
+      open_spiel::json::Object diag_obj;
+      diag_obj["global_update"] = static_cast<int64_t>(update);
+      diag_obj["games"] = static_cast<int64_t>(rollout.games_completed);
+      diag_obj["learner_steps"] =
+          static_cast<int64_t>(rollout.total_learner_steps);
+      diag_obj["collect_seconds"] = collect_s;
+      diag_obj["diag_seconds"] = diag_s;
+      diag_obj["onpolicy_nontrivial_steps"] = diag.onpolicy_nontrivial_steps;
+      diag_obj["epoch0_approx_kl"] = diag.epoch0_approx_kl;
+      diag_obj["epoch0_max_abs_log_ratio"] = diag.epoch0_max_abs_log_ratio;
+      diag_obj["entropy_q75_threshold"] = diag.entropy_q75_threshold;
+      diag_obj["pos_adv_steps"] = diag.pos_adv_steps;
+      diag_obj["pos_adv_clip_hi"] = diag.pos_adv_clip_hi;
+      diag_obj["pos_adv_clip_lo"] = diag.pos_adv_clip_lo;
+      diag_obj["neg_adv_steps"] = diag.neg_adv_steps;
+      diag_obj["neg_adv_clip_hi"] = diag.neg_adv_clip_hi;
+      diag_obj["neg_adv_clip_lo"] = diag.neg_adv_clip_lo;
+      diag_obj["q4_pos_adv_steps"] = diag.q4_pos_adv_steps;
+      diag_obj["q4_pos_adv_clip_hi"] = diag.q4_pos_adv_clip_hi;
+      diag_obj["q4_pos_adv_clip_lo"] = diag.q4_pos_adv_clip_lo;
+      diag_obj["q4_neg_adv_steps"] = diag.q4_neg_adv_steps;
+      diag_obj["q4_neg_adv_clip_hi"] = diag.q4_neg_adv_clip_hi;
+      diag_obj["q4_neg_adv_clip_lo"] = diag.q4_neg_adv_clip_lo;
+      diag_obj["grad_microbatches_used"] = diag.grad_microbatches_used;
+      diag_obj["trunk_grad_norm_policy"] = diag.trunk_grad_norm_policy;
+      diag_obj["trunk_grad_norm_value"] = diag.trunk_grad_norm_value;
+      diag_obj["trunk_grad_norm_future"] = diag.trunk_grad_norm_future;
+      diag_obj["trunk_grad_norm_belief"] = diag.trunk_grad_norm_belief;
+      diag_obj["ratio_value_to_policy"] = diag.ratio_value_to_policy;
+      diag_obj["ratio_future_to_policy"] = diag.ratio_future_to_policy;
+      diag_obj["ratio_belief_to_policy"] = diag.ratio_belief_to_policy;
+      diag_obj["cos_value_policy"] = diag.cos_value_policy;
+      diag_obj["cos_future_policy"] = diag.cos_future_policy;
+      diag_obj["cos_belief_policy"] = diag.cos_belief_policy;
+      diag_obj["policy_head_grad_norm"] = diag.policy_head_grad_norm;
+      diag_obj["value_head_grad_norm"] = diag.value_head_grad_norm;
+      diag_obj["policy_head_param_norm"] = diag.policy_head_param_norm;
+      diag_obj["value_head_param_norm"] = diag.value_head_param_norm;
+
+      std::cout << "[PreUpdateDiag] "
+                << open_spiel::json::ToString(diag_obj, /*wrap=*/false)
+                << "\n"
+                << std::flush;
+      break;
+    }
+
     const auto t_train0 = std::chrono::steady_clock::now();
     open_spiel::dune_ftt::FttUpdateStats stats =
         open_spiel::dune_ftt::RunFttUpdate(rollout.trajectories, ucfg, actor,
@@ -1263,8 +1419,8 @@ int main(int argc, char** argv) {
       SaveFttTrainingBundle(
           run_prefix, absl::StrFormat("_update_%d", update), update,
           target_end_update, total_env_steps, next_episode_id,
-          ema_updates_absorbed, config_fingerprint, ftt_cfg, actor, ema_actor,
-          critic, optimizer);
+          ema_updates_absorbed, config_fingerprint, ftt_cfg, new_block_lr,
+          parsed_new_block_indices, actor, ema_actor, critic, optimizer);
       saved_last_checkpoint = true;
     }
 
@@ -1283,12 +1439,14 @@ int main(int argc, char** argv) {
           run_prefix, absl::StrFormat("_update_%d", last_completed_update),
           last_completed_update, target_end_update, total_env_steps,
           next_episode_id, ema_updates_absorbed, config_fingerprint, ftt_cfg,
-          actor, ema_actor, critic, optimizer);
+          new_block_lr, parsed_new_block_indices, actor, ema_actor, critic,
+          optimizer);
     }
     SaveFttTrainingBundle(
         run_prefix, "_final", last_completed_update, target_end_update,
         total_env_steps, next_episode_id, ema_updates_absorbed,
-        config_fingerprint, ftt_cfg, actor, ema_actor, critic, optimizer);
+        config_fingerprint, ftt_cfg, new_block_lr, parsed_new_block_indices,
+        actor, ema_actor, critic, optimizer);
   }
 
   learner_eval->Shutdown();

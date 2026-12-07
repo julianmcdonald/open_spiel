@@ -53,13 +53,6 @@ struct FttEpisodeSeatTrajectory {
   int ending_round = 1;
 };
 
-enum class FttSynergyFamily {
-  kNone = 0,
-  kGraft = 1,
-  kTleilaxu = 2,
-  kTrash = 3,
-};
-
 struct FttRolloutConfig {
   std::string mode = "vrpo";
   int rollout_games = 64;
@@ -71,7 +64,7 @@ struct FttRolloutConfig {
   float logit_cap = 10.0f;
   bool random_leader_draft = true;
   bool purchase_exploration = false;
-  double synergy_exploration_prob = 0.0;
+  double purchase_exploration_prob = 0.25;
   bool deterministic_eval = false;
   std::string terminal_reward_mode = "placement";
   double round7_speed_bonus = 0.0;
@@ -186,12 +179,12 @@ class FttRestartPool {
 int ClassifyFttDecisionRole(const std::vector<Action>& legal_actions);
 std::vector<Action> BuildFttPurchaseExplorationCandidates(
     const std::vector<Action>& legal_actions);
-bool IsFttSynergyFamilyCard(int card_id, FttSynergyFamily family);
-std::vector<Action> BuildFttSynergyExplorationCandidates(
-    const dune_imperium::DuneImperiumState& state,
-    Player player,
-    const std::vector<Action>& legal_actions,
-    FttSynergyFamily family);
+std::vector<Action> BuildFttImperiumBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions);
+std::vector<Action> BuildFttTleilaxuBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions);
+std::vector<Action> BuildFttTechBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions);
 
 FttRolloutSummary CollectFttRollouts(
     const Game& game,

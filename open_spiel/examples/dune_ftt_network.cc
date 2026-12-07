@@ -718,6 +718,27 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToOpponentBelief(
   return dst;
 }
 
+std::vector<int64_t> ComputeExpandedNewBlockIndices(int64_t src_num_layers,
+                                                    int64_t target_num_layers) {
+  std::vector<int64_t> indices;
+  if (src_num_layers < 1 || target_num_layers <= src_num_layers) {
+    return indices;
+  }
+  const int64_t src_l = src_num_layers;
+  const int64_t total_new = target_num_layers - src_l;
+  indices.reserve(static_cast<size_t>(total_new));
+  int64_t dst_idx = 0;
+  for (int64_t s = 0; s < src_l; ++s) {
+    ++dst_idx;
+    const int64_t num_insert =
+        ((s + 1) * total_new) / src_l - (s * total_new) / src_l;
+    for (int64_t k = 0; k < num_insert; ++k) {
+      indices.push_back(dst_idx++);
+    }
+  }
+  return indices;
+}
+
 std::shared_ptr<DuneFttActorImpl> ExpandFttActorDepth(
     const DuneFttActorImpl& src, int64_t target_num_layers,
     torch::Device device) {

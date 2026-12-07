@@ -479,6 +479,9 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToOpponentBelief(
     int64_t opponent_belief_dim,
     torch::Device device = torch::kCPU);
 
+std::vector<int64_t> ComputeExpandedNewBlockIndices(int64_t src_num_layers,
+                                                    int64_t target_num_layers);
+
 std::shared_ptr<DuneFttActorImpl> ExpandFttActorDepth(
     const DuneFttActorImpl& src,
     int64_t target_num_layers,

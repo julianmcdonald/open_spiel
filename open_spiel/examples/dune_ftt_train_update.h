@@ -114,6 +114,43 @@ struct FttUpdateStats {
   int64_t minibatches_run = 0;
 };
 
+struct FttPreUpdateDiagnostics {
+  // Epoch-0 collector-vs-learner parity (over !off_policy && nontrivial steps).
+  int64_t onpolicy_nontrivial_steps = 0;
+  double epoch0_approx_kl = 0.0;
+  double epoch0_max_abs_log_ratio = 0.0;
+  double entropy_q75_threshold = 0.0;
+  int64_t pos_adv_steps = 0;
+  int64_t pos_adv_clip_hi = 0;
+  int64_t pos_adv_clip_lo = 0;
+  int64_t neg_adv_steps = 0;
+  int64_t neg_adv_clip_hi = 0;
+  int64_t neg_adv_clip_lo = 0;
+  int64_t q4_pos_adv_steps = 0;
+  int64_t q4_pos_adv_clip_hi = 0;
+  int64_t q4_pos_adv_clip_lo = 0;
+  int64_t q4_neg_adv_steps = 0;
+  int64_t q4_neg_adv_clip_hi = 0;
+  int64_t q4_neg_adv_clip_lo = 0;
+
+  // Shared-trunk gradient interference & head norms (mean-per-microbatch).
+  int64_t grad_microbatches_used = 0;
+  double trunk_grad_norm_policy = 0.0;
+  double trunk_grad_norm_value = 0.0;
+  double trunk_grad_norm_future = 0.0;
+  double trunk_grad_norm_belief = 0.0;
+  double ratio_value_to_policy = 0.0;
+  double ratio_future_to_policy = 0.0;
+  double ratio_belief_to_policy = 0.0;
+  double cos_value_policy = 0.0;
+  double cos_future_policy = 0.0;
+  double cos_belief_policy = 0.0;
+  double policy_head_grad_norm = 0.0;
+  double value_head_grad_norm = 0.0;
+  double policy_head_param_norm = 0.0;
+  double value_head_param_norm = 0.0;
+};
+
 FttUpdateStats RunFttUpdate(
     const std::vector<FttEpisodeSeatTrajectory>& trajectories,
     const FttUpdateConfig& cfg,
@@ -122,6 +159,13 @@ FttUpdateStats RunFttUpdate(
     const std::shared_ptr<DuneFttPrivilegedCriticImpl>& critic,
     DuneMuonAdamW& optimizer,
     torch::Device device);
+
+FttPreUpdateDiagnostics ComputeFttPreUpdateDiagnostics(
+    const std::vector<FttEpisodeSeatTrajectory>& trajectories,
+    const FttUpdateConfig& cfg,
+    const std::shared_ptr<DuneFttActorImpl>& actor,
+    torch::Device device,
+    int max_grad_microbatches = 8);
 
 }  // namespace dune_ftt
 }  // namespace open_spiel

@@ -22,6 +22,8 @@ namespace dune_ftt {
 struct FttOptimConfig {
   double muon_lr = 2e-4;
   double adam_lr = 2e-4;
+  double new_block_lr = 0.0;
+  std::vector<int64_t> new_block_indices;
   double momentum = 0.95;
   double weight_decay = 0.01;
   double adam_wd = 0.0;
@@ -148,6 +150,34 @@ class DuneMuonAdamW {
     return start_val + frac * (end_val - start_val);
   }
 
+  static bool IsNewBlockParameter(const std::string& name,
+                                  const std::unordered_set<int64_t>& new_idx) {
+    if (new_idx.empty()) {
+      return false;
+    }
+    size_t pos = name.find("blocks.");
+    while (pos != std::string::npos) {
+      if (pos == 0 || name[pos - 1] == '.') {
+        const size_t idx_start = pos + 7;  // strlen("blocks.")
+        size_t idx_end = idx_start;
+        while (idx_end < name.size() && name[idx_end] >= '0' &&
+               name[idx_end] <= '9') {
+          ++idx_end;
+        }
+        if (idx_end > idx_start && idx_end < name.size() &&
+            name[idx_end] == '.') {
+          int64_t block_idx = 0;
+          for (size_t i = idx_start; i < idx_end; ++i) {
+            block_idx = block_idx * 10 + (name[i] - '0');
+          }
+          return new_idx.count(block_idx) > 0;
+        }
+      }
+      pos = name.find("blocks.", pos + 7);
+    }
+    return false;
+  }
+
   explicit DuneMuonAdamW(std::shared_ptr<torch::nn::Module> actor,
                          FttOptimConfig cfg = {})
       : DuneMuonAdamW(std::vector<std::shared_ptr<torch::nn::Module>>{
@@ -192,7 +222,6 @@ class DuneMuonAdamW {
 
   void Step() {
     torch::NoGradGuard no_grad;
-    const double eff_muon_lr = cfg_.muon_lr * lr_scale_;
     for (const auto& group : muon_shape_groups_) {
       std::vector<size_t> active_indices;
       std::vector<torch::Tensor> u_list;
@@ -230,8 +259,10 @@ class DuneMuonAdamW {
       }
 
       for (size_t k = 0; k < active_indices.size(); ++k) {
-        torch::Tensor& p = muon_params_[active_indices[k]];
+        const size_t idx = active_indices[k];
+        torch::Tensor& p = muon_params_[idx];
         const torch::Tensor& orth = orth_list[k];
+        const double eff_muon_lr = muon_param_base_lrs_[idx] * lr_scale_;
         const double aspect_scale = std::sqrt(std::max(
             1.0,
             static_cast<double>(p.size(0)) / static_cast<double>(p.size(1))));
@@ -250,8 +281,12 @@ class DuneMuonAdamW {
   void SetLrScale(double scale) {
     lr_scale_ = scale;
     if (adamw_) {
-      for (auto& pg : adamw_->param_groups()) {
-        pg.options().set_lr(cfg_.adam_lr * lr_scale_);
+      auto& groups = adamw_->param_groups();
+      for (size_t g = 0; g < groups.size(); ++g) {
+        const double base_lr = (g < adam_group_base_lrs_.size())
+                                   ? adam_group_base_lrs_[g]
+                                   : cfg_.adam_lr;
+        groups[g].options().set_lr(base_lr * lr_scale_);
       }
     }
   }
@@ -259,6 +294,20 @@ class DuneMuonAdamW {
   double LrScale() const { return lr_scale_; }
   int64_t StepCount() const { return step_count_; }
   const FttOptimConfig& Config() const { return cfg_; }
+
+  int64_t NewBlockParamCount() const { return new_block_param_count_; }
+
+  std::vector<double> AdamGroupLrs() const {
+    std::vector<double> lrs;
+    if (!adamw_) {
+      return lrs;
+    }
+    lrs.reserve(adamw_->param_groups().size());
+    for (const auto& pg : adamw_->param_groups()) {
+      lrs.push_back(pg.options().get_lr());
+    }
+    return lrs;
+  }
 
   int64_t MuonParamCount() const {
     return static_cast<int64_t>(muon_params_.size());
@@ -489,6 +538,16 @@ class DuneMuonAdamW {
   }
 
   void Init(const std::vector<std::shared_ptr<torch::nn::Module>>& modules) {
+    const bool new_block_active =
+        (cfg_.new_block_lr > 0.0 && !cfg_.new_block_indices.empty());
+    const std::unordered_set<int64_t> new_idx_set(
+        cfg_.new_block_indices.begin(), cfg_.new_block_indices.end());
+    new_block_param_count_ = 0;
+    muon_param_base_lrs_.clear();
+    adam_group_base_lrs_.clear();
+    std::vector<torch::Tensor> base_adam_params;
+    std::vector<torch::Tensor> new_block_adam_params;
+
     std::unordered_set<void*> seen;
     for (const auto& mod : modules) {
       if (!mod) {
@@ -505,13 +564,25 @@ class DuneMuonAdamW {
           continue;
         }
         all_params_.push_back(p);
+        const bool is_new =
+            new_block_active && IsNewBlockParameter(name, new_idx_set);
+        if (is_new) {
+          ++new_block_param_count_;
+        }
         if (cfg_.use_muon && IsMuonParameter(name, p)) {
           muon_params_.push_back(p);
           muon_param_names_.push_back(name);
           muon_momentum_buffers_.push_back(torch::zeros_like(p));
+          muon_param_base_lrs_.push_back(
+              is_new ? cfg_.new_block_lr : cfg_.muon_lr);
         } else {
           adam_params_.push_back(p);
           adam_param_names_.push_back(name);
+          if (is_new) {
+            new_block_adam_params.push_back(p);
+          } else {
+            base_adam_params.push_back(p);
+          }
         }
       }
     }
@@ -534,26 +605,47 @@ class DuneMuonAdamW {
     }
 
     if (!adam_params_.empty()) {
-      auto opts = torch::optim::AdamWOptions(cfg_.adam_lr * lr_scale_)
-                      .betas(std::make_tuple(cfg_.adam_beta1, cfg_.adam_beta2))
-                      .eps(cfg_.adam_eps)
-                      .weight_decay(cfg_.adam_wd);
-      adamw_ = std::make_unique<torch::optim::AdamW>(adam_params_, opts);
+      auto make_opts = [&](double lr) {
+        return torch::optim::AdamWOptions(lr)
+            .betas(std::make_tuple(cfg_.adam_beta1, cfg_.adam_beta2))
+            .eps(cfg_.adam_eps)
+            .weight_decay(cfg_.adam_wd);
+      };
+      std::vector<torch::optim::OptimizerParamGroup> groups;
+      if (!base_adam_params.empty()) {
+        groups.emplace_back(
+            std::move(base_adam_params),
+            std::make_unique<torch::optim::AdamWOptions>(
+                make_opts(cfg_.adam_lr * lr_scale_)));
+        adam_group_base_lrs_.push_back(cfg_.adam_lr);
+      }
+      if (!new_block_adam_params.empty()) {
+        groups.emplace_back(
+            std::move(new_block_adam_params),
+            std::make_unique<torch::optim::AdamWOptions>(
+                make_opts(cfg_.new_block_lr * lr_scale_)));
+        adam_group_base_lrs_.push_back(cfg_.new_block_lr);
+      }
+      adamw_ = std::make_unique<torch::optim::AdamW>(
+          std::move(groups), make_opts(cfg_.adam_lr * lr_scale_));
     }
   }
 
   FttOptimConfig cfg_;
   double lr_scale_ = 1.0;
   int64_t step_count_ = 0;
+  int64_t new_block_param_count_ = 0;
 
   std::vector<torch::Tensor> all_params_;
   std::vector<torch::Tensor> muon_params_;
   std::vector<std::string> muon_param_names_;
   std::vector<torch::Tensor> muon_momentum_buffers_;
+  std::vector<double> muon_param_base_lrs_;
   std::vector<std::vector<size_t>> muon_shape_groups_;
 
   std::vector<torch::Tensor> adam_params_;
   std::vector<std::string> adam_param_names_;
+  std::vector<double> adam_group_base_lrs_;
   std::unique_ptr<torch::optim::AdamW> adamw_;
 };
 

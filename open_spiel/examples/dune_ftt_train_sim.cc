@@ -303,15 +303,18 @@ void RunSingleFttEpisode(
   int explore_seat = -1;
   int forced_round_1 = -1;
   int forced_round_2 = -1;
-  bool forced_round_1_done = false;
-  bool forced_round_2_done = false;
+  bool imp_round_1_done = false;
+  bool imp_round_2_done = false;
+  bool tech_explore_done = false;
+  bool tlx_explore_done = false;
   std::mt19937_64 explore_rng;
-  if (cfg.purchase_exploration) {
+  if (cfg.purchase_exploration && cfg.purchase_exploration_prob > 0.0 &&
+      cfg.mode != "distill" && !cfg.deterministic_eval) {
     explore_rng = dune_seed::MakeRng64(dune_seed::DeriveSeed(
         cfg.master_seed, dune_seed::kDomainTrain, episode_id,
         dune_seed::kStreamPurchaseExploration));
     std::uniform_real_distribution<double> u_dist(0.0, 1.0);
-    if (u_dist(explore_rng) < 0.10) {
+    if (u_dist(explore_rng) < cfg.purchase_exploration_prob) {
       std::vector<int> learner_seats;
       for (int p = 0; p < 4; ++p) {
         if (seats.is_learner_seat[p]) learner_seats.push_back(p);
@@ -325,33 +328,6 @@ void RunSingleFttEpisode(
         std::shuffle(rounds.begin(), rounds.end(), explore_rng);
         forced_round_1 = rounds[0];
         forced_round_2 = rounds[1];
-      }
-    }
-  }
-
-  bool do_synergy_explore = false;
-  int synergy_seat = -1;
-  FttSynergyFamily synergy_family = FttSynergyFamily::kNone;
-  int synergy_forced_count = 0;
-  constexpr int kMaxSynergyForced = 4;
-  std::mt19937_64 synergy_rng;
-  if (cfg.synergy_exploration_prob > 0.0 && cfg.mode != "distill" &&
-      !cfg.deterministic_eval) {
-    synergy_rng = dune_seed::MakeRng64(dune_seed::DeriveSeed(
-        cfg.master_seed, dune_seed::kDomainTrain, episode_id, 0x53594E45ULL));
-    std::uniform_real_distribution<double> u_syn(0.0, 1.0);
-    if (u_syn(synergy_rng) < cfg.synergy_exploration_prob) {
-      std::vector<int> learner_seats;
-      for (int p = 0; p < 4; ++p) {
-        if (seats.is_learner_seat[p]) learner_seats.push_back(p);
-      }
-      if (!learner_seats.empty()) {
-        std::uniform_int_distribution<size_t> s_dist(0,
-                                                     learner_seats.size() - 1);
-        synergy_seat = learner_seats[s_dist(synergy_rng)];
-        std::uniform_int_distribution<int> f_dist(1, 3);
-        synergy_family = static_cast<FttSynergyFamily>(f_dist(synergy_rng));
-        do_synergy_explore = true;
       }
     }
   }
@@ -633,47 +609,47 @@ void RunSingleFttEpisode(
       }
 
       if (is_learner && !is_distill && do_purchase_explore &&
-          current_player == explore_seat &&
-          dune_state->IsPlayerInRevealTurn(current_player)) {
+          !step_is_off_policy && current_player == explore_seat) {
         const int cur_round = dune_state->GetCurrentRound();
-        const bool round_eligible =
-            (cur_round == forced_round_1 && !forced_round_1_done) ||
-            (cur_round == forced_round_2 && !forced_round_2_done);
-        if (round_eligible) {
-          const auto buy_cands =
-              BuildFttPurchaseExplorationCandidates(legal_actions);
-          if (buy_cands.size() >= 2) {
-            std::uniform_int_distribution<size_t> b_pick(0, buy_cands.size() - 1);
+        if (cur_round >= 1 && cur_round <= 6) {
+          auto apply_forced_candidates =
+              [&](const std::vector<Action>& buy_cands) -> bool {
+            if (buy_cands.size() < 2) {
+              return false;
+            }
+            std::uniform_int_distribution<size_t> b_pick(0,
+                                                         buy_cands.size() - 1);
             const Action forced_act = buy_cands[b_pick(explore_rng)];
             for (size_t k = 0; k < legal_actions.size(); ++k) {
               if (legal_actions[k] == forced_act) {
                 chosen_idx = k;
-                break;
+                step_is_off_policy = true;
+                return true;
               }
             }
-            step_is_off_policy = true;
-            if (cur_round == forced_round_1) forced_round_1_done = true;
-            else if (cur_round == forced_round_2) forced_round_2_done = true;
-          }
-        }
-      }
-      if (is_learner && !is_distill && do_synergy_explore &&
-          !step_is_off_policy && current_player == synergy_seat &&
-          synergy_forced_count < kMaxSynergyForced &&
-          dune_state->GetCurrentRound() <= 6 && legal_actions.size() >= 2) {
-        const auto syn_cands = BuildFttSynergyExplorationCandidates(
-            *dune_state, current_player, legal_actions, synergy_family);
-        if (!syn_cands.empty()) {
-          std::uniform_int_distribution<size_t> syn_pick(
-              0, syn_cands.size() - 1);
-          const Action forced_act = syn_cands[syn_pick(synergy_rng)];
-          for (size_t k = 0; k < legal_actions.size(); ++k) {
-            if (legal_actions[k] == forced_act) {
-              chosen_idx = k;
-              step_is_off_policy = true;
-              ++synergy_forced_count;
-              break;
+            return false;
+          };
+
+          if (!tech_explore_done &&
+              apply_forced_candidates(
+                  BuildFttTechBuyExplorationCandidates(legal_actions))) {
+            tech_explore_done = true;
+          } else if (dune_state->IsPlayerInRevealTurn(current_player) &&
+                     ((cur_round == forced_round_1 && !imp_round_1_done) ||
+                      (cur_round == forced_round_2 && !imp_round_2_done)) &&
+                     apply_forced_candidates(
+                         BuildFttImperiumBuyExplorationCandidates(
+                             legal_actions))) {
+            if (cur_round == forced_round_1) {
+              imp_round_1_done = true;
+            } else if (cur_round == forced_round_2) {
+              imp_round_2_done = true;
             }
+          } else if (!tlx_explore_done &&
+                     apply_forced_candidates(
+                         BuildFttTleilaxuBuyExplorationCandidates(
+                             legal_actions))) {
+            tlx_explore_done = true;
           }
         }
       }
@@ -889,32 +865,20 @@ void RunSingleFttEpisode(
   }
 }
 
-}  // namespace
-
-std::vector<Action> BuildFttPurchaseExplorationCandidates(
-    const std::vector<Action>& legal_actions) {
-  namespace di = ::open_spiel::dune_imperium;
+template <typename IsBuyFn, typename IsSkipFn>
+std::vector<Action> BuildPurchaseCandidatesByPredicate(
+    const std::vector<Action>& legal_actions,
+    IsBuyFn is_buy,
+    IsSkipFn is_skip) {
   std::vector<Action> candidates;
   for (Action a : legal_actions) {
-    if ((a >= di::kActionBuyImperiumRow0 &&
-         a < di::kActionBuyImperiumRow0 + 8) ||
-        (a >= di::kActionBuyHelenaReserve0 &&
-         a < di::kActionBuyHelenaReserve0 + 8) ||
-        a == di::kActionBuyReserveArrakisLiaison ||
-        a == di::kActionBuyReserveTheSpiceMustFlow ||
-        (a >= di::kActionTechAcquire0 && a < di::kActionTechAcquireSkip) ||
-        (a >= di::kActionTleilaxuAcquire0 &&
-         a < di::kActionTleilaxuAcquireSkip) ||
-        (a >= di::kActionTechAcquireWithSolari0 &&
-         a < di::kActionTechAcquireWithSolariSkip)) {
+    if (is_buy(a)) {
       candidates.push_back(a);
     }
   }
   if (candidates.empty()) return {};
   for (Action a : legal_actions) {
-    if (a == di::kActionEndTurn || a == di::kActionTechAcquireSkip ||
-        a == di::kActionTleilaxuAcquireSkip ||
-        a == di::kActionTechAcquireWithSolariSkip) {
+    if (is_skip(a)) {
       candidates.push_back(a);
     }
   }
@@ -922,134 +886,71 @@ std::vector<Action> BuildFttPurchaseExplorationCandidates(
   return candidates;
 }
 
-bool IsFttSynergyFamilyCard(int card_id, FttSynergyFamily family) {
-  namespace di = ::open_spiel::dune_imperium;
-  switch (family) {
-    case FttSynergyFamily::kGraft:
-      switch (card_id) {
-        case di::kCardInterstellarConspiracy:
-        case di::kCardPlannedCoupling:
-        case di::kCardReplacementEyes:
-        case di::kCardBeneTleilaxResearcher:
-        case di::kCardDissectingKit:
-        case di::kCardBeguilingPheromones:
-        case di::kCardChairdog:
-        case di::kCardFaceDancer:
-        case di::kCardFaceDancerInitiate:
-        case di::kCardGhola:
-        case di::kCardGuildImpersonator:
-        case di::kCardSligFarmer:
-        case di::kCardStitchedHorror:
-        case di::kCardTleilaxuInfiltrator:
-        case di::kCardTwistedMentat:
-        case di::kCardUnnaturalReflexes:
-        case di::kCardUsurp:
-          return true;
-        default:
-          return false;
-      }
-    case FttSynergyFamily::kTleilaxu:
-      if (card_id >= di::kCardDissectingKit && card_id <= di::kCardUsurp) {
-        return true;
-      }
-      switch (card_id) {
-        case di::kCardBeneTleilaxLab:
-        case di::kCardBeneTleilaxResearcher:
-        case di::kCardOrganMerchants:
-        case di::kCardTleilaxuMaster:
-        case di::kCardTleilaxuSurgeon:
-        case di::kCardKeysToPower:
-        case di::kCardExperimentation:
-          return true;
-        default:
-          return false;
-      }
-    case FttSynergyFamily::kTrash:
-      switch (card_id) {
-        case di::kCardGeneManipulation:
-        case di::kCardGuildAdministrator:
-        case di::kCardBeneGesseritSister:
-        case di::kCardFirmGrip:
-        case di::kCardReverendMotherMohiam:
-        case di::kCardSietchReverendMother:
-        case di::kCardShiftingAllegiances:
-        case di::kCardMissionariaProtectiva:
-        case di::kCardTestOfHumanity:
-        case di::kCardBeneTleilaxLab:
-        case di::kCardDissectingKit:
-        case di::kCardBlankSlate:
-        case di::kCardOrganMerchants:
-        case di::kCardStitchedHorror:
-        case di::kCardSubjectX137:
-        case di::kCardFaceDancer:
-        case di::kCardFaceDancerInitiate:
-        case di::kCardGuildImpersonator:
-        case di::kCardTleilaxuMaster:
-          return true;
-        default:
-          return false;
-      }
-    case FttSynergyFamily::kNone:
-    default:
-      return false;
-  }
+bool IsImperiumBuyAction(Action a) {
+  return (a >= di::kActionBuyImperiumRow0 &&
+          a < di::kActionBuyImperiumRow0 + 8) ||
+         (a >= di::kActionBuyHelenaReserve0 &&
+          a < di::kActionBuyHelenaReserve0 + 8) ||
+         a == di::kActionBuyReserveArrakisLiaison ||
+         a == di::kActionBuyReserveTheSpiceMustFlow;
 }
 
-std::vector<Action> BuildFttSynergyExplorationCandidates(
-    const dune_imperium::DuneImperiumState& state,
-    Player player,
-    const std::vector<Action>& legal_actions,
-    FttSynergyFamily family) {
-  namespace di = ::open_spiel::dune_imperium;
-  std::vector<Action> candidates;
-  if (family == FttSynergyFamily::kNone || player < 0 || player >= 4) {
-    return candidates;
-  }
-  auto is_starter_card = [](int cid) {
-    return cid == di::kCardDagger || cid == di::kCardDiplomacy ||
-           cid == di::kCardExperimentation || cid == di::kCardReconnaissance ||
-           cid == di::kCardConvincingArgument || cid == di::kCardSeekAllies;
-  };
-  for (Action a : legal_actions) {
-    if (a >= di::kActionBuyImperiumRow0 &&
-        a < di::kActionBuyImperiumRow0 + 8) {
-      const int slot = static_cast<int>(a - di::kActionBuyImperiumRow0);
-      const int cid = state.GetImperiumRowCardForTesting(slot);
-      if (IsFttSynergyFamilyCard(cid, family)) {
-        candidates.push_back(a);
-      }
-    } else if (a >= di::kActionBuyHelenaReserve0 &&
-               a < di::kActionBuyHelenaReserve0 + 8) {
-      const size_t slot = static_cast<size_t>(a - di::kActionBuyHelenaReserve0);
-      const auto& hcards = state.GetHelenaReservedCards(player);
-      if (slot < hcards.size() && IsFttSynergyFamilyCard(hcards[slot], family)) {
-        candidates.push_back(a);
-      }
-    } else if (a >= di::kActionTleilaxuAcquire0 &&
-               a < di::kActionTleilaxuAcquireSkip) {
-      const int slot = static_cast<int>(a - di::kActionTleilaxuAcquire0);
-      const int cid = state.GetTleilaxuRowCardForTesting(slot);
-      if (family == FttSynergyFamily::kTleilaxu ||
-          IsFttSynergyFamilyCard(cid, family)) {
-        candidates.push_back(a);
-      }
-    } else if (family == FttSynergyFamily::kTrash) {
-      if (a >= di::kActionTrashHandCard0 &&
-          a < di::kActionTrashHandCard0 + di::kTrashActionCardSpan) {
-        const int cid = static_cast<int>(a - di::kActionTrashHandCard0);
-        if (is_starter_card(cid)) {
-          candidates.push_back(a);
-        }
-      } else if (a >= di::kActionTrashDiscardCard0 &&
-                 a < di::kActionTrashDiscardCard0 + di::kTrashActionCardSpan) {
-        const int cid = static_cast<int>(a - di::kActionTrashDiscardCard0);
-        if (is_starter_card(cid)) {
-          candidates.push_back(a);
-        }
-      }
-    }
-  }
-  return candidates;
+bool IsTleilaxuBuyAction(Action a) {
+  return a >= di::kActionTleilaxuAcquire0 &&
+         a < di::kActionTleilaxuAcquireSkip;
+}
+
+bool IsTechBuyAction(Action a) {
+  return (a >= di::kActionTechAcquire0 && a < di::kActionTechAcquireSkip) ||
+         (a >= di::kActionTechAcquireWithSolari0 &&
+          a < di::kActionTechAcquireWithSolariSkip);
+}
+
+}  // namespace
+
+std::vector<Action> BuildFttPurchaseExplorationCandidates(
+    const std::vector<Action>& legal_actions) {
+  return BuildPurchaseCandidatesByPredicate(
+      legal_actions,
+      [](Action a) {
+        return IsImperiumBuyAction(a) || IsTleilaxuBuyAction(a) ||
+               IsTechBuyAction(a);
+      },
+      [](Action a) {
+        return a == di::kActionEndTurn || a == di::kActionTechAcquireSkip ||
+               a == di::kActionTleilaxuAcquireSkip ||
+               a == di::kActionTechAcquireWithSolariSkip;
+      });
+}
+
+std::vector<Action> BuildFttImperiumBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions) {
+  return BuildPurchaseCandidatesByPredicate(
+      legal_actions,
+      [](Action a) { return IsImperiumBuyAction(a); },
+      [](Action a) { return a == di::kActionEndTurn; });
+}
+
+std::vector<Action> BuildFttTleilaxuBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions) {
+  return BuildPurchaseCandidatesByPredicate(
+      legal_actions,
+      [](Action a) { return IsTleilaxuBuyAction(a); },
+      [](Action a) {
+        return a == di::kActionEndTurn ||
+               a == di::kActionTleilaxuAcquireSkip;
+      });
+}
+
+std::vector<Action> BuildFttTechBuyExplorationCandidates(
+    const std::vector<Action>& legal_actions) {
+  return BuildPurchaseCandidatesByPredicate(
+      legal_actions,
+      [](Action a) { return IsTechBuyAction(a); },
+      [](Action a) {
+        return a == di::kActionEndTurn || a == di::kActionTechAcquireSkip ||
+               a == di::kActionTechAcquireWithSolariSkip;
+      });
 }
 
 int ClassifyFttDecisionRole(const std::vector<Action>& legal_actions) {
