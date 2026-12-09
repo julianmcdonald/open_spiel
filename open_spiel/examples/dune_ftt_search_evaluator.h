@@ -442,10 +442,24 @@ inline bool PredictFttOpponentBeliefsFromHistory(
   std::vector<float> v5_obs;
 
   for (Action a : hist) {
-    if (replay->IsTerminal()) break;
+    if (replay->IsTerminal() ||
+        replay->CurrentPlayer() == kSimultaneousPlayerId) {
+      return false;
+    }
     if (replay->IsChanceNode()) {
+      const ActionsAndProbs outcomes = replay->ChanceOutcomes();
+      const bool found = std::any_of(
+          outcomes.begin(), outcomes.end(),
+          [a](const auto& ap) { return ap.first == a; });
+      if (!found) {
+        return false;
+      }
       replay->ApplyAction(a);
       continue;
+    }
+    const std::vector<Action> legal = replay->LegalActions();
+    if (std::find(legal.begin(), legal.end(), a) == legal.end()) {
+      return false;
     }
     if (replay->CurrentPlayer() == observer) {
       const auto* rdune =
@@ -458,6 +472,11 @@ inline bool PredictFttOpponentBeliefsFromHistory(
                           &empty_cands, &v5_obs);
     }
     replay->ApplyAction(a);
+  }
+  if (replay->IsTerminal() || replay->IsChanceNode() ||
+      replay->CurrentPlayer() != observer ||
+      replay->LegalActions() != state.LegalActions()) {
+    return false;
   }
   observer_steps.emplace_back();
   ExtractFttStepInput(*dune, observer, {}, &observer_steps.back(),

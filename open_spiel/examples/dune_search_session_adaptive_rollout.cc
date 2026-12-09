@@ -519,11 +519,15 @@ void RunAdaptiveV2SingleRolloutSearch(
       (use_top5 || 3 * params.ref_rollouts >= 48);
   const auto sorted_by_prior =
       dune_imperium::GetSortedCandidatesByPrior(raw_prior, legal);
+  const auto* dune =
+      dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+  const auto pruned_sorted = dune_imperium::PruneDominatedCombatCommitCandidates(
+      dune, params.player, legal, sorted_by_prior);
   BatchedNNEvaluator* rollout_eval =
       evaluators.empty() ? nullptr : evaluators.front().get();
   auto [ordered_cands, cand_priors] =
       dune_imperium::SelectDeduplicatedSHCandidatesAndPriors(
-          state, params.player, rollout_eval, sorted_by_prior,
+          state, params.player, rollout_eval, pruned_sorted,
           effective_top_k, include_all_buys,
           /*rescue_optional_abilities=*/false);
 
@@ -531,8 +535,8 @@ void RunAdaptiveV2SingleRolloutSearch(
       (ordered_cands.size() <= 1)
           ? dune_imperium::MakeSingleCandidateDecisionResult(
                 ordered_cands.empty()
-                    ? (sorted_by_prior.empty() ? legal.front()
-                                               : sorted_by_prior.front().first)
+                    ? (pruned_sorted.empty() ? legal.front()
+                                             : pruned_sorted.front().first)
                     : ordered_cands.front(),
                 cand_priors.empty() ? 1.0 : cand_priors.front())
           : dune_imperium::SearchV2SuccessiveHalvingDecision(
@@ -630,6 +634,21 @@ V1RolloutConfigs BuildV1RolloutConfigs(
       std::clamp(params.stage1_budget_frac, 0.20, 0.75);
   cfg.sh_s2_cfg.extended_max_time_ms = params.extended_target_ms;
   cfg.sh_s2_cfg.close_root_s1_gap = std::max(0.0, params.close_root_s1_gap);
+  cfg.sh_s2_cfg.hybrid_v_next_alpha_agent_early =
+      std::clamp(params.hybrid_v_next_alpha_agent_early, 0.0, 1.0);
+  cfg.sh_s2_cfg.hybrid_v_next_alpha_agent_late =
+      std::clamp(params.hybrid_v_next_alpha_agent_late, 0.0, 1.0);
+  cfg.sh_s2_cfg.hybrid_v_next_alpha_combat =
+      std::clamp(params.hybrid_v_next_alpha_combat, 0.0, 1.0);
+  cfg.sh_s2_cfg.hybrid_v_next_alpha_combat_early =
+      (params.hybrid_v_next_alpha_combat_early < 0.0)
+          ? -1.0
+          : std::clamp(params.hybrid_v_next_alpha_combat_early, 0.0, 1.0);
+  cfg.sh_s2_cfg.high_cert_override_margin =
+      std::max(0.0, params.high_cert_override_margin);
+  cfg.sh_s2_cfg.high_cert_override_t_stat =
+      std::max(0.0, params.high_cert_override_t_stat);
+  cfg.sh_s2_cfg.high_cert_combat_only = params.high_cert_combat_only;
   return cfg;
 }
 
@@ -698,11 +717,25 @@ void FinalizeTreeReuseOrFallback(
     bool live_deadline_starved,
     double remaining_time_ms,
     double available_after_reserve_ms,
-    DuneSearchResult& result) {
+    DuneSearchResult& result,
+    const std::unordered_map<Action, Action>* dominated_remap) {
   Action chosen = raw_action;
   int inherited_visits = 0;
   int covered_in_tree = 0;
   if (tree->current_node() && !tree->current_node()->children.empty()) {
+    std::vector<Action> filtered_legal;
+    const std::vector<Action>* confirm_legal = &legal;
+    if (dominated_remap != nullptr && !dominated_remap->empty()) {
+      filtered_legal.reserve(legal.size());
+      for (Action a : legal) {
+        if (dominated_remap->count(a) == 0) {
+          filtered_legal.push_back(a);
+        }
+      }
+      if (!filtered_legal.empty()) {
+        confirm_legal = &filtered_legal;
+      }
+    }
     for (size_t i = 0; i < legal.size(); ++i) {
       Action a = legal[i];
       if (tree->HasPriorData(a)) {
@@ -714,7 +747,7 @@ void FinalizeTreeReuseOrFallback(
         covered_in_tree++;
       }
     }
-    chosen = tree->BestConfirmedAction(raw_action, raw_prior, legal);
+    chosen = tree->BestConfirmedAction(raw_action, raw_prior, *confirm_legal);
   }
 
   if (covered_in_tree > 0) {

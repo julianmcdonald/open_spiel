@@ -38,6 +38,19 @@ bool IsAgentPrimaryJointState(
   return false;
 }
 
+bool HasSubstantiveCombatChoice(const std::vector<Action>& legal) {
+  int substantive = 0;
+  for (Action a : legal) {
+    if (a == dune_imperium::kActionFamilyAtomics ||
+        a == dune_imperium::kActionLeaderPeekPaul ||
+        dune_imperium::IsConvertSpecimenAction(a)) {
+      continue;
+    }
+    if (++substantive >= 2) return true;
+  }
+  return false;
+}
+
 bool ShouldSearchAdaptiveState(
     const State& state,
     const dune_imperium::DuneImperiumState& dune_state,
@@ -54,7 +67,8 @@ bool ShouldSearchAdaptiveState(
     bool is_board_space_step,
     Action forced_include_action,
     double remaining_time_ms,
-    double available_after_reserve_ms) {
+    double available_after_reserve_ms,
+    bool allow_combat_commit_step_down = false) {
   bool should_search = false;
   if (search_v2) {
     if (is_agent_primary_joint) {
@@ -76,7 +90,7 @@ bool ShouldSearchAdaptiveState(
     } else if (state.CurrentPlayer() == p && legal.size() >= 2) {
       if (remaining_time_ms < 0.0 || available_after_reserve_ms >= 900.0) {
         if (dune_state.phase() == dune_imperium::GamePhase::kCombat) {
-          should_search = true;
+          should_search = HasSubstantiveCombatChoice(legal);
         } else if (dune_imperium::IsFullStrategicState(state, p, raw_prior,
                                                        0.025)) {
           should_search = true;
@@ -104,8 +118,9 @@ bool ShouldSearchAdaptiveState(
         available_after_reserve_ms <= 4500.0;
     if (full_search && !should_search && state.CurrentPlayer() == p &&
         legal.size() >= 2) {
-      if (dune_imperium::IsPurchaseDecisionState(state) ||
-          dune_state.phase() == dune_imperium::GamePhase::kCombat) {
+      if (dune_state.phase() == dune_imperium::GamePhase::kCombat) {
+        should_search = HasSubstantiveCombatChoice(legal);
+      } else if (dune_imperium::IsPurchaseDecisionState(state)) {
         should_search = true;
       } else if (!blitz_high_stakes_only) {
         bool has_end_or_reveal = false;
@@ -124,6 +139,14 @@ bool ShouldSearchAdaptiveState(
                                                        0.020)) {
           should_search = true;
         }
+      }
+      if (!should_search && !blitz_high_stakes_only &&
+          allow_combat_commit_step_down &&
+          dune_imperium::IsCombatCommitState(legal) &&
+          dune_imperium::IsCombatCommitAction(raw_action) &&
+          ((raw_action - dune_imperium::kActionCombatCommit0) % 13) >= 1 &&
+          std::find(legal.begin(), legal.end(), raw_action - 1) != legal.end()) {
+        should_search = true;
       }
     }
     if (enable_macro_space_candidates && is_board_space_step &&
@@ -381,6 +404,13 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.stage1_top_k = stage1_top_k_;
   params.stage1_budget_frac = stage1_budget_frac_;
   params.close_root_s1_gap = close_root_s1_gap_;
+  params.hybrid_v_next_alpha_agent_early = hybrid_v_next_alpha_agent_early_;
+  params.hybrid_v_next_alpha_agent_late = hybrid_v_next_alpha_agent_late_;
+  params.hybrid_v_next_alpha_combat = hybrid_v_next_alpha_combat_;
+  params.hybrid_v_next_alpha_combat_early = hybrid_v_next_alpha_combat_early_;
+  params.high_cert_override_margin = high_cert_override_margin_;
+  params.high_cert_override_t_stat = high_cert_override_t_stat_;
+  params.high_cert_combat_only = high_cert_combat_only_;
   params.search_v2_tuning = search_v2_tuning_;
   params.search_v2_tuning.s2_inflight_cap =
       std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
@@ -510,6 +540,21 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
     pending_macro_space_hint_ = kInvalidAction;
   }
 
+  const auto commit_remap =
+      dune_imperium::ComputeDominatedCombatCommitRemap(dune_state, p, legal);
+  const ActionsAndProbs effective_prior = commit_remap.empty()
+      ? raw_prior
+      : dune_imperium::FoldDominatedCombatCommitPrior(raw_prior, commit_remap);
+  const Action effective_raw_action = commit_remap.empty()
+      ? raw_action
+      : dune_imperium::PickGreedyAction(effective_prior, legal);
+  if (forced_include_action != kInvalidAction) {
+    auto r_it = commit_remap.find(forced_include_action);
+    if (r_it != commit_remap.end()) {
+      forced_include_action = r_it->second;
+    }
+  }
+
   DuneSearchResult result;
   result.raw_policy = raw_prior;
   result.diagnostics.protocol_version = "adaptive_rollout";
@@ -517,17 +562,23 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
   result.diagnostics.round = dune_state.GetCurrentRound();
   result.diagnostics.phase = dune_search_session_internal::LocalPhaseToString(dune_state.phase());
   result.diagnostics.actions = legal;
+  result.diagnostics.raw_priors.assign(legal.size(), 0.0);
   result.diagnostics.priors.assign(legal.size(), 0.0);
   for (size_t i = 0; i < legal.size(); ++i) {
     Action a = legal[i];
     for (const auto& ap : raw_prior) {
+      if (ap.first == a) {
+        result.diagnostics.raw_priors[i] = ap.second;
+        break;
+      }
+    }
+    for (const auto& ap : effective_prior) {
       if (ap.first == a) {
         result.diagnostics.priors[i] = ap.second;
         break;
       }
     }
   }
-  result.diagnostics.raw_priors = result.diagnostics.priors;
   result.diagnostics.root_value = (p >= 0 && p < static_cast<int>(values.size())) ? values[p] : 0.0;
   result.diagnostics.raw_reference_action = raw_action;
   result.diagnostics.visit_counts.assign(legal.size(), 0);
@@ -734,10 +785,11 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
     const bool is_agent_primary_joint =
         search_v2_ && IsAgentPrimaryJointState(state, dune_state, p, legal);
     const bool should_search = ShouldSearchAdaptiveState(
-        state, dune_state, p, legal, raw_prior, raw_action, impl_->tree,
-        search_v2_, full_search_, superhuman_mode_, is_agent_primary_joint,
-        enable_macro_space_candidates_, is_board_space_step,
-        forced_include_action, remaining_time_ms, available_after_reserve_ms);
+        state, dune_state, p, legal, effective_prior, effective_raw_action,
+        impl_->tree, search_v2_, full_search_, superhuman_mode_,
+        is_agent_primary_joint, enable_macro_space_candidates_,
+        is_board_space_step, forced_include_action, remaining_time_ms,
+        available_after_reserve_ms, high_cert_override_margin_ > 0.0);
 
     if (should_search) {
       if (remaining_time_ms >= 0.0 &&
@@ -762,7 +814,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
 
         if (search_v2_ && remaining_time_ms >= 0.0) {
           PlanV2SearchBudget(
-              state, dune_state, p, raw_prior, raw_action,
+              state, dune_state, p, effective_prior, effective_raw_action,
               is_agent_primary_joint, is_agent_turn_phase,
               available_after_reserve_ms, remaining_time_ms, round_ms_est,
               stage1_high_conf_prior_skip_, search_v2_tuning_, impl_->evaluators,
@@ -777,7 +829,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
           budget_opts.stage1_high_conf_prior_skip = stage1_high_conf_prior_skip_;
           budget_opts.close_root_time_ext_factor = close_root_time_ext_factor_;
           dune_search_session_internal::PlanV1SearchBudget(
-              state, dune_state, p, legal, raw_prior, is_agent_turn_phase,
+              state, dune_state, p, legal, effective_prior, is_agent_turn_phase,
               full_search_, superhuman_mode_,
               impl_ && impl_->device.is_cuda(), reserve_ms_,
               reference_rollouts_per_action_, available_after_reserve_ms,
@@ -821,9 +873,9 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               double chosen_q = 0.0;
               int chosen_visits = 0;
               dune_search_session_internal::RunAdaptiveV2JointRolloutSearch(
-                  state, params, legal, raw_action, raw_prior, &(impl_->tree),
-                  ActiveRolloutEvaluators(), joint_cands, result,
-                  cached_followups_valid, chosen_c_idx, chosen_first,
+                  state, params, legal, effective_raw_action, effective_prior,
+                  &(impl_->tree), ActiveRolloutEvaluators(), joint_cands,
+                  result, cached_followups_valid, chosen_c_idx, chosen_first,
                   chosen_graft, chosen_second, chosen_q, chosen_visits);
               if (cached_followups_valid &&
                   !cancel_requested_.load(std::memory_order_relaxed)) {
@@ -851,7 +903,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               }
             } else {
               dune_search_session_internal::RunAdaptiveV2SingleRolloutSearch(
-                  state, params, legal, raw_prior, &(impl_->tree),
+                  state, params, legal, effective_prior, &(impl_->tree),
                   ActiveRolloutEvaluators(), result);
             }
           } else {
@@ -861,7 +913,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
             }
             Action chosen_second_action = kInvalidAction;
             dune_search_session_internal::RunAdaptiveV1RolloutSearch(
-                state, params, legal, raw_prior, &(impl_->tree),
+                state, params, legal, effective_prior, &(impl_->tree),
                 ActiveRolloutEvaluators(), impl_->evaluators.front().get(),
                 result, chosen_second_action, cached_ponder.get());
             bool is_select_card_step = !legal.empty() &&
@@ -883,9 +935,13 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
         impl_->tree.RebindPublicCardKnowledgeWithoutReset(state);
       }
       dune_search_session_internal::FinalizeTreeReuseOrFallback(
-          &(impl_->tree), legal, raw_action, raw_prior, search_v2_,
-          live_deadline_starved, remaining_time_ms, available_after_reserve_ms,
-          result);
+          &(impl_->tree), legal, effective_raw_action, effective_prior,
+          search_v2_, live_deadline_starved, remaining_time_ms,
+          available_after_reserve_ms, result,
+          commit_remap.empty() ? nullptr : &commit_remap);
+    }
+    if (result.diagnostics.selected_action != raw_action) {
+      result.diagnostics.mcts_overrode_raw = true;
     }
   }
 

@@ -428,6 +428,16 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
   enable_reveal_turn_lookahead_ = cfg.enable_reveal_turn_lookahead;
   close_root_time_ext_factor_ = std::clamp(cfg.close_root_time_ext_factor, 1.0, 2.0);
   close_root_s1_gap_ = std::max(0.0, cfg.close_root_s1_gap);
+  hybrid_v_next_alpha_agent_early_ = std::clamp(cfg.hybrid_v_next_alpha_agent_early, 0.0, 1.0);
+  hybrid_v_next_alpha_agent_late_ = std::clamp(cfg.hybrid_v_next_alpha_agent_late, 0.0, 1.0);
+  hybrid_v_next_alpha_combat_ = std::clamp(cfg.hybrid_v_next_alpha_combat, 0.0, 1.0);
+  hybrid_v_next_alpha_combat_early_ =
+      (cfg.hybrid_v_next_alpha_combat_early < 0.0)
+          ? -1.0
+          : std::clamp(cfg.hybrid_v_next_alpha_combat_early, 0.0, 1.0);
+  high_cert_override_margin_ = std::max(0.0, cfg.high_cert_override_margin);
+  high_cert_override_t_stat_ = std::max(0.0, cfg.high_cert_override_t_stat);
+  high_cert_combat_only_ = cfg.high_cert_combat_only;
   if (cfg.superhuman_mode) {
     superhuman_mode_ = true;
     if (!was_superhuman_mode) {
@@ -542,6 +552,13 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.enable_reveal_turn_lookahead = enable_reveal_turn_lookahead_;
   cfg.close_root_time_ext_factor = close_root_time_ext_factor_;
   cfg.close_root_s1_gap = close_root_s1_gap_;
+  cfg.hybrid_v_next_alpha_agent_early = hybrid_v_next_alpha_agent_early_;
+  cfg.hybrid_v_next_alpha_agent_late = hybrid_v_next_alpha_agent_late_;
+  cfg.hybrid_v_next_alpha_combat = hybrid_v_next_alpha_combat_;
+  cfg.hybrid_v_next_alpha_combat_early = hybrid_v_next_alpha_combat_early_;
+  cfg.high_cert_override_margin = high_cert_override_margin_;
+  cfg.high_cert_override_t_stat = high_cert_override_t_stat_;
+  cfg.high_cert_combat_only = high_cert_combat_only_;
   cfg.rollout_checkpoint = rollout_checkpoint_path_;
   return cfg;
 }
@@ -677,6 +694,32 @@ PolicyPriorDetails DuneAdaptiveRolloutSession::PriorWithDetails(const State& sta
     impl_->SyncFttRootHistory(state, state.CurrentPlayer());
   }
   open_spiel::CompactEvalResult res = impl_->evaluators.front()->PriorWithDetails(state);
+  if (res.ok && !res.actions.empty() &&
+      res.actions.size() == res.probabilities.size()) {
+    const auto* dune =
+        dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+    if (dune != nullptr) {
+      const auto remap = dune_imperium::ComputeDominatedCombatCommitRemap(
+          *dune, state.CurrentPlayer(), res.actions);
+      if (!remap.empty()) {
+        std::unordered_map<Action, size_t> action_to_idx;
+        action_to_idx.reserve(res.actions.size());
+        for (size_t i = 0; i < res.actions.size(); ++i) {
+          action_to_idx.emplace(res.actions[i], i);
+        }
+        for (size_t i = 0; i < res.actions.size(); ++i) {
+          auto r_it = remap.find(res.actions[i]);
+          if (r_it != remap.end()) {
+            auto dst_it = action_to_idx.find(r_it->second);
+            if (dst_it != action_to_idx.end()) {
+              res.probabilities[dst_it->second] += res.probabilities[i];
+              res.probabilities[i] = 0.0f;
+            }
+          }
+        }
+      }
+    }
+  }
   return {res.ok, std::move(res.actions), std::move(res.probabilities), res.value};
 }
 

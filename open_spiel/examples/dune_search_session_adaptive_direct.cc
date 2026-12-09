@@ -518,7 +518,9 @@ EvaluateJointCandidatesResult DuneAdaptiveRolloutSession::EvaluateJointCandidate
     const std::vector<Action>& graft_actions,
     const std::vector<Action>& second_actions,
     int num_worlds,
-    uint64_t decision_seed) {
+    uint64_t decision_seed,
+    bool capture_next_round_probe,
+    bool capture_boundary_obs) {
   EvaluateJointCandidatesResult res;
   if (!impl_ || impl_->evaluators.empty() || first_actions.empty()) {
     return res;
@@ -536,6 +538,7 @@ EvaluateJointCandidatesResult DuneAdaptiveRolloutSession::EvaluateJointCandidate
   for (size_t c = 0; c < K; ++c) {
     per_candidate_rollouts[c].reserve(num_worlds);
   }
+  std::vector<std::vector<dune_imperium::NextRoundProbeCapture>> probes;
   int rollouts_executed = 0;
   dune_imperium::TurnSearchTree local_tree;
 
@@ -554,7 +557,9 @@ EvaluateJointCandidatesResult DuneAdaptiveRolloutSession::EvaluateJointCandidate
       std::chrono::steady_clock::time_point::max(), &local_tree,
       per_candidate_rollouts, rollouts_executed, inflight,
       /*resample_from_infostate=*/true,
-      &second_actions, &graft_actions, win_speed_tiebreak_eps_);
+      &second_actions, &graft_actions, win_speed_tiebreak_eps_,
+      /*ply2_cfg=*/nullptr, /*belief_cfg=*/nullptr, /*cancel_flag=*/nullptr,
+      capture_next_round_probe ? &probes : nullptr, capture_boundary_obs);
   const auto t1 = std::chrono::steady_clock::now();
 
   res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -566,6 +571,43 @@ EvaluateJointCandidatesResult DuneAdaptiveRolloutSession::EvaluateJointCandidate
       double sum = 0.0;
       for (double v : per_candidate_rollouts[c]) sum += v;
       res.mean_utilities[c] = sum / per_candidate_rollouts[c].size();
+    }
+  }
+  if (capture_next_round_probe) {
+    res.per_candidate_next_round_v.resize(K);
+    res.per_candidate_reached_next_round.resize(K);
+    res.per_candidate_reached_next_round_hero.resize(K);
+    res.per_candidate_boundary_round.resize(K);
+    res.per_candidate_hero_v_round.resize(K);
+    res.per_candidate_hero_garrison.resize(K);
+    res.per_candidate_hero_intrigue.resize(K);
+    if (capture_boundary_obs) {
+      res.per_candidate_boundary_obs.resize(K);
+    }
+    for (size_t c = 0; c < K && c < probes.size(); ++c) {
+      const size_t nw = probes[c].size();
+      res.per_candidate_next_round_v[c].reserve(nw);
+      res.per_candidate_reached_next_round[c].reserve(nw);
+      res.per_candidate_reached_next_round_hero[c].reserve(nw);
+      res.per_candidate_boundary_round[c].reserve(nw);
+      res.per_candidate_hero_v_round[c].reserve(nw);
+      res.per_candidate_hero_garrison[c].reserve(nw);
+      res.per_candidate_hero_intrigue[c].reserve(nw);
+      if (capture_boundary_obs) {
+        res.per_candidate_boundary_obs[c].reserve(nw);
+      }
+      for (size_t w = 0; w < nw; ++w) {
+        res.per_candidate_next_round_v[c].push_back(probes[c][w].next_round_v_scaled);
+        res.per_candidate_reached_next_round[c].push_back(probes[c][w].reached_next_round);
+        res.per_candidate_reached_next_round_hero[c].push_back(probes[c][w].reached_next_round_hero);
+        res.per_candidate_boundary_round[c].push_back(probes[c][w].boundary_round);
+        res.per_candidate_hero_v_round[c].push_back(probes[c][w].hero_v_round);
+        res.per_candidate_hero_garrison[c].push_back(probes[c][w].hero_garrison_troops);
+        res.per_candidate_hero_intrigue[c].push_back(probes[c][w].hero_intrigue_count);
+        if (capture_boundary_obs) {
+          res.per_candidate_boundary_obs[c].push_back(std::move(probes[c][w].boundary_obs));
+        }
+      }
     }
   }
   return res;

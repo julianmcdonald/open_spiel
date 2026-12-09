@@ -634,6 +634,48 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
       .def("set_close_root_s1_gap",
            &open_spiel::DuneAdaptiveRolloutSession::set_close_root_s1_gap,
            py::arg("val"))
+      .def_property("hybrid_v_next_alpha_agent_early",
+                    &open_spiel::DuneAdaptiveRolloutSession::hybrid_v_next_alpha_agent_early,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_agent_early)
+      .def("set_hybrid_v_next_alpha_agent_early",
+           &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_agent_early,
+           py::arg("val"))
+      .def_property("hybrid_v_next_alpha_agent_late",
+                    &open_spiel::DuneAdaptiveRolloutSession::hybrid_v_next_alpha_agent_late,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_agent_late)
+      .def("set_hybrid_v_next_alpha_agent_late",
+           &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_agent_late,
+           py::arg("val"))
+      .def_property("hybrid_v_next_alpha_combat",
+                    &open_spiel::DuneAdaptiveRolloutSession::hybrid_v_next_alpha_combat,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_combat)
+      .def("set_hybrid_v_next_alpha_combat",
+           &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_combat,
+           py::arg("val"))
+      .def_property("hybrid_v_next_alpha_combat_early",
+                    &open_spiel::DuneAdaptiveRolloutSession::hybrid_v_next_alpha_combat_early,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_combat_early)
+      .def("set_hybrid_v_next_alpha_combat_early",
+           &open_spiel::DuneAdaptiveRolloutSession::set_hybrid_v_next_alpha_combat_early,
+           py::arg("val"))
+      .def_property("high_cert_override_margin",
+                    &open_spiel::DuneAdaptiveRolloutSession::high_cert_override_margin,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_override_margin)
+      .def("set_high_cert_override_margin",
+           &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_override_margin,
+           py::arg("val"))
+      .def_property("high_cert_override_t_stat",
+                    &open_spiel::DuneAdaptiveRolloutSession::high_cert_override_t_stat,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_override_t_stat)
+      .def("set_high_cert_override_t_stat",
+           &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_override_t_stat,
+           py::arg("val"))
+      .def_property("high_cert_combat_only",
+                    &open_spiel::DuneAdaptiveRolloutSession::high_cert_combat_only,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_combat_only)
+      .def("set_high_cert_combat_only",
+           &open_spiel::DuneAdaptiveRolloutSession::set_high_cert_combat_only,
+           py::arg("val"))
       .def("get_search_v2_tuning", [](const open_spiel::DuneAdaptiveRolloutSession& self) {
         py::dict d;
         const auto& t = self.search_v2_tuning();
@@ -766,15 +808,31 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
                                                  const std::vector<open_spiel::Action>& graft_actions,
                                                  const std::vector<open_spiel::Action>& second_actions,
                                                  int num_worlds,
-                                                 uint64_t decision_seed) {
-        auto res = self.EvaluateJointCandidatesPaired(state, first_actions, graft_actions, second_actions, num_worlds, decision_seed);
+                                                 uint64_t decision_seed,
+                                                 bool capture_next_round_probe,
+                                                 bool capture_boundary_obs) {
+        auto res = self.EvaluateJointCandidatesPaired(
+            state, first_actions, graft_actions, second_actions, num_worlds,
+            decision_seed, capture_next_round_probe, capture_boundary_obs);
         py::dict d;
         d["mean_utilities"] = res.mean_utilities;
         d["per_candidate_rollouts"] = res.per_candidate_rollouts;
         d["elapsed_ms"] = res.elapsed_ms;
         d["rollouts_executed"] = res.rollouts_executed;
+        if (capture_next_round_probe) {
+          d["per_candidate_next_round_v"] = res.per_candidate_next_round_v;
+          d["per_candidate_reached_next_round"] = res.per_candidate_reached_next_round;
+          d["per_candidate_reached_next_round_hero"] = res.per_candidate_reached_next_round_hero;
+          d["per_candidate_boundary_round"] = res.per_candidate_boundary_round;
+          d["per_candidate_hero_v_round"] = res.per_candidate_hero_v_round;
+          d["per_candidate_hero_garrison"] = res.per_candidate_hero_garrison;
+          d["per_candidate_hero_intrigue"] = res.per_candidate_hero_intrigue;
+          if (capture_boundary_obs) {
+            d["per_candidate_boundary_obs"] = res.per_candidate_boundary_obs;
+          }
+        }
         return d;
-      }, py::arg("state"), py::arg("first_actions"), py::arg("graft_actions"), py::arg("second_actions"), py::arg("num_worlds"), py::arg("decision_seed"));
+      }, py::arg("state"), py::arg("first_actions"), py::arg("graft_actions"), py::arg("second_actions"), py::arg("num_worlds"), py::arg("decision_seed"), py::arg("capture_next_round_probe") = false, py::arg("capture_boundary_obs") = false);
 
   di.def("make_dune_nn_evaluator", &open_spiel::MakeDuneNNEvaluator,
          py::arg("checkpoint_path"), py::arg("device_str"),

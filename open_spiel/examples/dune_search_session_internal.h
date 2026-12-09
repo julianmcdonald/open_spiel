@@ -8,6 +8,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <torch/torch.h>
@@ -245,6 +246,13 @@ struct AdaptiveRolloutDispatchParams {
   int stage1_top_k = 5;
   double stage1_budget_frac = 0.46;
   double close_root_s1_gap = 0.12;
+  double hybrid_v_next_alpha_agent_early = 1.0;
+  double hybrid_v_next_alpha_agent_late = 1.0;
+  double hybrid_v_next_alpha_combat = 1.0;
+  double hybrid_v_next_alpha_combat_early = -1.0;
+  double high_cert_override_margin = 0.0;
+  double high_cert_override_t_stat = 3.0;
+  bool high_cert_combat_only = false;
   dune_imperium::SearchV2TuningConfig search_v2_tuning{};
   const std::atomic<bool>* cancel_flag = nullptr;
 };
@@ -331,7 +339,8 @@ void FinalizeTreeReuseOrFallback(
     bool live_deadline_starved,
     double remaining_time_ms,
     double available_after_reserve_ms,
-    DuneSearchResult& result);
+    DuneSearchResult& result,
+    const std::unordered_map<Action, Action>* dominated_remap = nullptr);
 
 void PlanV1SearchBudget(
     const State& state,

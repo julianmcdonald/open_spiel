@@ -2,6 +2,7 @@
 #define OPEN_SPIEL_EXAMPLES_DUNE_WIDE_ROLLOUT_HELPERS_H_
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -171,6 +172,454 @@ inline std::string ComputeDeterministicIntraTurnTranspositionKey(
     return key;
   }
   return "turn|p" + std::to_string(sim->CurrentPlayer()) + "|" + obs;
+}
+
+inline bool IsCombatCommitAction(Action action) {
+  return action >= kActionCombatCommit0 && action < kActionCombatCommit0 + 39;
+}
+
+inline bool IsCombatCommitState(const std::vector<Action>& legal) {
+  return std::any_of(legal.begin(), legal.end(), IsCombatCommitAction);
+}
+
+inline bool IsCombatOrCommitState(const DuneImperiumState* dune,
+                                  const std::vector<Action>& legal) {
+  return (dune != nullptr && dune->phase() == GamePhase::kCombat) ||
+         IsCombatCommitState(legal);
+}
+
+inline double ResolveHybridTerminalAlpha(
+    const State& state,
+    const DuneImperiumState* dune,
+    const std::vector<Action>& legal,
+    const SHStage2Config& sh_s2_cfg) {
+  if (IsBuyDecisionState(state)) {
+    return 1.0;
+  }
+  const int cur_round = (dune != nullptr) ? dune->GetCurrentRound() : 1;
+  if (IsCombatOrCommitState(dune, legal)) {
+    if (cur_round <= 5 && sh_s2_cfg.hybrid_v_next_alpha_combat_early >= 0.0) {
+      return std::clamp(sh_s2_cfg.hybrid_v_next_alpha_combat_early, 0.0, 1.0);
+    }
+    return std::clamp(sh_s2_cfg.hybrid_v_next_alpha_combat, 0.0, 1.0);
+  }
+  if (cur_round >= 6) {
+    return std::clamp(sh_s2_cfg.hybrid_v_next_alpha_agent_late, 0.0, 1.0);
+  }
+  return std::clamp(sh_s2_cfg.hybrid_v_next_alpha_agent_early, 0.0, 1.0);
+}
+
+inline std::unordered_map<Action, Action> ComputeDominatedCombatCommitRemap(
+    const DuneImperiumState& dune,
+    Player p,
+    const std::vector<Action>& legal) {
+  std::unordered_map<Action, Action> remap;
+  if (p < 0 || p >= kNumPlayers || dune.PendingCombatCommitPlayer() != p) {
+    return remap;
+  }
+
+  std::array<std::vector<int>, 3> commits_by_d;
+  for (Action a : legal) {
+    if (!IsCombatCommitAction(a)) continue;
+    const int id = static_cast<int>(a - kActionCombatCommit0);
+    const int d = id / 13;
+    const int t = id % 13;
+    if (d >= 0 && d < 3) {
+      commits_by_d[d].push_back(t);
+    }
+  }
+  bool has_multiple_for_any_d = false;
+  for (int d = 0; d < 3; ++d) {
+    auto& ts = commits_by_d[d];
+    std::sort(ts.begin(), ts.end());
+    ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+    if (ts.size() >= 2) {
+      has_multiple_for_any_d = true;
+    }
+  }
+  if (!has_multiple_for_any_d) {
+    return remap;
+  }
+
+  // Every opponent must have completely finished their round turns.
+  for (int opp = 0; opp < kNumPlayers; ++opp) {
+    if (opp == p) continue;
+    if (!dune.IsPlayerRevealed(opp) || !dune.IsPlayerRevealDone(opp) ||
+        dune.PendingExtraAgentTurnPlayer() == opp) {
+      return remap;
+    }
+  }
+
+  // Global non-strength troop-count triggers for hero player p.
+  if (dune.IsDesertAmbushActiveFor(p)) {
+    return remap;
+  }
+  const bool immortality_enabled =
+      (dune.enabled_expansions_mask() & kExpansionImmortality) != 0;
+  if (dune.PlayerTotalTroopsOnBoard(p) >= 10) {
+    return remap;
+  }
+
+  const auto& p_intrigues = dune.GetPlayerIntrigues(p);
+  for (int cid : p_intrigues) {
+    if (cid == kIntrigueDiversion ||
+        cid == kIntrigueGruesomeSacrifice ||
+        cid == kIntrigueEconomicPositioning ||
+        cid == kIntrigueStagedIncident ||
+        cid == kIntrigueHarvestCells) {
+      return remap;
+    }
+  }
+  if (dune.PendingNegotiatedWithdrawal(p) > 0) {
+    return remap;
+  }
+  const auto& p_hand = dune.PlayerHand(p);
+  if (!dune.IsPlayerRevealed(p)) {
+    if (std::find(p_hand.begin(), p_hand.end(), kCardNegotiatedWithdrawal) !=
+        p_hand.end()) {
+      return remap;
+    }
+  }
+
+  const bool unflipped_baron =
+      (dune.PlayerLeader(p) == static_cast<int>(LeaderId::kVladimirHarkonnen) &&
+       !dune.IsVladimirRevealed(p));
+
+  bool conflict_awards_intrigue = false;
+  if (immortality_enabled) {
+    const ConflictCard* conflict = FindConflictById(dune.CurrentConflictId());
+    if (conflict != nullptr) {
+      for (int rank = 0; rank < 3; ++rank) {
+        const auto& reward = conflict->rewards[rank];
+        const int n_choices = std::min(reward.num_choices, 4);
+        for (int c = 0; c < n_choices; ++c) {
+          if (reward.choices[c].intrigue_draws > 0) {
+            conflict_awards_intrigue = true;
+            break;
+          }
+        }
+        if (conflict_awards_intrigue) break;
+      }
+    }
+  }
+
+  bool can_draw_precombat_intrigue = dune.HasPendingPreCombatIntrigueDraw(p);
+  if (!can_draw_precombat_intrigue && !dune.IsPlayerRevealed(p)) {
+    for (int cid : p_hand) {
+      if (cid == kCardEmbeddedAgent || cid == kCardLongReach ||
+          cid == kCardThufirHawat) {
+        can_draw_precombat_intrigue = true;
+        break;
+      }
+    }
+  }
+  if (!can_draw_precombat_intrigue) {
+    for (int tid : dune.PlayerTechTilesOwned(p)) {
+      if (tid == 12) {  // Sonic Snoopers
+        can_draw_precombat_intrigue = true;
+        break;
+      }
+    }
+  }
+
+  // Conservative opponent combat strength intervals [opp_min, opp_max].
+  std::array<int, kNumPlayers> opp_min{};
+  std::array<int, kNumPlayers> opp_max{};
+  int active_opps_with_intrigues_count = 0;
+  for (int opp = 0; opp < kNumPlayers; ++opp) {
+    if (opp == p) continue;
+    const int opp_units =
+        dune.TroopsInCombat(opp) + dune.DreadnoughtsInCombat(opp);
+    if (opp_units > 0 && !dune.GetPlayerIntrigues(opp).empty()) {
+      ++active_opps_with_intrigues_count;
+    }
+  }
+  const bool any_active_opp_has_intrigues =
+      (active_opps_with_intrigues_count > 0);
+  for (int opp = 0; opp < kNumPlayers; ++opp) {
+    if (opp == p) continue;
+    const int opp_troops = dune.TroopsInCombat(opp);
+    const int opp_dreads = dune.DreadnoughtsInCombat(opp);
+    const int opp_units = opp_troops + opp_dreads;
+    const int opp_intrigues = static_cast<int>(dune.GetPlayerIntrigues(opp).size());
+    const int opp_cur_str = CombatStrength(dune, opp);
+    if (opp_units == 0) {
+      opp_min[opp] = 0;
+      opp_max[opp] = 0;
+    } else {
+      const int opp_dread_str =
+          (dune.PlayerLeader(opp) == static_cast<int>(LeaderId::kRhomburVernius))
+              ? 4
+              : 3;
+      opp_max[opp] =
+          (opp_intrigues == 0) ? opp_cur_str : (opp_cur_str + 10 * opp_intrigues);
+      const bool other_opp_can_cannon_turrets =
+          (active_opps_with_intrigues_count - (opp_intrigues > 0 ? 1 : 0)) > 0;
+      const int rem_d =
+          opp_dreads - ((other_opp_can_cannon_turrets && opp_dreads > 0) ? 1 : 0);
+      const int rem_t = opp_troops;
+      const int max_self_rem = 3 * opp_intrigues;
+      if (rem_d + rem_t <= max_self_rem) {
+        opp_min[opp] = 0;
+      } else {
+        const int d_after = std::max(0, rem_d - max_self_rem);
+        const int t_after = rem_t - std::max(0, max_self_rem - rem_d);
+        opp_min[opp] = (d_after + t_after <= 0)
+            ? 0
+            : (t_after * 2 + d_after * opp_dread_str +
+               dune.CombatCardBonus(opp) + dune.CombatIntrigueBonus(opp));
+      }
+    }
+  }
+
+  // Hero upper bound on extra strength (only needed when an opponent can beat us).
+  bool our_max_bounded = true;
+  int hand_max_swords_base = 0;
+  int full_scale_assault_count = 0;
+  int intrigue_max_swords = 0;
+
+  if (dune.AgentsAvailable(p) > 0 ||
+      dune.HasPendingCombatStrengthChangingEffect(p) ||
+      dune.SetAsideCardForIlesa(p) != kInvalidCard) {
+    our_max_bounded = false;
+  }
+  if (our_max_bounded) {
+    for (int tid : dune.PlayerTechTilesOwned(p)) {
+      if (tid == 0 || tid == 4 || tid == 5 || tid == 7 || tid == 10 ||
+          tid == 12 || tid == 13 || tid == 15 || tid == 16) {
+        our_max_bounded = false;
+        break;
+      }
+    }
+  }
+  if (our_max_bounded && !dune.IsPlayerRevealed(p)) {
+    for (int card_id : p_hand) {
+      const ImperiumCard* c = FindImperiumCardById(card_id);
+      if (c == nullptr || c->reveal_card_draw > 0 || c->reveal_troops > 0) {
+        our_max_bounded = false;
+        break;
+      }
+      if (card_id == kCardEmbeddedAgent || card_id == kCardLongReach ||
+          card_id == kCardThufirHawat || card_id == kCardFreighterFleet ||
+          card_id == kCardGuildChiefAdministrator ||
+          card_id == kCardTleilaxuMaster || card_id == kCardSardaukarLegion ||
+          card_id == kCardShadoutMapes || card_id == kCardTreachery ||
+          card_id == kCardGurneyHalleck || card_id == kCardGunThopter ||
+          card_id == kCardBeneGesseritSister || card_id == kCardIxianEngineer ||
+          card_id == kCardCrysknife || card_id == kCardInTheShadows ||
+          card_id == kCardThroneRoomPolitics || card_id == kCardWebOfPower ||
+          card_id == kCardForHumanity || card_id == kCardChairdog) {
+        our_max_bounded = false;
+        break;
+      }
+      hand_max_swords_base += std::max(0, c->reveal_swords);
+      if (card_id == kCardFedaykinDeathCommando) {
+        hand_max_swords_base += 3;
+      } else if (card_id == kCardFullScaleAssault) {
+        ++full_scale_assault_count;
+      } else if (card_id == kCardImperialBashar) {
+        hand_max_swords_base += static_cast<int>(p_hand.size());
+      } else if (card_id == kCardImperialShockTrooper) {
+        hand_max_swords_base += 3;
+      } else if (card_id == kCardLisanAlGaib) {
+        hand_max_swords_base += 2;
+      } else if (card_id == kCardShaiHulud) {
+        hand_max_swords_base += 5;
+      } else if (card_id == kCardWormRiders) {
+        hand_max_swords_base += 6;
+      }
+    }
+  }
+  if (our_max_bounded) {
+    for (int cid : p_intrigues) {
+      const IntrigueCard* ic = FindIntrigueCardById(cid);
+      if (ic == nullptr || (ic->phase_mask & kIntriguePhasePlotMask) != 0) {
+        our_max_bounded = false;
+        break;
+      }
+      if ((ic->phase_mask & kIntriguePhaseCombatMask) != 0) {
+        if (cid == kIntrigueSecondWave) {
+          our_max_bounded = false;
+          break;
+        }
+        if (cid == kIntrigueCannonTurrets) {
+          bool opp_has_dread = false;
+          for (int opp = 0; opp < kNumPlayers; ++opp) {
+            if (opp != p && dune.DreadnoughtsInCombat(opp) > 0) {
+              opp_has_dread = true;
+              break;
+            }
+          }
+          if (opp_has_dread) {
+            our_max_bounded = false;
+            break;
+          }
+          intrigue_max_swords += 2;
+        } else if (cid == kIntrigueAlliedArmada) {
+          intrigue_max_swords += 7;
+        } else if (cid == kIntrigueViciousTalents) {
+          intrigue_max_swords += 6;
+        } else if (cid == kIntrigueBlackmail || cid == kIntriguePrivateArmy) {
+          intrigue_max_swords += 5;
+        } else if (cid == kIntrigueAmbush || cid == kIntrigueAdvancedWeaponry ||
+                   cid == kIntrigueCounterattack || cid == kIntrigueWarChest) {
+          intrigue_max_swords += 4;
+        } else if (cid == kIntrigueSecretForces || cid == kIntrigueMasterTactician) {
+          intrigue_max_swords += 3;
+        } else if (cid == kIntrigueFinesse || cid == kIntrigueStrategicPush ||
+                   cid == kIntrigueTiebreaker) {
+          intrigue_max_swords += 2;
+        } else if (cid == kIntrigueToTheVictor || cid == kIntrigueDemandRespect) {
+          // Post-combat rewards add 0 swords.
+        } else {
+          intrigue_max_swords += std::max(7, ic->combat_strength_bonus);
+        }
+      }
+    }
+  }
+
+  const int dread_str =
+      (dune.PlayerLeader(p) == static_cast<int>(LeaderId::kRhomburVernius)) ? 4
+                                                                            : 3;
+  const int cur_t = dune.TroopsInCombat(p);
+  const int cur_d = dune.DreadnoughtsInCombat(p);
+  const int cur_bonus = dune.CombatCardBonus(p) + dune.CombatIntrigueBonus(p);
+
+  auto min_strength = [&](int d, int t) -> int {
+    const int tot_t = cur_t + t;
+    const int tot_d = cur_d + d;
+    if (tot_t + tot_d == 0) return 0;
+    if (any_active_opp_has_intrigues && tot_d > 0) {
+      if (tot_t == 0 && tot_d == 1) return 0;
+      return tot_t * 2 + (tot_d - 1) * dread_str + cur_bonus;
+    }
+    return tot_t * 2 + tot_d * dread_str + cur_bonus;
+  };
+
+  static constexpr int kInfStrength = 1000000;
+  auto max_strength = [&](int d, int t) -> int {
+    if (!our_max_bounded) return kInfStrength;
+    const int tot_t = cur_t + t;
+    const int tot_d = cur_d + d;
+    if (tot_t + tot_d == 0) return 0;
+    return tot_t * 2 + tot_d * dread_str + cur_bonus + hand_max_swords_base +
+           full_scale_assault_count * dread_str * tot_d + intrigue_max_swords;
+  };
+
+  for (int d = 0; d < 3; ++d) {
+    const auto& ts = commits_by_d[d];
+    for (size_t hi_idx = 1; hi_idx < ts.size(); ++hi_idx) {
+      const int t_hi = ts[hi_idx];
+      if (unflipped_baron && t_hi >= 4) {
+        continue;
+      }
+      const int s_max_hi = max_strength(d, t_hi);
+      for (size_t lo_idx = 0; lo_idx < hi_idx; ++lo_idx) {
+        const int t_lo = ts[lo_idx];
+        if (conflict_awards_intrigue &&
+            (cur_t + t_hi >= 3) && (cur_t + t_lo < 3)) {
+          continue;
+        }
+        if (can_draw_precombat_intrigue &&
+            (cur_t + t_hi >= 2) && (cur_t + t_lo < std::min(4, cur_t + t_hi))) {
+          continue;
+        }
+        if ((cur_t + t_lo + cur_d + d == 0) &&
+            (!p_intrigues.empty() || !our_max_bounded)) {
+          continue;
+        }
+        if (any_active_opp_has_intrigues && (cur_d + d > 0) &&
+            (cur_t + t_lo == 0)) {
+          continue;
+        }
+        const int s_min_lo = min_strength(d, t_lo);
+        bool rank_invariant = true;
+        for (int opp = 0; opp < kNumPlayers; ++opp) {
+          if (opp == p) continue;
+          if (!((s_min_lo > opp_max[opp]) || (s_max_hi < opp_min[opp]))) {
+            rank_invariant = false;
+            break;
+          }
+        }
+        if (rank_invariant) {
+          const Action a_hi = kActionCombatCommit0 + d * 13 + t_hi;
+          const Action a_lo = kActionCombatCommit0 + d * 13 + t_lo;
+          remap.emplace(a_hi, a_lo);
+          break;
+        }
+      }
+    }
+  }
+  return remap;
+}
+
+inline ActionsAndProbs FoldDominatedCombatCommitPrior(
+    const ActionsAndProbs& raw_prior,
+    const std::unordered_map<Action, Action>& remap) {
+  if (remap.empty()) return raw_prior;
+  std::unordered_map<Action, double> folded_bonus;
+  for (const auto& ap : raw_prior) {
+    auto it = remap.find(ap.first);
+    if (it != remap.end()) {
+      folded_bonus[it->second] += ap.second;
+    }
+  }
+  ActionsAndProbs out;
+  out.reserve(raw_prior.size());
+  for (const auto& ap : raw_prior) {
+    if (remap.count(ap.first) > 0) {
+      out.emplace_back(ap.first, 0.0);
+    } else {
+      double p = ap.second;
+      auto b_it = folded_bonus.find(ap.first);
+      if (b_it != folded_bonus.end()) {
+        p += b_it->second;
+      }
+      out.emplace_back(ap.first, p);
+    }
+  }
+  return out;
+}
+
+inline std::vector<std::pair<Action, double>> PruneDominatedCombatCommitCandidates(
+    const DuneImperiumState* dune,
+    Player p,
+    const std::vector<Action>& legal,
+    const std::vector<std::pair<Action, double>>& sorted_by_prior,
+    std::unordered_map<Action, Action>* out_remap = nullptr) {
+  if (dune == nullptr) return sorted_by_prior;
+  std::unordered_map<Action, Action> remap =
+      ComputeDominatedCombatCommitRemap(*dune, p, legal);
+  if (out_remap != nullptr) {
+    *out_remap = remap;
+  }
+  if (remap.empty()) return sorted_by_prior;
+
+  std::unordered_map<Action, double> folded_bonus;
+  for (const auto& [act, prob] : sorted_by_prior) {
+    auto it = remap.find(act);
+    if (it != remap.end()) {
+      folded_bonus[it->second] += prob;
+    }
+  }
+
+  std::vector<std::pair<Action, double>> pruned;
+  pruned.reserve(sorted_by_prior.size());
+  for (const auto& [act, prob] : sorted_by_prior) {
+    if (remap.count(act) > 0) continue;
+    double p_eff = prob;
+    auto b_it = folded_bonus.find(act);
+    if (b_it != folded_bonus.end()) {
+      p_eff += b_it->second;
+    }
+    pruned.emplace_back(act, p_eff);
+  }
+  std::sort(pruned.begin(), pruned.end(),
+            [](const auto& a, const auto& b) {
+              if (a.second != b.second) return a.second > b.second;
+              return a.first < b.first;
+            });
+  return pruned;
 }
 
 inline std::pair<std::vector<Action>, std::vector<double>>
@@ -503,7 +952,10 @@ inline int RunClockedPairedRolloutStage(
     double win_speed_tiebreak_eps = 0.0,
     const EndgamePly2Config* ply2_cfg = nullptr,
     const IntrigueBeliefConfig* belief_cfg = nullptr,
-    const std::atomic<bool>* cancel_flag = nullptr) {
+    const std::atomic<bool>* cancel_flag = nullptr,
+    std::vector<std::vector<NextRoundProbeCapture>>* out_next_round_probes = nullptr,
+    bool capture_boundary_obs = false,
+    double hybrid_terminal_alpha = 1.0) {
   const size_t num_cands = candidate_indices.size();
   if (planned_worlds <= 0 || num_cands == 0 ||
       (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
@@ -512,6 +964,17 @@ inline int RunClockedPairedRolloutStage(
   const int W = std::max(1, max_inflight_worlds);
 
   auto shared = std::make_shared<ClockedStageSharedState>(planned_worlds, num_cands);
+  const int root_start_round = (dune != nullptr) ? dune->GetCurrentRound() : 1;
+  if (out_next_round_probes != nullptr) {
+    shared->probes.assign(
+        planned_worlds, std::vector<NextRoundProbeCapture>(num_cands));
+    for (int w = 0; w < planned_worlds; ++w) {
+      for (size_t slot = 0; slot < num_cands; ++slot) {
+        shared->probes[w][slot].capture_boundary_obs = capture_boundary_obs;
+        shared->probes[w][slot].root_start_round = root_start_round;
+      }
+    }
+  }
   std::vector<std::future<void>> futures;
   futures.reserve(planned_worlds * num_cands);
 
@@ -593,10 +1056,13 @@ inline int RunClockedPairedRolloutStage(
           adjusted_evaluator = active_evaluator;
         }
 
+        NextRoundProbeCapture* probe_ptr =
+            shared->probes.empty() ? nullptr : &shared->probes[w][slot];
         futures.push_back(SearchRolloutThreadPool::Instance().Submit(
             [shared, s_ptr, sim_state = std::move(sim_state), search_player, active_evaluator,
              s_seed, crn_mode, sample_opponent_leader_draft, stage_deadline_tp,
-             win_speed_tiebreak_eps, ply2_cfg, cancel_flag, w, slot]() mutable {
+             win_speed_tiebreak_eps, ply2_cfg, cancel_flag, w, slot, probe_ptr,
+             hybrid_terminal_alpha, root_start_round]() mutable {
               SlotReleaseGuard guard{shared, w, active_evaluator, false};
               if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
                 shared->trajs[w][slot].aborted_by_deadline = true;
@@ -610,7 +1076,7 @@ inline int RunClockedPairedRolloutStage(
                   sample_opponent_leader_draft, &stage_deadline_tp,
                   /*out_steps=*/nullptr, /*out_nn_evals=*/nullptr,
                   /*center_4seat_leaf_values=*/false, win_speed_tiebreak_eps,
-                  ply2_cfg);
+                  ply2_cfg, probe_ptr, hybrid_terminal_alpha, root_start_round);
               if (shared->trajs[w][slot].aborted_by_deadline) {
                 shared->any_aborted.store(true, std::memory_order_relaxed);
               }
@@ -669,6 +1135,9 @@ inline int RunClockedPairedRolloutStage(
     std::rethrow_exception(first_exception);
   }
 
+  if (out_next_round_probes != nullptr) {
+    out_next_round_probes->assign(ordered_candidates.size(), {});
+  }
   int kept_worlds = 0;
   for (int w = 0; w < launched_worlds; ++w) {
     bool world_ok = true;
@@ -702,6 +1171,10 @@ inline int RunClockedPairedRolloutStage(
                                    shared->trajs[w][slot].terminal_utility);
       }
       per_candidate_rollouts[c_idx].push_back(shared->trajs[w][slot].terminal_utility);
+      if (out_next_round_probes != nullptr && !shared->probes.empty()) {
+        (*out_next_round_probes)[c_idx].push_back(
+            std::move(shared->probes[w][slot]));
+      }
     }
     ++kept_worlds;
   }
@@ -728,9 +1201,11 @@ inline void RunUnboundedPairedRolloutTasks(
     const std::vector<Action>& graft_actions,
     double win_speed_tiebreak_eps,
     const EndgamePly2Config* eff_ply2,
-    const IntrigueBeliefConfig* belief_cfg) {
+    const IntrigueBeliefConfig* belief_cfg,
+    double hybrid_terminal_alpha = 1.0) {
   std::vector<RolloutTask> tasks;
   tasks.reserve(candidate_indices.size() * num_worlds);
+  const int root_start_round = (dune != nullptr) ? dune->GetCurrentRound() : 1;
 
   for (size_t c_idx : candidate_indices) {
     const Action cand_a = ordered_candidates[c_idx];
@@ -775,7 +1250,8 @@ inline void RunUnboundedPairedRolloutTasks(
     auto* active_evaluator = evaluators.empty() ? nullptr : evaluators[i % evaluators.size()].get();
     futures.push_back(SearchRolloutThreadPool::Instance().Submit(
         [prebuilt_ptr, root_state_ptr, dune, cand_a, graft_a, second_a, wseed, search_player,
-         active_evaluator, crn_mode, win_speed_tiebreak_eps, eff_ply2, belief_cfg]() {
+         active_evaluator, crn_mode, win_speed_tiebreak_eps, eff_ply2, belief_cfg,
+         hybrid_terminal_alpha, root_start_round]() {
           ActiveRolloutReleaseGuard guard{active_evaluator};
           std::unique_ptr<State> sim_state;
           State* s_ptr = prebuilt_ptr;
@@ -797,7 +1273,8 @@ inline void RunUnboundedPairedRolloutTasks(
               /*sample_opponent_leader_draft=*/false, /*deadline=*/nullptr,
               /*out_steps=*/nullptr, /*out_nn_evals=*/nullptr,
               /*center_4seat_leaf_values=*/false, win_speed_tiebreak_eps,
-              eff_ply2);
+              eff_ply2, /*next_round_probe=*/nullptr,
+              hybrid_terminal_alpha, root_start_round);
         }));
   }
 
@@ -849,7 +1326,8 @@ inline bool ShouldEarlyStopTwoArmStage2(
     double prior_penalty_best,
     size_t second_best_c_idx,
     double prior_penalty_second,
-    const SHStage2Config& sh_s2_cfg) {
+    const SHStage2Config& sh_s2_cfg,
+    bool is_combat_or_commit = false) {
   const int early_stop_min_worlds =
       std::max(2, sh_s2_cfg.stage2_early_stop_min_worlds);
   if (stage2_cands.size() != 2 || s2_done < early_stop_min_worlds) {
@@ -859,12 +1337,19 @@ inline bool ShouldEarlyStopTwoArmStage2(
   const double eff_prior_pen =
       (active_cand == second_best_c_idx) ? prior_penalty_second : prior_penalty_best;
   const double s2_margin_est = base_s2_margin_est + eff_prior_pen;
+  const bool high_cert_allowed =
+      (sh_s2_cfg.high_cert_override_margin > 0.0) &&
+      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+  const double futility_margin_est = high_cert_allowed
+      ? std::min(s2_margin_est,
+                 sh_s2_cfg.high_cert_override_margin + eff_prior_pen)
+      : s2_margin_est;
   const PairedEbDiffStats cur_s2_stats = ComputePairedEbDiffStats(
       per_candidate_rollouts[active_cand].data() + r_stage1_done,
       per_candidate_rollouts[0].data() + r_stage1_done,
       s2_done);
   return cur_s2_stats.se_eb > 0.0 &&
-         (cur_s2_stats.mean_d + 3.5 * cur_s2_stats.se_eb < s2_margin_est ||
+         (cur_s2_stats.mean_d + 3.5 * cur_s2_stats.se_eb < futility_margin_est ||
           cur_s2_stats.mean_d - 4.0 * cur_s2_stats.se_eb > s2_margin_est);
 }
 
@@ -904,7 +1389,8 @@ inline int RunSHStage1ClockedWaves(
     const EndgamePly2Config* eff_ply2_s1,
     const IntrigueBeliefConfig* belief_cfg,
     int initial_seed_offset = 0,
-    const std::atomic<bool>* cancel_flag = nullptr) {
+    const std::atomic<bool>* cancel_flag = nullptr,
+    double hybrid_terminal_alpha = 1.0) {
   const int pre_s1 = per_candidate_rollouts.empty()
       ? 0
       : static_cast<int>(per_candidate_rollouts[0].size());
@@ -938,7 +1424,9 @@ inline int RunSHStage1ClockedWaves(
         stage1_deadline, active_tree, per_candidate_rollouts,
         new_rollouts_executed, s1_inflight, /*resample_from_infostate=*/true,
         &second_actions, &graft_actions,
-        win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
+        win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag,
+        /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+        hybrid_terminal_alpha);
     return s1_waves_completed;
   }
 
@@ -955,7 +1443,9 @@ inline int RunSHStage1ClockedWaves(
       new_rollouts_executed, std::min(s1_inflight, w0),
       /*resample_from_infostate=*/true,
       &second_actions, &graft_actions,
-      win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
+      win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag,
+      /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+      hybrid_terminal_alpha);
 
   int s1_done = per_candidate_rollouts.empty()
       ? 0
@@ -999,7 +1489,9 @@ inline int RunSHStage1ClockedWaves(
           new_rollouts_executed, std::min(s1_inflight, next_w),
           /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag);
+          win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg, cancel_flag,
+          /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+          hybrid_terminal_alpha);
       s1_done = static_cast<int>(per_candidate_rollouts[0].size());
       const int kept_s1 = s1_done - before_s1;
       const double s1_wt_ms = std::chrono::duration<double, std::milli>(
@@ -1054,7 +1546,9 @@ inline void RunSHStage2ClockedWaves(
     int initial_seed_offset = -1,
     const std::vector<size_t>* initial_stage2_cands = nullptr,
     double s1_ms_per_sim_override = -1.0,
-    const std::atomic<bool>* cancel_flag = nullptr) {
+    const std::atomic<bool>* cancel_flag = nullptr,
+    double hybrid_terminal_alpha = 1.0,
+    bool is_combat_or_commit = false) {
   if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
     return;
   }
@@ -1097,7 +1591,9 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag,
+          /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+          hybrid_terminal_alpha);
       return;
     }
     const int prune_thresh = std::max(2, sh_s2_cfg.three_arm_min_prune_worlds);
@@ -1110,7 +1606,9 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag,
+          /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+          hybrid_terminal_alpha);
       seed_offset += r_prune_rem;
       if (kept_prune < r_prune_rem ||
           (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed))) {
@@ -1131,7 +1629,9 @@ inline void RunSHStage2ClockedWaves(
           final_deadline, active_tree, per_candidate_rollouts,
           new_rollouts_executed, s2_inflight, /*resample_from_infostate=*/true,
           &second_actions, &graft_actions,
-          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
+          win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag,
+          /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+          hybrid_terminal_alpha);
     }
     return;
   }
@@ -1164,7 +1664,7 @@ inline void RunSHStage2ClockedWaves(
     if (ShouldEarlyStopTwoArmStage2(
             stage2_cands, per_candidate_rollouts, r_stage1_done, s2_done_now,
             base_s2_margin_est, prior_penalty_best, second_best_c_idx,
-            prior_penalty_second, sh_s2_cfg)) {
+            prior_penalty_second, sh_s2_cfg, is_combat_or_commit)) {
       break;
     }
     const double rem_ms = std::max(0.0, 0.955 * max_time_ms - total_elapsed_ms);
@@ -1190,7 +1690,9 @@ inline void RunSHStage2ClockedWaves(
         new_rollouts_executed, std::min(s2_inflight, wave_worlds),
         /*resample_from_infostate=*/true,
         &second_actions, &graft_actions,
-        win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag);
+        win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg, cancel_flag,
+        /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+        hybrid_terminal_alpha);
     const int wave_kept =
         static_cast<int>(per_candidate_rollouts[0].size()) - before_size;
     const double wt_ms = std::chrono::duration<double, std::milli>(

@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -82,6 +83,19 @@ struct RolloutTrajectory {
   bool aborted_by_deadline = false;
   int steps = 0;
   int nn_evals = 0;
+};
+
+struct NextRoundProbeCapture {
+  bool capture_boundary_obs = false;
+  int root_start_round = -1;
+  bool reached_next_round = false;
+  bool reached_next_round_hero = false;
+  int boundary_round = 0;
+  int hero_v_round = 0;
+  int hero_garrison_troops = -1;
+  int hero_intrigue_count = -1;
+  double next_round_v_scaled = 0.0;
+  std::array<std::string, 4> boundary_obs;
 };
 
 inline constexpr double kDefaultEbVarFloor = 0.04;
@@ -324,6 +338,24 @@ inline OpponentIntrigueEvidence ComputeOpponentIntrigueEvidenceFromHistory(
   std::array<int, 4> close_passes = {0, 0, 0, 0};
 
   for (Action act : target_state.History()) {
+    if (replay->IsTerminal() ||
+        replay->CurrentPlayer() == kSimultaneousPlayerId) {
+      return OpponentIntrigueEvidence{};
+    }
+    if (replay->IsChanceNode()) {
+      const ActionsAndProbs outcomes = replay->ChanceOutcomes();
+      const bool found = std::any_of(
+          outcomes.begin(), outcomes.end(),
+          [act](const auto& ap) { return ap.first == act; });
+      if (!found) {
+        return OpponentIntrigueEvidence{};
+      }
+    } else {
+      const std::vector<Action> legal = replay->LegalActions();
+      if (std::find(legal.begin(), legal.end(), act) == legal.end()) {
+        return OpponentIntrigueEvidence{};
+      }
+    }
     const auto* d = dynamic_cast<const dune_imperium::DuneImperiumState*>(replay.get());
     if (d != nullptr && d->phase() == dune_imperium::GamePhase::kCombat &&
         act == dune_imperium::kActionCombatPass) {

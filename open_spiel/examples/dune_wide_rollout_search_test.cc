@@ -17,6 +17,7 @@
 
 #include <ATen/Parallel.h>
 
+#include "open_spiel/examples/dune_compound_turn_stats.h"
 #include "open_spiel/examples/dune_endgame_subgame_resolver.h"
 #include "open_spiel/examples/dune_ftt_network.h"
 #include "open_spiel/examples/dune_ftt_search_evaluator.h"
@@ -5836,6 +5837,849 @@ void TimeBudget75sAndStockfishAllocationTest(
   std::filesystem::remove_all(temp_dir);
 }
 
+void NoSubstantiveCombatChoiceSkipsSearchTest(
+    const std::shared_ptr<const Game>& game) {
+  std::unique_ptr<State> state = game->NewInitialState();
+  auto* dune = dynamic_cast<DuneImperiumState*>(state.get());
+  SPIEL_CHECK_TRUE(dune != nullptr);
+  for (int step = 0;
+       step < 200 && !state->IsTerminal() &&
+       dune->phase() != GamePhase::kAgentTurns;
+       ++step) {
+    if (state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    } else {
+      const auto leg = state->LegalActions();
+      if (leg.empty()) break;
+      state->ApplyAction(leg.front());
+    }
+  }
+  while (state->IsChanceNode() && !state->IsTerminal()) {
+    state->ApplyAction(state->ChanceOutcomes().front().first);
+  }
+  SPIEL_CHECK_TRUE(!dune->IsTerminal());
+  SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+  const Player hero = dune->CurrentPlayer();
+  SPIEL_CHECK_GE(hero, 0);
+
+  dune->SetLeaderForTesting(hero, static_cast<int>(LeaderId::kPaulAtreides));
+  dune->SetPhaseForTesting(GamePhase::kCombat);
+  dune->SetPlayerTroopsInCombatForTesting(hero, 1);
+  dune->SetPlayerTroopsInCombatForTesting((hero + 1) % 4, 1);
+  // Plot intrigue only (no combat intrigues): combat options must be pass + Paul peek only.
+  dune->SetPlayerIntrigueHandForTesting(hero, {kIntrigueBribery});
+
+  const auto legal = state->LegalActions();
+  SPIEL_CHECK_EQ(legal.size(), 2u);
+  SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(), kActionCombatPass) !=
+                   legal.end());
+  SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(),
+                             kActionLeaderPeekPaul) != legal.end());
+  SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(),
+                             kActionFamilyAtomics) == legal.end());
+
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_no_combat_choice_skip_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const auto checkpoint = (temp_dir / "tiny.pt").string();
+    auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+        kLegacyInformationStateSize, /*hidden_dim=*/16,
+        kNumDistinctPlayerActions, /*num_blocks=*/1);
+    {
+      torch::NoGradGuard no_grad;
+      for (auto& parameter : model->parameters()) parameter.zero_();
+    }
+    torch::save(model, checkpoint);
+    {
+      const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+      std::ofstream metadata(temp_dir / "tiny.json");
+      metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+               << ",\"hidden_dim\":16,\"num_blocks\":1,"
+               << "\"market_appendix_mode\":\"none\","
+               << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+               << "\"enable_semantic_scorer\":false}\n";
+    }
+    DuneAdaptiveRolloutSession session(
+        checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261209ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+
+    DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+    session.ApplySessionConfig(cfg);
+    const auto res_v1 = session.Search(*state, 42000.0);
+    SPIEL_CHECK_EQ(res_v1.simulations_completed, 0);
+    SPIEL_CHECK_TRUE(res_v1.used_fallback);
+
+    session.DiscardPendingAction();
+    cfg.search_v2 = true;
+    session.ApplySessionConfig(cfg);
+    const auto res_v2 = session.Search(*state, 42000.0);
+    SPIEL_CHECK_EQ(res_v2.simulations_completed, 0);
+    SPIEL_CHECK_TRUE(res_v2.used_fallback);
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
+void HistoryReplayDivergenceSafetyTest(
+    const std::shared_ptr<const Game>& game) {
+  auto state = game->NewInitialState();
+  auto* dune = dynamic_cast<DuneImperiumState*>(state.get());
+  SPIEL_CHECK_TRUE(dune != nullptr);
+
+  // Reproduce the Steam Bridge pre-game [t] injection: fill tech market
+  // before initial setup deals tech slots so AdvanceInitialSetup skips those
+  // 3 chance nodes, making state->History() omit the 3 tech deals.
+  dune->SetTechMarketForTesting(0, kTechDisposalFacility);
+  dune->SetTechMarketForTesting(1, kTechHoltzmanEngine);
+  dune->SetTechMarketForTesting(2, kTechMinimicFilm);
+
+  for (int steps = 0;
+       steps < 400 && !state->IsTerminal() &&
+       !( !state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
+          dune->GetCurrentRound() >= 2 );
+       ++steps) {
+    if (state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    } else {
+      const auto legal = state->LegalActions();
+      SPIEL_CHECK_FALSE(legal.empty());
+      state->ApplyAction(legal.front());
+    }
+  }
+  while (!state->IsTerminal() && state->IsChanceNode()) {
+    state->ApplyAction(state->ChanceOutcomes().front().first);
+  }
+  SPIEL_CHECK_FALSE(state->IsTerminal());
+  SPIEL_CHECK_GE(state->CurrentPlayer(), 0);
+
+  // Must not throw SpielFatalError on diverged initial-setup history.
+  const auto ev =
+      ComputeOpponentIntrigueEvidenceFromHistory(*state, state->CurrentPlayer());
+  for (int p = 0; p < 4; ++p) {
+    SPIEL_CHECK_GE(ev.mean_age[p], 0.0);
+    SPIEL_CHECK_GE(ev.close_passes[p], 0);
+  }
+
+  // Verify PredictFttOpponentBeliefsFromHistory also returns false safely
+  // without throwing SpielFatalError on the exact diverged history.
+  dune_ftt::FttConfig ftt_cfg;
+  ftt_cfg.d_model = 16;
+  ftt_cfg.num_layers = 1;
+  ftt_cfg.num_heads = 2;
+  ftt_cfg.ffn_mult = 2;
+  ftt_cfg.entity_embed_dim = 8;
+  ftt_cfg.temporal_window = 4;
+  ftt_cfg.use_privileged_critic = false;
+  ftt_cfg.enable_q_head = false;
+  ftt_cfg.opponent_belief_dim = dune_ftt::kFttOpponentBeliefDim;
+  auto ftt_actor = std::make_shared<dune_ftt::DuneFttActorImpl>(ftt_cfg);
+  ftt_actor->to(torch::kCPU);
+  ftt_actor->eval();
+  std::array<float, 3 * dune_ftt::kFttOpponentBeliefDim> logits{};
+  const bool ok = dune_ftt::PredictFttOpponentBeliefsFromHistory(
+      ftt_actor, ftt_cfg, torch::kCPU, torch::kFloat32, *state,
+      state->CurrentPlayer(), &logits);
+  SPIEL_CHECK_FALSE(ok);
+}
+
+void CombatCommitDominancePruningTest(
+    const std::shared_ptr<const Game>& game) {
+  auto commit_action = [](int d, int t) -> Action {
+    return kActionCombatCommit0 + d * 13 + t;
+  };
+  int non_intrigue_conflict_id = -1;
+  int intrigue_conflict_id = -1;
+  for (int cid = 0; cid < 30; ++cid) {
+    const ConflictCard* c = FindConflictById(cid);
+    if (c == nullptr) continue;
+    bool has_intr = false;
+    for (int rank = 0; rank < 3; ++rank) {
+      const int nc = std::min(c->rewards[rank].num_choices, 4);
+      for (int i = 0; i < nc; ++i) {
+        if (c->rewards[rank].choices[i].intrigue_draws > 0) {
+          has_intr = true;
+        }
+      }
+    }
+    if (has_intr && intrigue_conflict_id < 0) intrigue_conflict_id = cid;
+    if (!has_intr && non_intrigue_conflict_id < 0) non_intrigue_conflict_id = cid;
+  }
+  SPIEL_CHECK_GE(non_intrigue_conflict_id, 0);
+  SPIEL_CHECK_GE(intrigue_conflict_id, 0);
+
+  auto prepare_clean_commit_state = [&](int garrison_t, int gained_t,
+                                        int garrison_d = 0,
+                                        int gained_d = 0) {
+    auto state =
+        BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetLeaderForTesting(0, static_cast<int>(LeaderId::kPaulAtreides));
+    dune->SetPlayerAgentsRemainingForTesting(0, 0);
+    dune->SetPlayerHandForTesting(0, {});
+    dune->SetPlayerIntriguesForTesting(0, {});
+    dune->SetTechTilesOwnedForTesting(0, {});
+    dune->SetPlayerRevealedForTesting(0, false);
+    dune->SetPlayerTroopsInCombatForTesting(0, 0);
+    dune->SetPlayerDreadnoughtsInCombatForTesting(0, 0);
+    dune->SetCombatCardBonusForTesting(0, 0);
+    dune->SetCombatIntrigueBonusForTesting(0, 0);
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetCurrentConflictForTesting(non_intrigue_conflict_id);
+    for (int opp = 1; opp < 4; ++opp) {
+      dune->SetLeaderForTesting(opp, static_cast<int>(LeaderId::kPaulAtreides));
+      dune->SetPlayerRevealedForTesting(opp, true);
+      dune->SetRevealDoneForTesting(opp, true);
+      dune->SetPlayerTroopsInCombatForTesting(opp, 0);
+      dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
+      dune->SetCombatCardBonusForTesting(opp, 0);
+      dune->SetCombatIntrigueBonusForTesting(opp, 0);
+      dune->SetPlayerIntriguesForTesting(opp, {});
+    }
+    dune->SetPlayerTroopsInGarrisonForTesting(0, garrison_t);
+    dune->SetPlayerTroopsGainedThisTurnForTesting(0, gained_t);
+    dune->SetPlayerDreadnoughtsInGarrisonForTesting(0, garrison_d);
+    dune->SetPlayerDreadnoughtsGainedThisTurnForTesting(0, gained_d);
+    dune->BeginPendingCombatCommitForTesting(0);
+    return state;
+  };
+
+  // Case 1: Unopposed 1st place (Round 4 Experimentation scenario).
+  // Opponents revealed with 0 units, pending research reward = 1, agents = 0.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/1,
+                                            /*garrison_d=*/1, /*gained_d=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPendingRewardResearchForTesting(0, 1);
+    const auto legal = state->LegalActions();
+    SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(), commit_action(1, 2)) !=
+                     legal.end());
+    const auto remap = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+    SPIEL_CHECK_EQ(remap.at(commit_action(1, 1)), commit_action(1, 0));
+    SPIEL_CHECK_EQ(remap.at(commit_action(1, 2)), commit_action(1, 0));
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 0)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 1)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(1, 0)), 0u);
+
+    TablePriorEvaluator eval({
+        {commit_action(0, 2), 0.62},
+        {commit_action(0, 1), 0.15},
+        {commit_action(1, 0), 0.13},
+        {commit_action(0, 0), 0.10},
+    });
+    const auto raw_prior = eval.Prior(*state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, legal);
+    const auto setup = BuildSHCandidateSetup(
+        *state, dune, /*search_player=*/0, legal, raw_prior, sorted, &eval,
+        /*fixed_top_k=*/5, /*all_buy_candidates=*/false,
+        /*rescue_optional_abilities=*/false, /*forced_include_action=*/kInvalidAction,
+        MacroSpaceConfig{}, /*prior_log_ratio_weight=*/0.02,
+        /*stage1_high_conf_prior_skip=*/0.95, &eval);
+    SPIEL_CHECK_TRUE(std::find(setup.ordered_candidates.begin(),
+                               setup.ordered_candidates.end(),
+                               commit_action(0, 2)) ==
+                     setup.ordered_candidates.end());
+    SPIEL_CHECK_EQ(setup.ordered_candidates[0], commit_action(0, 1));
+    SPIEL_CHECK_LT(std::abs(setup.candidate_priors[0] - 0.77), 1e-4);
+
+    // Also verify FinalizeTreeReuseOrFallback refuses dominated commits even
+    // when the inherited tree has high utility/visits on commit(0, 2).
+    TurnSearchTree tree;
+    for (int r = 0; r < 24; ++r) {
+      tree.RecordRollout(commit_action(0, 2), {}, 2.0);
+      tree.RecordRollout(commit_action(0, 1), {}, 1.0);
+    }
+    const ActionsAndProbs eff_prior =
+        FoldDominatedCombatCommitPrior(raw_prior, remap);
+    DuneSearchResult fb_res;
+    fb_res.diagnostics.visit_counts.assign(legal.size(), 0);
+    fb_res.diagnostics.q_values.assign(legal.size(), 0.0);
+    dune_search_session_internal::FinalizeTreeReuseOrFallback(
+        &tree, legal, commit_action(0, 1), eff_prior, /*search_v2=*/false,
+        /*live_deadline_starved=*/false, 1000.0, 1000.0, fb_res, &remap);
+    SPIEL_CHECK_NE(fb_res.diagnostics.selected_action, commit_action(0, 2));
+    SPIEL_CHECK_EQ(fb_res.diagnostics.selected_action, commit_action(0, 1));
+  }
+
+  // Case 2: Locked 2nd place (cannot beat Opp 1=12 even with Dagger +1 sword).
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerTroopsInCombatForTesting(1, 6);  // 12 strength, 0 intrigues
+    dune->SetPlayerHandForTesting(0, {kCardDagger, kCardConvincingArgument});
+    const auto legal = state->LegalActions();
+    const auto remap = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 0)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 1)), 0u);
+  }
+
+  // Case 3: Agents remaining > 0 blocks 2nd-place pruning.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerTroopsInCombatForTesting(1, 6);
+    dune->SetPlayerAgentsRemainingForTesting(0, 1);
+    const auto legal = state->LegalActions();
+    const auto remap = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_TRUE(remap.empty());
+  }
+
+  // Case 4: Tie-for-1st denial preserved; solo-1st over-commit pruned.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/4, /*gained_t=*/4);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerTroopsInCombatForTesting(1, 2);  // 4 strength, 0 intrigues
+    const auto legal = state->LegalActions();
+    const auto remap = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 2)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 3)), 0u);
+    SPIEL_CHECK_EQ(remap.at(commit_action(0, 4)), commit_action(0, 3));
+  }
+
+  // Case 5: Hopeless 4th place (Opp=12, 10, 8; all 0 intrigues).
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerTroopsInCombatForTesting(1, 6);  // 12
+    dune->SetPlayerTroopsInCombatForTesting(2, 5);  // 10
+    dune->SetPlayerTroopsInCombatForTesting(3, 4);  // 8
+    const auto legal = state->LegalActions();
+    const auto remap_no_intr = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap_no_intr.at(commit_action(0, 1)), commit_action(0, 0));
+    SPIEL_CHECK_EQ(remap_no_intr.at(commit_action(0, 2)), commit_action(0, 0));
+
+    // With combat intrigue (+2 max -> 4+2=6 < 8): t=1 preserved for intrigue
+    // combat entry, t=2 still pruned to t=1.
+    dune->SetPlayerIntriguesForTesting(0, {kIntrigueTiebreaker});
+    const auto remap_with_intr = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap_with_intr.count(commit_action(0, 1)), 0u);
+    SPIEL_CHECK_EQ(remap_with_intr.at(commit_action(0, 2)), commit_action(0, 1));
+  }
+
+  // Case 6: Opponent not finished revealing -> no pruning.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetRevealDoneForTesting(1, false);
+    const auto legal = state->LegalActions();
+    SPIEL_CHECK_TRUE(ComputeDominatedCombatCommitRemap(*dune, 0, legal).empty());
+  }
+
+  // Case 7: Active opponent with intrigue.
+  {
+    // (7a) Opp 1 has 3 troops (6 str) + 1 intrigue -> opp_min = 0 -> no pruning.
+    auto state_a = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune_a = static_cast<DuneImperiumState*>(state_a.get());
+    dune_a->SetPlayerTroopsInCombatForTesting(1, 3);
+    dune_a->SetPlayerIntriguesForTesting(1, {kIntrigueAmbush});
+    SPIEL_CHECK_TRUE(
+        ComputeDominatedCombatCommitRemap(*dune_a, 0, state_a->LegalActions())
+            .empty());
+
+    // (7b) Opp 1 has 7 troops (14 str) + 1 intrigue -> opp_min = 8 > 4.
+    // d=1,t=1 NOT pruned into d=1,t=0 (protects against Cannon Turrets);
+    // d=0,t=2 IS pruned into d=0,t=1.
+    auto state_b = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0,
+                                              /*garrison_d=*/1, /*gained_d=*/0);
+    auto* dune_b = static_cast<DuneImperiumState*>(state_b.get());
+    dune_b->SetPlayerTroopsInCombatForTesting(1, 7);
+    dune_b->SetPlayerIntriguesForTesting(1, {kIntrigueAmbush});
+    const auto remap_b =
+        ComputeDominatedCombatCommitRemap(*dune_b, 0, state_b->LegalActions());
+    SPIEL_CHECK_EQ(remap_b.count(commit_action(1, 1)), 0u);
+    SPIEL_CHECK_EQ(remap_b.at(commit_action(0, 2)), commit_action(0, 1));
+  }
+
+  // Case 8: Multi-troop trigger guards and boundary preservation.
+  {
+    // Intrigues & Negotiated Withdrawal block pruning.
+    for (int intr_id : {kIntrigueGruesomeSacrifice, kIntrigueEconomicPositioning,
+                        kIntrigueStagedIncident, kIntrigueHarvestCells,
+                        kIntrigueDiversion}) {
+      auto state = prepare_clean_commit_state(/*garrison_t=*/3, /*gained_t=*/1);
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      dune->SetPlayerIntriguesForTesting(0, {intr_id});
+      SPIEL_CHECK_TRUE(
+          ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions())
+              .empty());
+    }
+    {
+      auto state = prepare_clean_commit_state(/*garrison_t=*/3, /*gained_t=*/1);
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      dune->SetPlayerHandForTesting(0, {kCardNegotiatedWithdrawal});
+      SPIEL_CHECK_TRUE(
+          ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions())
+              .empty());
+    }
+
+    // Active Desert Ambush blocks pruning.
+    {
+      auto state = game->NewInitialState();
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      for (int steps = 0;
+           steps < 400 && !state->IsTerminal() &&
+           dune->phase() != GamePhase::kAgentTurns;
+           ++steps) {
+        state->ApplyAction(state->IsChanceNode()
+                               ? state->ChanceOutcomes().front().first
+                               : state->LegalActions().front());
+      }
+      while (state->IsChanceNode() && !state->IsTerminal()) {
+        state->ApplyAction(state->ChanceOutcomes().front().first);
+      }
+      SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+      const Player p0 = state->CurrentPlayer();
+      dune->SetPlayerHandForTesting(p0, {kCardDesertAmbush});
+      dune->SetPlayerTroopsInGarrisonForTesting(p0, 3);
+      for (int opp = 0; opp < 4; ++opp) {
+        if (opp != p0) {
+          dune->SetPlayerRevealedForTesting(opp, true);
+          dune->SetRevealDoneForTesting(opp, true);
+          dune->SetPlayerTroopsInCombatForTesting(opp, 0);
+          dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
+        }
+      }
+      state->ApplyAction(kActionSelectAgentCard0 + kCardDesertAmbush);
+      const auto post_card_legal = state->LegalActions();
+      if (std::find(post_card_legal.begin(), post_card_legal.end(),
+                    kActionPlayAgentSolo) != post_card_legal.end()) {
+        state->ApplyAction(kActionPlayAgentSolo);
+      }
+      Action space_act = kActionAgentSpaceImperialBasin;
+      const auto space_legals = state->LegalActions();
+      SPIEL_CHECK_TRUE(std::find(space_legals.begin(), space_legals.end(),
+                                 space_act) != space_legals.end());
+      state->ApplyAction(space_act);
+      SPIEL_CHECK_TRUE(dune->IsDesertAmbushActiveFor(p0));
+      SPIEL_CHECK_EQ(dune->PendingCombatCommitPlayer(), p0);
+      dune->SetCurrentConflictForTesting(non_intrigue_conflict_id);
+      SPIEL_CHECK_TRUE(
+          ComputeDominatedCombatCommitRemap(*dune, p0, state->LegalActions())
+              .empty());
+    }
+
+    // Unflipped Baron protects t >= 4 while still pruning t = 2, 3.
+    {
+      auto state = prepare_clean_commit_state(/*garrison_t=*/4, /*gained_t=*/4);
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      dune->SetLeaderForTesting(0,
+                                static_cast<int>(LeaderId::kVladimirHarkonnen));
+      SPIEL_CHECK_FALSE(dune->IsVladimirRevealed(0));
+      const auto remap =
+          ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions());
+      SPIEL_CHECK_EQ(remap.count(commit_action(0, 4)), 0u);
+      SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+      SPIEL_CHECK_EQ(remap.at(commit_action(0, 3)), commit_action(0, 1));
+    }
+
+    // Intrigue-awarding conflict preserves t=3 across the Harvest Cells boundary.
+    {
+      auto state = prepare_clean_commit_state(/*garrison_t=*/3, /*gained_t=*/3);
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      dune->SetCurrentConflictForTesting(intrigue_conflict_id);
+      const auto remap =
+          ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions());
+      SPIEL_CHECK_EQ(remap.count(commit_action(0, 3)), 0u);
+      SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+    }
+  }
+
+  // Case 9: Non-commit tech actions at the same node are never pruned.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetTechTileOwnedForTesting(0, kTechTrainingDrones);
+    const auto legal = state->LegalActions();
+    SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(),
+                               kActionTechTrainingDrones) != legal.end());
+    const auto remap = ComputeDominatedCombatCommitRemap(*dune, 0, legal);
+    SPIEL_CHECK_EQ(remap.count(kActionTechTrainingDrones), 0u);
+    SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+  }
+
+  // Case 10: Multi-opponent Cannon Turrets protection on opp_min.
+  {
+    // (10a) Opp 1 has 1 dreadnought + 4 reveal swords (0 intrigues), Opp 2 has
+    // 6 troops + 1 intrigue, Opp 3 has 4 troops (0 intrigues). Opp 2 can bounce
+    // Opp 1's dreadnought via Cannon Turrets, dropping Opp 1's min strength to 0.
+    auto state_a = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune_a = static_cast<DuneImperiumState*>(state_a.get());
+    dune_a->SetPlayerDreadnoughtsInCombatForTesting(1, 1);
+    dune_a->SetCombatCardBonusForTesting(1, 4);
+    dune_a->SetPlayerTroopsInCombatForTesting(2, 6);
+    dune_a->SetPlayerIntriguesForTesting(2, {kIntrigueAmbush});
+    dune_a->SetPlayerTroopsInCombatForTesting(3, 4);
+    const auto remap_a =
+        ComputeDominatedCombatCommitRemap(*dune_a, 0, state_a->LegalActions());
+    SPIEL_CHECK_EQ(remap_a.count(commit_action(0, 1)), 0u);
+
+    // (10b) Opp 1 has 3 troops + 1 dreadnought + 1 intrigue, Opp 2 has 6 troops
+    // + 1 intrigue, Opp 3 has 4 troops (0 intrigues). Both Opp 1's own retreats
+    // and Opp 2's Cannon Turrets can reduce Opp 1 to 0 strength.
+    auto state_b = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* dune_b = static_cast<DuneImperiumState*>(state_b.get());
+    dune_b->SetPlayerTroopsInCombatForTesting(1, 3);
+    dune_b->SetPlayerDreadnoughtsInCombatForTesting(1, 1);
+    dune_b->SetPlayerIntriguesForTesting(1, {kIntrigueAmbush});
+    dune_b->SetPlayerTroopsInCombatForTesting(2, 6);
+    dune_b->SetPlayerIntriguesForTesting(2, {kIntrigueAmbush});
+    dune_b->SetPlayerTroopsInCombatForTesting(3, 4);
+    const auto remap_b =
+        ComputeDominatedCombatCommitRemap(*dune_b, 0, state_b->LegalActions());
+    SPIEL_CHECK_EQ(remap_b.count(commit_action(0, 1)), 0u);
+  }
+
+  // Case 11: Pre-combat intrigue draw guard protects 2, 3, and 4 troop thresholds.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/3, /*gained_t=*/3);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetPlayerHandForTesting(0, {kCardEmbeddedAgent});
+    const auto remap =
+        ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions());
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 2)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 3)), 0u);
+  }
+
+  // Case 12: Non-Immortality supply-cap guard blocks pruning at >= 10 total troops.
+  {
+    const auto no_imm_game = LoadGame(
+        "dune_imperium", {{"enable_immortality", GameParameter(false)}});
+    auto state =
+        BuildCleanPostPlacementTurnForPlayer0(no_imm_game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    SPIEL_CHECK_EQ(dune->enabled_expansions_mask() & kExpansionImmortality, 0u);
+    dune->SetLeaderForTesting(0, static_cast<int>(LeaderId::kPaulAtreides));
+    dune->SetPlayerAgentsRemainingForTesting(0, 0);
+    dune->SetPlayerHandForTesting(0, {});
+    dune->SetPlayerIntriguesForTesting(0, {});
+    dune->SetTechTilesOwnedForTesting(0, {});
+    dune->SetPlayerRevealedForTesting(0, false);
+    dune->SetPlayerTroopsInCombatForTesting(0, 0);
+    dune->SetPlayerDreadnoughtsInCombatForTesting(0, 0);
+    dune->SetCombatCardBonusForTesting(0, 0);
+    dune->SetCombatIntrigueBonusForTesting(0, 0);
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetCurrentConflictForTesting(non_intrigue_conflict_id);
+    for (int opp = 1; opp < 4; ++opp) {
+      dune->SetLeaderForTesting(opp, static_cast<int>(LeaderId::kPaulAtreides));
+      dune->SetPlayerRevealedForTesting(opp, true);
+      dune->SetRevealDoneForTesting(opp, true);
+      dune->SetPlayerTroopsInCombatForTesting(opp, 0);
+      dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
+      dune->SetCombatCardBonusForTesting(opp, 0);
+      dune->SetCombatIntrigueBonusForTesting(opp, 0);
+      dune->SetPlayerIntriguesForTesting(opp, {});
+    }
+    dune->SetPlayerTroopsInGarrisonForTesting(0, 10);
+    dune->SetPlayerTroopsGainedThisTurnForTesting(0, 0);
+    dune->BeginPendingCombatCommitForTesting(0);
+    SPIEL_CHECK_TRUE(
+        ComputeDominatedCombatCommitRemap(*dune, 0, state->LegalActions())
+            .empty());
+  }
+
+  // Case 13: PriorWithDetails folds dominated combat-commit mass onto t_lo.
+  {
+    auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    const auto temp_dir = std::filesystem::temp_directory_path() /
+        ("dune_commit_prior_fold_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_dir);
+    const int previous_cpu_threads = at::get_num_threads();
+    at::set_num_threads(1);
+    try {
+      const auto checkpoint = (temp_dir / "tiny.pt").string();
+      auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+          kLegacyInformationStateSize, /*hidden_dim=*/16,
+          kNumDistinctPlayerActions, /*num_blocks=*/1);
+      {
+        torch::NoGradGuard no_grad;
+        for (auto& parameter : model->parameters()) parameter.zero_();
+      }
+      torch::save(model, checkpoint);
+      {
+        const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+        std::ofstream metadata(temp_dir / "tiny.json");
+        metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+                 << ",\"hidden_dim\":16,\"num_blocks\":1,"
+                 << "\"market_appendix_mode\":\"none\","
+                 << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+                 << "\"enable_semantic_scorer\":false}\n";
+      }
+      DuneAdaptiveRolloutSession session(
+          checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+          /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+          /*target_batch_size=*/16, /*seed=*/20261209ULL,
+          /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+          /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+      const auto details = session.PriorWithDetails(*state);
+      SPIEL_CHECK_TRUE(details.ok);
+      SPIEL_CHECK_EQ(details.actions.size(), details.probabilities.size());
+      float p0 = -1.0f;
+      float p1 = -1.0f;
+      float p2 = -1.0f;
+      float total_prob = 0.0f;
+      for (size_t i = 0; i < details.actions.size(); ++i) {
+        total_prob += details.probabilities[i];
+        if (details.actions[i] == commit_action(0, 0)) p0 = details.probabilities[i];
+        if (details.actions[i] == commit_action(0, 1)) p1 = details.probabilities[i];
+        if (details.actions[i] == commit_action(0, 2)) p2 = details.probabilities[i];
+      }
+      SPIEL_CHECK_GE(p0, 0.0f);
+      SPIEL_CHECK_GE(p1, 0.0f);
+      SPIEL_CHECK_GE(p2, 0.0f);
+      SPIEL_CHECK_LT(p2, 1e-6f);
+      SPIEL_CHECK_GT(p1, p0 + 0.1f);
+      SPIEL_CHECK_LT(std::abs(p1 - 2.0f * p0), 1e-5f);
+      SPIEL_CHECK_LT(std::abs(total_prob - 1.0f), 1e-4f);
+    } catch (...) {
+      at::set_num_threads(previous_cpu_threads);
+      std::filesystem::remove_all(temp_dir);
+      throw;
+    }
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+  }
+}
+
+void Phase2HybridAndHighCertGateTest(const std::shared_ptr<const Game>& game) {
+  auto commit_action = [](int d, int t) -> Action {
+    return kActionCombatCommit0 + d * 13 + t;
+  };
+
+  // 1. Default configs leave all Phase 2 knobs off (pure terminal 1.0).
+  {
+    const SHStage2Config sh_def{};
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.hybrid_v_next_alpha_agent_early, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.hybrid_v_next_alpha_agent_late, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.hybrid_v_next_alpha_combat, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.hybrid_v_next_alpha_combat_early, -1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.high_cert_override_margin, 0.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sh_def.high_cert_override_t_stat, 3.0, 1e-12);
+    SPIEL_CHECK_FALSE(sh_def.high_cert_combat_only);
+
+    const auto sess_def = DuneSearchSessionConfig::Superhuman();
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.hybrid_v_next_alpha_agent_early, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.hybrid_v_next_alpha_agent_late, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.hybrid_v_next_alpha_combat, 1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.hybrid_v_next_alpha_combat_early, -1.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.high_cert_override_margin, 0.0, 1e-12);
+    SPIEL_CHECK_FLOAT_NEAR(sess_def.high_cert_override_t_stat, 3.0, 1e-12);
+    SPIEL_CHECK_FALSE(sess_def.high_cert_combat_only);
+  }
+
+  // 2. Bucket-aware ResolveHybridTerminalAlpha keeps purchases strictly at 1.0.
+  {
+    SHStage2Config cfg;
+    cfg.hybrid_v_next_alpha_agent_early = 0.20;
+    cfg.hybrid_v_next_alpha_agent_late = 0.30;
+    cfg.hybrid_v_next_alpha_combat = 0.35;
+
+    auto state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    dune->SetRoundNumberForTesting(3);
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*state, dune, state->LegalActions(), cfg),
+        0.20, 1e-12);
+
+    dune->SetRoundNumberForTesting(6);
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*state, dune, state->LegalActions(), cfg),
+        0.30, 1e-12);
+
+    // Purchase state must always resolve to 1.0 (pure terminal rollouts).
+    auto buy_state = game->NewInitialState();
+    auto* bdune = static_cast<DuneImperiumState*>(buy_state.get());
+    for (int steps = 0; steps < 1000; ++steps) {
+      if (!buy_state->IsChanceNode() &&
+          bdune->phase() == GamePhase::kAgentTurns &&
+          buy_state->CurrentPlayer() == 0) {
+        break;
+      }
+      buy_state->ApplyAction(buy_state->IsChanceNode()
+                                 ? buy_state->ChanceOutcomes().front().first
+                                 : buy_state->LegalActions().front());
+    }
+    bdune->SetAtomicsUsedForTesting(0, true);
+    bdune->SetPlayerHandForTesting(0, {});
+    buy_state->ApplyAction(kActionReveal);
+    while (!buy_state->IsTerminal() && buy_state->IsChanceNode()) {
+      buy_state->ApplyAction(buy_state->ChanceOutcomes().front().first);
+    }
+    bdune->SetPlayerPersuasionForTesting(0, 10);
+    const auto buy_legal = buy_state->LegalActions();
+    SPIEL_CHECK_TRUE(IsBuyDecisionState(*buy_state));
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*buy_state, bdune, buy_legal, cfg),
+        1.0, 1e-12);
+
+    // Pending CombatCommit (even mid agent-turn) resolves to combat alpha.
+    auto commit_state = BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/true);
+    auto* cdune = static_cast<DuneImperiumState*>(commit_state.get());
+    cdune->SetRoundNumberForTesting(3);
+    cdune->SetPlayerTroopsInGarrisonForTesting(0, 6);
+    cdune->SetPlayerTroopsGainedThisTurnForTesting(0, 4);
+    cdune->SetPlayerDreadnoughtsInGarrisonForTesting(0, 0);
+    for (int opp = 1; opp < 4; ++opp) {
+      cdune->SetPlayerRevealedForTesting(opp, false);
+    }
+    cdune->BeginPendingCombatCommitForTesting(0);
+    const auto c_legal = commit_state->LegalActions();
+    SPIEL_CHECK_TRUE(IsCombatCommitState(c_legal));
+    SPIEL_CHECK_TRUE(std::find(c_legal.begin(), c_legal.end(),
+                               commit_action(0, 6)) != c_legal.end());
+    SPIEL_CHECK_TRUE(
+        ComputeDominatedCombatCommitRemap(*cdune, 0, c_legal).empty());
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*commit_state, cdune, c_legal, cfg),
+        0.35, 1e-12);
+
+    SHStage2Config cfg_early_zero = cfg;
+    cfg_early_zero.hybrid_v_next_alpha_combat_early = 0.0;
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*commit_state, cdune, c_legal, cfg_early_zero),
+        0.0, 1e-12);
+    cdune->SetRoundNumberForTesting(6);
+    SPIEL_CHECK_FLOAT_NEAR(
+        ResolveHybridTerminalAlpha(*commit_state, cdune, c_legal, cfg_early_zero),
+        0.35, 1e-12);
+    cdune->SetRoundNumberForTesting(3);
+
+    // 3. BuildSHCandidateSetup injects a0 - 1 when ranked outside top-5.
+    TablePriorEvaluator eval({
+        {commit_action(0, 2), 0.78},
+        {commit_action(0, 3), 0.08},
+        {commit_action(0, 4), 0.06},
+        {commit_action(0, 5), 0.04},
+        {commit_action(0, 6), 0.03},
+        {commit_action(0, 1), 0.005},
+        {commit_action(0, 0), 0.005},
+    });
+    const auto raw_prior = eval.Prior(*commit_state);
+    const auto sorted = GetSortedCandidatesByPrior(raw_prior, c_legal);
+
+    const auto setup_off = BuildSHCandidateSetup(
+        *commit_state, cdune, /*search_player=*/0, c_legal, raw_prior, sorted,
+        &eval, /*fixed_top_k=*/5, /*all_buy_candidates=*/false,
+        /*rescue_optional_abilities=*/false, kInvalidAction,
+        MacroSpaceConfig{}, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.95, &eval, 0.0,
+        /*include_combat_commit_step_down=*/false);
+    SPIEL_CHECK_TRUE(std::find(setup_off.ordered_candidates.begin(),
+                               setup_off.ordered_candidates.end(),
+                               commit_action(0, 1)) ==
+                     setup_off.ordered_candidates.end());
+
+    const auto setup_on = BuildSHCandidateSetup(
+        *commit_state, cdune, /*search_player=*/0, c_legal, raw_prior, sorted,
+        &eval, /*fixed_top_k=*/5, /*all_buy_candidates=*/false,
+        /*rescue_optional_abilities=*/false, kInvalidAction,
+        MacroSpaceConfig{}, /*prior_log_ratio_weight=*/0.0,
+        /*stage1_high_conf_prior_skip=*/0.95, &eval, 0.0,
+        /*include_combat_commit_step_down=*/true);
+    SPIEL_CHECK_EQ(setup_on.ordered_candidates.size(), 5);
+    SPIEL_CHECK_TRUE(std::find(setup_on.ordered_candidates.begin(),
+                               setup_on.ordered_candidates.end(),
+                               commit_action(0, 1)) !=
+                     setup_on.ordered_candidates.end());
+  }
+
+  // 4. High-certainty small-edge override gate suppresses skip/futility for clean +0.03.
+  {
+    const std::vector<double> priors = {0.96, 0.04};
+    const std::vector<double> pen = {0.0, 0.0};
+    const std::vector<std::vector<double>> clean_rollouts = {
+        std::vector<double>(24, 0.0),
+        std::vector<double>(24, 0.03),
+    };
+    SHStage2Config sh_hc;
+    sh_hc.min_override_margin = 0.05;
+    sh_hc.min_override_t_stat = 1.0;
+    sh_hc.high_cert_override_margin = 0.015;
+    sh_hc.high_cert_override_t_stat = 3.0;
+    sh_hc.high_cert_combat_only = false;
+    sh_hc.stage2_early_stop_min_worlds = 8;
+
+    const auto gate_suppressed = EvaluateSHStage1Gate(
+        clean_rollouts, 16, priors, pen, /*stage1_high_conf_prior_skip=*/0.95,
+        /*full_clock_stage2=*/true, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, sh_hc,
+        /*is_combat_or_commit=*/false);
+    SPIEL_CHECK_FALSE(gate_suppressed.should_early_stop);
+
+    const std::vector<size_t> s2_cands = {0, 1};
+    SPIEL_CHECK_FALSE(ShouldEarlyStopTwoArmStage2(
+        s2_cands, clean_rollouts, /*r_stage1_done=*/16, /*s2_done=*/8,
+        /*base_s2_margin_est=*/0.05, 0.0, 0, 0.0, sh_hc, false));
+
+    const std::vector<Action> actions = {10, 11};
+    std::vector<std::vector<double>> clean_table(2, std::vector<double>(48, 0.0));
+    for (int r = 0; r < 48; ++r) clean_table[1][r] = 0.03;
+    auto eval = std::make_shared<TablePriorEvaluator>(
+        std::unordered_map<Action, double>{{10, 0.96}, {11, 0.04}});
+
+    // Clean +0.03 (t_stage2 = 3.6 >= 3.0) overrides even with prior=0.96 and std_margin=0.05.
+    MultiActionWorldTableState s_clean(game, actions, clean_table);
+    const auto res_clean = SuccessiveHalvingRolloutSearchDecision(
+        s_clean, 0, nullptr, {eval}, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/808ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/-1.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/16,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
+        /*prior_log_ratio_weight=*/0.0, /*stage1_high_conf_prior_skip=*/0.95,
+        nullptr, false, 0.0, true, {}, kInvalidAction, nullptr, nullptr,
+        nullptr, false, sh_hc);
+    SPIEL_CHECK_TRUE(res_clean.overridden);
+    SPIEL_CHECK_EQ(res_clean.action, 11);
+
+    // Noisy +0.03 (alternating +0.18 / -0.12 -> t_stage2 < 3.0) does NOT override.
+    std::vector<std::vector<double>> noisy_table(2, std::vector<double>(48, 0.0));
+    for (int r = 0; r < 48; ++r) {
+      noisy_table[1][r] = (r % 2 == 0) ? 0.18 : -0.12;
+    }
+    MultiActionWorldTableState s_noisy(game, actions, noisy_table);
+    const auto res_noisy = SuccessiveHalvingRolloutSearchDecision(
+        s_noisy, 0, nullptr, {eval}, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/808ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/-1.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/16,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
+        /*prior_log_ratio_weight=*/0.0, /*stage1_high_conf_prior_skip=*/0.95,
+        nullptr, false, 0.0, true, {}, kInvalidAction, nullptr, nullptr,
+        nullptr, false, sh_hc);
+    SPIEL_CHECK_FALSE(res_noisy.overridden);
+    SPIEL_CHECK_EQ(res_noisy.action, 10);
+
+    // When high_cert_combat_only=true, non-combat state keeps standard skip & margin=0.05.
+    SHStage2Config sh_combat_only = sh_hc;
+    sh_combat_only.high_cert_combat_only = true;
+    MultiActionWorldTableState s_noncombat(game, actions, clean_table);
+    const auto res_noncombat = SuccessiveHalvingRolloutSearchDecision(
+        s_noncombat, 0, nullptr, {eval}, /*reference_rollouts_per_action=*/32,
+        /*min_override_margin=*/0.15, /*decision_seed=*/808ULL,
+        SearchRolloutCrnMode::kSequential, /*unbiased_stage2_gate=*/true,
+        /*max_time_ms=*/-1.0, /*fixed_top_k=*/0, /*max_inflight_worlds=*/16,
+        /*use_bounded_pool_when_unclocked=*/false, /*full_clock_stage2=*/false,
+        /*prior_log_ratio_weight=*/0.0, /*stage1_high_conf_prior_skip=*/0.95,
+        nullptr, false, 0.0, true, {}, kInvalidAction, nullptr, nullptr,
+        nullptr, false, sh_combat_only);
+    SPIEL_CHECK_FALSE(res_noncombat.overridden);
+    SPIEL_CHECK_EQ(res_noncombat.action, 10);
+  }
+}
+
 }  // namespace
 }  // namespace dune_imperium
 }  // namespace open_spiel
@@ -5927,5 +6771,13 @@ int main(int argc, char** argv) {
   NarrowEndgameSafeSubgameResolverTest(game);
   std::cout << "[RUNNING] TimeBudget75sAndStockfishAllocationTest" << std::endl;
   TimeBudget75sAndStockfishAllocationTest(game);
+  std::cout << "[RUNNING] NoSubstantiveCombatChoiceSkipsSearchTest" << std::endl;
+  NoSubstantiveCombatChoiceSkipsSearchTest(game);
+  std::cout << "[RUNNING] HistoryReplayDivergenceSafetyTest" << std::endl;
+  HistoryReplayDivergenceSafetyTest(game);
+  std::cout << "[RUNNING] CombatCommitDominancePruningTest" << std::endl;
+  CombatCommitDominancePruningTest(game);
+  std::cout << "[RUNNING] Phase2HybridAndHighCertGateTest" << std::endl;
+  Phase2HybridAndHighCertGateTest(game);
   std::cout << "[ALL TESTS PASSED]" << std::endl;
 }

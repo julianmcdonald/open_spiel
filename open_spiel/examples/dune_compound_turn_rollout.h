@@ -52,7 +52,10 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
     int* out_nn_evals = nullptr,
     bool center_4seat_leaf_values = false,
     double win_speed_tiebreak_eps = 0.0,
-    const EndgamePly2Config* ply2_cfg = nullptr) {
+    const EndgamePly2Config* ply2_cfg = nullptr,
+    NextRoundProbeCapture* next_round_probe = nullptr,
+    double hybrid_terminal_alpha = 1.0,
+    int hybrid_root_start_round = -1) {
   dune_ftt::ScopedFttRolloutContext ftt_rollout_scope(
       (evaluator != nullptr && evaluator->IsFtt()) ? evaluator->FttSlotPool()
                                                    : nullptr,
@@ -81,6 +84,17 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
 
   const auto* cur_dune = dynamic_cast<const dune_imperium::DuneImperiumState*>(sim_state);
   int start_round = cur_dune ? cur_dune->GetCurrentRound() : 1;
+  const int probe_start_round =
+      (next_round_probe != nullptr && next_round_probe->root_start_round > 0)
+          ? next_round_probe->root_start_round
+          : start_round;
+  const bool use_hybrid_v =
+      (truncation_mode == SearchTruncationMode::kTerminal &&
+       hybrid_terminal_alpha < 0.9999);
+  const int eff_hybrid_root_round =
+      (hybrid_root_start_round > 0) ? hybrid_root_start_round : start_round;
+  bool has_hybrid_v = false;
+  double hybrid_v_scaled = 0.0;
 
   std::array<int, 15> epoch_draw_ordinal{};
   std::array<int, 15> last_deck_size;
@@ -241,6 +255,23 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
 
     Player cur = sim_state->CurrentPlayer();
     int cur_round = cur_dune ? cur_dune->GetCurrentRound() : 1;
+
+    if (next_round_probe != nullptr && !next_round_probe->reached_next_round &&
+        cur_round > probe_start_round) {
+      next_round_probe->reached_next_round = true;
+      next_round_probe->boundary_round = cur_round;
+      if (cur_dune != nullptr) {
+        next_round_probe->hero_garrison_troops =
+            cur_dune->GetPlayerTroopsInGarrisonForTesting(search_player);
+        next_round_probe->hero_intrigue_count =
+            static_cast<int>(cur_dune->GetPlayerIntrigues(search_player).size());
+      }
+      if (next_round_probe->capture_boundary_obs) {
+        for (int p = 0; p < 4; ++p) {
+          next_round_probe->boundary_obs[p] = sim_state->ObservationString(p);
+        }
+      }
+    }
 
     // Truncation check
     bool should_truncate = false;
@@ -429,7 +460,36 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
       }
     } else {
       if (evaluator) count_nn_eval();
-      a = evaluator ? evaluator->GreedyActionWithLegals(*sim_state, legals) : legals.front();
+      const bool need_probe_v =
+          (next_round_probe != nullptr &&
+           !next_round_probe->reached_next_round_hero &&
+           cur == search_player && cur_round > probe_start_round &&
+           legals.size() > 1 && evaluator != nullptr);
+      const bool need_hybrid_v =
+          (use_hybrid_v && !has_hybrid_v && cur == search_player &&
+           cur_round > eff_hybrid_root_round && legals.size() > 1 &&
+           evaluator != nullptr);
+      if (need_probe_v || need_hybrid_v) {
+        double captured_v = 0.0;
+        a = evaluator->GreedyActionWithLegals(*sim_state, legals, &captured_v);
+        const double scaled_v = TruncatedLeafUtility(captured_v);
+        if (need_probe_v) {
+          next_round_probe->next_round_v_scaled = scaled_v;
+          next_round_probe->reached_next_round_hero = true;
+          next_round_probe->hero_v_round = cur_round;
+        }
+        if (need_hybrid_v) {
+          hybrid_v_scaled = scaled_v;
+          has_hybrid_v = true;
+          if (hybrid_terminal_alpha <= 1e-6 && next_round_probe == nullptr) {
+            return {hybrid_v_scaled, std::move(intra_turn_actions),
+                    /*aborted_by_deadline=*/false, loc_steps, loc_nn_evals};
+          }
+        }
+      } else {
+        a = evaluator ? evaluator->GreedyActionWithLegals(*sim_state, legals)
+                      : legals.front();
+      }
     }
 
     if (active_turn) {
@@ -484,7 +544,14 @@ inline RolloutTrajectory SimulateRolloutWithTurnTrajectory(
     const int actual_rounds = term_dune ? term_dune->GetCurrentRound() : 10;
     u = ApplyTerminalWinSpeedTiebreak(u, actual_rounds, win_speed_tiebreak_eps);
   }
-  return {u, std::move(intra_turn_actions), /*aborted_by_deadline=*/false, loc_steps, loc_nn_evals};
+  if (next_round_probe != nullptr && !next_round_probe->reached_next_round_hero) {
+    next_round_probe->next_round_v_scaled = u;
+  }
+  const double out_u = (use_hybrid_v && has_hybrid_v)
+      ? ((1.0 - hybrid_terminal_alpha) * hybrid_v_scaled +
+         hybrid_terminal_alpha * u)
+      : u;
+  return {out_u, std::move(intra_turn_actions), /*aborted_by_deadline=*/false, loc_steps, loc_nn_evals};
 }
 
 inline RolloutTrajectory SimulateRemainingTurn(

@@ -289,6 +289,14 @@ struct EvaluateJointCandidatesResult {
   std::vector<std::vector<double>> per_candidate_rollouts;
   double elapsed_ms = 0.0;
   int rollouts_executed = 0;
+  std::vector<std::vector<double>> per_candidate_next_round_v;
+  std::vector<std::vector<bool>> per_candidate_reached_next_round;
+  std::vector<std::vector<bool>> per_candidate_reached_next_round_hero;
+  std::vector<std::vector<int>> per_candidate_boundary_round;
+  std::vector<std::vector<int>> per_candidate_hero_v_round;
+  std::vector<std::vector<int>> per_candidate_hero_garrison;
+  std::vector<std::vector<int>> per_candidate_hero_intrigue;
+  std::vector<std::vector<std::array<std::string, 4>>> per_candidate_boundary_obs;
 };
 
 struct DuneSearchSessionConfig {
@@ -350,6 +358,13 @@ struct DuneSearchSessionConfig {
   bool enable_reveal_turn_lookahead = false;
   double close_root_time_ext_factor = 1.0;
   double close_root_s1_gap = 0.12;
+  double hybrid_v_next_alpha_agent_early = 1.0;
+  double hybrid_v_next_alpha_agent_late = 1.0;
+  double hybrid_v_next_alpha_combat = 1.0;
+  double hybrid_v_next_alpha_combat_early = -1.0;
+  double high_cert_override_margin = 0.0;
+  double high_cert_override_t_stat = 3.0;
+  bool high_cert_combat_only = false;
   std::string rollout_checkpoint = "";
 
   static DuneSearchSessionConfig Superhuman() {
@@ -482,6 +497,22 @@ class DuneAdaptiveRolloutSession {
   void set_close_root_time_ext_factor(double val) { close_root_time_ext_factor_ = std::clamp(val, 1.0, 2.0); }
   double close_root_s1_gap() const { return close_root_s1_gap_; }
   void set_close_root_s1_gap(double val) { close_root_s1_gap_ = std::max(0.0, val); }
+  double hybrid_v_next_alpha_agent_early() const { return hybrid_v_next_alpha_agent_early_; }
+  void set_hybrid_v_next_alpha_agent_early(double val) { hybrid_v_next_alpha_agent_early_ = std::clamp(val, 0.0, 1.0); }
+  double hybrid_v_next_alpha_agent_late() const { return hybrid_v_next_alpha_agent_late_; }
+  void set_hybrid_v_next_alpha_agent_late(double val) { hybrid_v_next_alpha_agent_late_ = std::clamp(val, 0.0, 1.0); }
+  double hybrid_v_next_alpha_combat() const { return hybrid_v_next_alpha_combat_; }
+  void set_hybrid_v_next_alpha_combat(double val) { hybrid_v_next_alpha_combat_ = std::clamp(val, 0.0, 1.0); }
+  double hybrid_v_next_alpha_combat_early() const { return hybrid_v_next_alpha_combat_early_; }
+  void set_hybrid_v_next_alpha_combat_early(double val) {
+    hybrid_v_next_alpha_combat_early_ = (val < 0.0) ? -1.0 : std::clamp(val, 0.0, 1.0);
+  }
+  double high_cert_override_margin() const { return high_cert_override_margin_; }
+  void set_high_cert_override_margin(double val) { high_cert_override_margin_ = std::max(0.0, val); }
+  double high_cert_override_t_stat() const { return high_cert_override_t_stat_; }
+  void set_high_cert_override_t_stat(double val) { high_cert_override_t_stat_ = std::max(0.0, val); }
+  bool high_cert_combat_only() const { return high_cert_combat_only_; }
+  void set_high_cert_combat_only(bool val) { high_cert_combat_only_ = val; }
   bool search_v2() const { return search_v2_; }
   void set_search_v2(bool val) {
     search_v2_ = val;
@@ -516,7 +547,9 @@ class DuneAdaptiveRolloutSession {
       const std::vector<Action>& graft_actions,
       const std::vector<Action>& second_actions,
       int num_worlds,
-      uint64_t decision_seed);
+      uint64_t decision_seed,
+      bool capture_next_round_probe = false,
+      bool capture_boundary_obs = false);
 
   void set_rollout_checkpoint(const std::string& path);
   std::string rollout_checkpoint() const { return rollout_checkpoint_path_; }
@@ -631,6 +664,13 @@ class DuneAdaptiveRolloutSession {
   bool enable_reveal_turn_lookahead_ = false;
   double close_root_time_ext_factor_ = 1.0;
   double close_root_s1_gap_ = 0.12;
+  double hybrid_v_next_alpha_agent_early_ = 1.0;
+  double hybrid_v_next_alpha_agent_late_ = 1.0;
+  double hybrid_v_next_alpha_combat_ = 1.0;
+  double hybrid_v_next_alpha_combat_early_ = -1.0;
+  double high_cert_override_margin_ = 0.0;
+  double high_cert_override_t_stat_ = 3.0;
+  bool high_cert_combat_only_ = false;
   bool search_v2_ = false;
   bool search_v2_round_priors_initialized_ = false;
   dune_imperium::SearchV2TuningConfig search_v2_tuning_{};

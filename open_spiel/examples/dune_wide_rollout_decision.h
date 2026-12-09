@@ -418,21 +418,62 @@ inline SHCandidateSetup BuildSHCandidateSetup(
     double prior_log_ratio_weight,
     double stage1_high_conf_prior_skip,
     BatchedNNEvaluator* rollout_eval = nullptr,
-    double gumbel_q_scale = 0.0) {
+    double gumbel_q_scale = 0.0,
+    bool include_combat_commit_step_down = false) {
   SHCandidateSetup setup;
   setup.eff_stage1_high_conf_prior_skip = stage1_high_conf_prior_skip;
 
   BatchedNNEvaluator* eff_rollout_eval =
       (rollout_eval != nullptr) ? rollout_eval : prior_eval;
+  std::unordered_map<Action, Action> commit_remap;
+  const auto pruned_sorted = PruneDominatedCombatCommitCandidates(
+      dune, search_player, legal, sorted_by_prior, &commit_remap);
+  if (forced_include_action != kInvalidAction) {
+    auto r_it = commit_remap.find(forced_include_action);
+    if (r_it != commit_remap.end()) {
+      forced_include_action = r_it->second;
+    }
+  }
   size_t forced_idx = static_cast<size_t>(-1);
   auto [ordered_candidates, candidate_priors] =
       SelectDeduplicatedSHCandidatesAndPriors(
-          state, search_player, eff_rollout_eval, sorted_by_prior,
+          state, search_player, eff_rollout_eval, pruned_sorted,
           fixed_top_k, all_buy_candidates && IsBuyDecisionState(state),
           rescue_optional_abilities, forced_include_action, &forced_idx);
 
   if (forced_idx != static_cast<size_t>(-1) && forced_idx != 0) {
     setup.eff_stage1_high_conf_prior_skip = 0.0;
+  }
+  if (include_combat_commit_step_down &&
+      forced_include_action == kInvalidAction && !ordered_candidates.empty()) {
+    const Action a0 = ordered_candidates[0];
+    if (IsCombatCommitAction(a0) && ((a0 - kActionCombatCommit0) % 13) >= 1) {
+      const Action a_lo = a0 - 1;
+      const bool is_legal_lo =
+          std::find(legal.begin(), legal.end(), a_lo) != legal.end();
+      const bool is_remapped_lo = commit_remap.count(a_lo) > 0;
+      const bool already_present =
+          std::find(ordered_candidates.begin(), ordered_candidates.end(),
+                    a_lo) != ordered_candidates.end();
+      if (is_legal_lo && !is_remapped_lo && !already_present) {
+        double p_lo = 1e-6;
+        for (const auto& ap : pruned_sorted) {
+          if (ap.first == a_lo) {
+            p_lo = std::max(ap.second, 1e-6);
+            break;
+          }
+        }
+        if (fixed_top_k > 0 &&
+            static_cast<int>(ordered_candidates.size()) >= fixed_top_k &&
+            ordered_candidates.size() >= 2) {
+          ordered_candidates.back() = a_lo;
+          candidate_priors.back() = p_lo;
+        } else {
+          ordered_candidates.push_back(a_lo);
+          candidate_priors.push_back(p_lo);
+        }
+      }
+    }
   }
 
   const size_t K_base = ordered_candidates.size();
@@ -541,7 +582,8 @@ inline SHStage1GateOutcome EvaluateSHStage1Gate(
     double max_time_ms,
     double stage1_elapsed_ms,
     int s1_waves_completed,
-    const SHStage2Config& sh_s2_cfg) {
+    const SHStage2Config& sh_s2_cfg,
+    bool is_combat_or_commit = false) {
   SHStage1GateOutcome out;
   out.means = ComputeSHStage1Means(per_candidate_rollouts, r_stage1_done);
   const size_t K = per_candidate_rollouts.size();
@@ -572,10 +614,23 @@ inline SHStage1GateOutcome EvaluateSHStage1Gate(
 
   const double best_challenger_adv_1 =
       out.means.mean_d_1[out.best_c_idx] - prior_penalty[out.best_c_idx];
-  const bool high_conf_skip = (stage1_high_conf_prior_skip > 0.0 &&
-                               !candidate_priors.empty() &&
-                               candidate_priors[0] >= stage1_high_conf_prior_skip &&
-                               best_challenger_adv_1 <= 0.05);
+  bool high_conf_skip = (stage1_high_conf_prior_skip > 0.0 &&
+                         !candidate_priors.empty() &&
+                         candidate_priors[0] >= stage1_high_conf_prior_skip &&
+                         best_challenger_adv_1 <= 0.05);
+  const bool high_cert_allowed =
+      (sh_s2_cfg.high_cert_override_margin > 0.0) &&
+      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+  if (high_conf_skip && high_cert_allowed && r_stage1_done >= 2 &&
+      out.best_c_idx < per_candidate_rollouts.size() &&
+      best_challenger_adv_1 >= sh_s2_cfg.high_cert_override_margin) {
+    const PairedEbDiffStats s1_best_stats = ComputePairedEbDiffStats(
+        per_candidate_rollouts[out.best_c_idx].data(),
+        per_candidate_rollouts[0].data(), r_stage1_done);
+    if (s1_best_stats.t_stat >= 1.5) {
+      high_conf_skip = false;
+    }
+  }
   const bool standard_early_stop = (!full_clock_stage2 && best_challenger_adv_1 <= 0.0);
   const double est_s2_one_wave_ms =
       (s1_waves_completed > 0)
@@ -665,13 +720,17 @@ inline PonderChunkResult RunSHPonderChunk(
         kInvalidAction, macro_cfg, prior_log_ratio_weight,
         stage1_high_conf_prior_skip,
         evaluators.empty() ? prior_eval : evaluators.front().get(),
-        sh_s2_cfg.gumbel_q_scale);
+        sh_s2_cfg.gumbel_q_scale,
+        sh_s2_cfg.high_cert_override_margin > 0.0);
     if (setup.ordered_candidates.size() <= 1) {
       pstate.s1_finished = true;
       pstate.early_stopped = true;
       pstate.early_stop_reason = "single_candidate";
       return {0, 0, 0, true, true, 0.0};
     }
+    pstate.is_combat_or_commit = IsCombatOrCommitState(dune, legal);
+    pstate.hybrid_terminal_alpha =
+        ResolveHybridTerminalAlpha(state, dune, legal, sh_s2_cfg);
     pstate.ordered_candidates = std::move(setup.ordered_candidates);
     pstate.candidate_priors = std::move(setup.candidate_priors);
     pstate.prior_penalty = std::move(setup.prior_penalty);
@@ -714,7 +773,9 @@ inline PonderChunkResult RunSHPonderChunk(
         pstate.per_candidate_rollouts, sims_added,
         std::min(inflight_cap, wave_worlds), /*resample_from_infostate=*/true,
         &pstate.second_actions, &pstate.graft_actions, win_speed_tiebreak_eps,
-        eff_ply2, belief_cfg);
+        eff_ply2, belief_cfg, /*cancel_flag=*/nullptr,
+        /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+        pstate.hybrid_terminal_alpha);
     seed_offset += (kept > 0) ? kept : wave_worlds;
     if (wave_worlds > 2 && kept == 0) {
       kept = RunClockedPairedRolloutStage(
@@ -724,7 +785,9 @@ inline PonderChunkResult RunSHPonderChunk(
           std::chrono::steady_clock::time_point::max(), pstate.tree.get(),
           pstate.per_candidate_rollouts, sims_added, 1,
           /*resample_from_infostate=*/true, &pstate.second_actions,
-          &pstate.graft_actions, win_speed_tiebreak_eps, eff_ply2, belief_cfg);
+          &pstate.graft_actions, win_speed_tiebreak_eps, eff_ply2, belief_cfg,
+          /*cancel_flag=*/nullptr, /*out_next_round_probes=*/nullptr,
+          /*capture_boundary_obs=*/false, pstate.hybrid_terminal_alpha);
       seed_offset += (kept > 0) ? kept : 1;
     }
   };
@@ -772,7 +835,7 @@ inline PonderChunkResult RunSHPonderChunk(
           pstate.candidate_priors, pstate.prior_penalty,
           stage1_high_conf_prior_skip, full_clock_stage2,
           /*has_deadline=*/false, /*max_time_ms=*/-1.0, pstate.s1_elapsed_ms,
-          /*s1_waves_completed=*/0, sh_s2_cfg);
+          /*s1_waves_completed=*/0, sh_s2_cfg, pstate.is_combat_or_commit);
       pstate.best_c_idx = gate.best_c_idx;
       pstate.second_best_c_idx = gate.second_best_c_idx;
       pstate.activate_3arm = gate.activate_3arm;
@@ -839,7 +902,8 @@ inline PonderChunkResult RunSHPonderChunk(
           pstate.active_s2_cands, pstate.per_candidate_rollouts,
           pstate.s1_worlds_done, pstate.s2_worlds_done, base_s2_margin_est,
           pstate.prior_penalty[pstate.best_c_idx], pstate.second_best_c_idx,
-          pstate.prior_penalty[pstate.second_best_c_idx], sh_s2_cfg) ||
+          pstate.prior_penalty[pstate.second_best_c_idx], sh_s2_cfg,
+          pstate.is_combat_or_commit) ||
       pstate.s2_worlds_done >= kMaxPonderStage2Worlds) {
     pstate.s2_converged = true;
   }
@@ -910,13 +974,17 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
       : (evaluators.empty() ? nullptr : evaluators.front().get());
 
   const auto* dune = dynamic_cast<const DuneImperiumState*>(&state);
+  const bool is_combat_or_commit = IsCombatOrCommitState(dune, legal);
+  const double hybrid_terminal_alpha =
+      ResolveHybridTerminalAlpha(state, dune, legal, sh_s2_cfg);
   SHCandidateSetup setup = BuildSHCandidateSetup(
       state, dune, search_player, legal, raw_prior, sorted_by_prior,
       prior_eval, fixed_top_k, all_buy_candidates, rescue_optional_abilities,
       forced_include_action, macro_cfg, prior_log_ratio_weight,
       stage1_high_conf_prior_skip,
       evaluators.empty() ? prior_eval : evaluators.front().get(),
-      sh_s2_cfg.gumbel_q_scale);
+      sh_s2_cfg.gumbel_q_scale,
+      sh_s2_cfg.high_cert_override_margin > 0.0);
   std::vector<Action>& ordered_candidates = setup.ordered_candidates;
   std::vector<double>& candidate_priors = setup.candidate_priors;
   std::vector<Action>& graft_actions = setup.graft_actions;
@@ -1084,7 +1152,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               candidate_indices, eff_r_stage1, /*world_seed_offset=*/0,
               decision_seed, crn_mode, active_tree, per_candidate_rollouts,
               new_rollouts_executed, second_actions, graft_actions,
-              win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg);
+              win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg,
+              hybrid_terminal_alpha);
         } else {
           RunClockedPairedRolloutStage(
               state, dune, search_player, evaluators, ordered_candidates,
@@ -1094,7 +1163,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s1, belief_cfg, cancel_flag);
+              eff_ply2_s1, belief_cfg, cancel_flag,
+              /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+              hybrid_terminal_alpha);
         }
       }
     } else {
@@ -1105,7 +1176,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
           final_deadline, s1_t0, max_inflight_worlds, active_tree,
           per_candidate_rollouts, new_rollouts_executed, second_actions,
           graft_actions, win_speed_tiebreak_eps, eff_ply2_s1, belief_cfg,
-          s1_seed_offset_init, cancel_flag);
+          s1_seed_offset_init, cancel_flag, hybrid_terminal_alpha);
     }
 
     const auto s1_t1 = std::chrono::steady_clock::now();
@@ -1154,7 +1225,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
     const SHStage1GateOutcome gate = EvaluateSHStage1Gate(
         per_candidate_rollouts, r_stage1_done, candidate_priors, prior_penalty,
         stage1_high_conf_prior_skip, full_clock_stage2, has_deadline,
-        max_time_ms, stage1_elapsed_ms, s1_waves_completed, sh_s2_cfg);
+        max_time_ms, stage1_elapsed_ms, s1_waves_completed, sh_s2_cfg,
+        is_combat_or_commit);
     s1_means = gate.means;
     best_c_idx = gate.best_c_idx;
     second_best_c_idx = gate.second_best_c_idx;
@@ -1267,7 +1339,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg, cancel_flag);
+              eff_ply2_s2, belief_cfg, cancel_flag,
+              /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+              hybrid_terminal_alpha);
         }
       } else {
         const int r_stage2_3 = std::max(2, stage2_budget / 3);
@@ -1284,7 +1358,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg, cancel_flag);
+              eff_ply2_s2, belief_cfg, cancel_flag,
+              /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+              hybrid_terminal_alpha);
           cur_seed += r_prune_rem;
         }
         const int s2_after_prune =
@@ -1310,7 +1386,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg, cancel_flag);
+              eff_ply2_s2, belief_cfg, cancel_flag,
+              /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+              hybrid_terminal_alpha);
         }
         stage2_planned_worlds = s2_after_prune + r_rem;
       }
@@ -1325,14 +1403,17 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
             per_candidate_rollouts, new_rollouts_executed,
             std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
             &second_actions, &graft_actions, win_speed_tiebreak_eps,
-            eff_ply2_s2, belief_cfg, cancel_flag);
+            eff_ply2_s2, belief_cfg, cancel_flag,
+            /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+            hybrid_terminal_alpha);
       } else {
         RunUnboundedPairedRolloutTasks(
             state, dune, search_player, evaluators, ordered_candidates,
             stage2_cands, r_stage2, /*world_seed_offset=*/s2_seed_start,
             decision_seed, crn_mode, active_tree, per_candidate_rollouts,
             new_rollouts_executed, second_actions, graft_actions,
-            win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+            win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg,
+            hybrid_terminal_alpha);
       }
     } else {
       const int r_stage2_3 = std::max(2, stage2_budget / 3);
@@ -1348,14 +1429,17 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
             per_candidate_rollouts, new_rollouts_executed,
             std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
             &second_actions, &graft_actions, win_speed_tiebreak_eps,
-            eff_ply2_s2, belief_cfg, cancel_flag);
+            eff_ply2_s2, belief_cfg, cancel_flag,
+            /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+            hybrid_terminal_alpha);
       } else {
         RunUnboundedPairedRolloutTasks(
             state, dune, search_player, evaluators, ordered_candidates,
             stage2_cands, r_prune, /*world_seed_offset=*/s2_seed_start,
             decision_seed, crn_mode, active_tree, per_candidate_rollouts,
             new_rollouts_executed, second_actions, graft_actions,
-            win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+            win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg,
+            hybrid_terminal_alpha);
       }
       const size_t prev_sz = stage2_cands.size();
       TryPruneThreeArmStage2(
@@ -1379,14 +1463,17 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
               per_candidate_rollouts, new_rollouts_executed,
               std::max(1, max_inflight_worlds), /*resample_from_infostate=*/true,
               &second_actions, &graft_actions, win_speed_tiebreak_eps,
-              eff_ply2_s2, belief_cfg, cancel_flag);
+              eff_ply2_s2, belief_cfg, cancel_flag,
+              /*out_next_round_probes=*/nullptr, /*capture_boundary_obs=*/false,
+              hybrid_terminal_alpha);
         } else {
           RunUnboundedPairedRolloutTasks(
               state, dune, search_player, evaluators, ordered_candidates,
               stage2_cands, r_rem, /*world_seed_offset=*/s2_seed_start + r_prune,
               decision_seed, crn_mode, active_tree, per_candidate_rollouts,
               new_rollouts_executed, second_actions, graft_actions,
-              win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg);
+              win_speed_tiebreak_eps, eff_ply2_s2, belief_cfg,
+              hybrid_terminal_alpha);
         }
       }
       stage2_planned_worlds = r_prune + r_rem;
@@ -1408,7 +1495,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         ceiling_aware_margin, eff_ply2_s2, belief_cfg,
         activate_3arm ? second_best_c_idx : 0, sh_s2_cfg,
         activate_3arm ? prior_penalty[second_best_c_idx] : 0.0,
-        s2_seed_start, init_s2_cands, s1_ms_per_sim_override, cancel_flag);
+        s2_seed_start, init_s2_cands, s1_ms_per_sim_override, cancel_flag,
+        hybrid_terminal_alpha, is_combat_or_commit);
   }
 
   const auto s2_t1 = std::chrono::steady_clock::now();
@@ -1534,9 +1622,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
       ceiling_aware_margin);
   const double effective_margin = base_eff_margin + prior_penalty[final_best_c_idx];
   const double min_override_t_stat = std::max(0.0, sh_s2_cfg.min_override_t_stat);
-  bool should_override = false;
+  bool std_override = false;
   if (!unbiased_stage2_gate) {
-    should_override =
+    std_override =
         (mean_d_stage2 > 0.0 &&
          mean_d_total > effective_margin &&
          t_stat_total >= min_override_t_stat &&
@@ -1546,13 +1634,13 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
     const int stage2_min_confirm =
         std::min<int>(8, std::max(2, stage2_planned_worlds));
     if (K >= 2 && r_stage2_done >= stage2_min_confirm) {
-      should_override =
+      std_override =
           (mean_d_stage2 >= effective_margin &&
            t_stat_stage2 >= min_override_t_stat &&
            PassesSingleFlipGuard(r_stage2_done, min_override_t_stat,
                                  s2_stats.positive_diff_count));
     } else {
-      should_override =
+      std_override =
           (mean_d_stage2 > 0.0 &&
            mean_d_total >= effective_margin &&
            t_stat_total >= min_override_t_stat &&
@@ -1560,6 +1648,27 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
                                  tot_stats.positive_diff_count));
     }
   }
+  const bool high_cert_allowed =
+      (sh_s2_cfg.high_cert_override_margin > 0.0) &&
+      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+  bool high_cert_override = false;
+  if (high_cert_allowed) {
+    const double hc_margin =
+        sh_s2_cfg.high_cert_override_margin + prior_penalty[final_best_c_idx];
+    const double hc_t = std::max(min_override_t_stat,
+                                 sh_s2_cfg.high_cert_override_t_stat);
+    const int hc_min_s2 = std::min<int>(8, std::max(2, stage2_planned_worlds));
+    if (r_stage2_done >= hc_min_s2) {
+      high_cert_override =
+          (mean_d_stage2 >= hc_margin &&
+           t_stat_stage2 >= hc_t &&
+           mean_d_total >= hc_margin &&
+           t_stat_total >= hc_t &&
+           PassesSingleFlipGuard(r_stage2_done, hc_t,
+                                 s2_stats.positive_diff_count));
+    }
+  }
+  const bool should_override = std_override || high_cert_override;
 
   Action chosen_graft = graft_actions[0];
   Action chosen_second = second_actions[0];

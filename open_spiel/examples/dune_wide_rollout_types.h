@@ -39,12 +39,21 @@ struct SHStage2Config {
   double stage1_budget_frac = 0.46;
   double extended_max_time_ms = -1.0;
   double close_root_s1_gap = 0.12;
+  double hybrid_v_next_alpha_agent_early = 1.0;
+  double hybrid_v_next_alpha_agent_late = 1.0;
+  double hybrid_v_next_alpha_combat = 1.0;
+  double hybrid_v_next_alpha_combat_early = -1.0;
+  double high_cert_override_margin = 0.0;
+  double high_cert_override_t_stat = 3.0;
+  bool high_cert_combat_only = false;
 };
 
 struct ResumableSHPonderState {
   std::string cache_key;
   Player player = kInvalidPlayer;
   uint64_t decision_seed = 0;
+  double hybrid_terminal_alpha = 1.0;
+  bool is_combat_or_commit = false;
 
   ActionsAndProbs raw_prior;
   std::vector<Action> ordered_candidates;
@@ -108,6 +117,7 @@ struct ClockedStageSharedState {
       : trajs(worlds, std::vector<RolloutTrajectory>(cands)),
         world_remaining(worlds, static_cast<int>(cands)) {}
   std::vector<std::vector<RolloutTrajectory>> trajs;
+  std::vector<std::vector<NextRoundProbeCapture>> probes;
   std::vector<int> world_remaining;
   std::mutex cv_m;
   std::condition_variable cv;

@@ -215,7 +215,11 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
   }
 
   Action GreedyActionWithLegals(
-      const State& state, const std::vector<Action>& legal_actions) {
+      const State& state, const std::vector<Action>& legal_actions,
+      double* out_value = nullptr) {
+    if (out_value != nullptr) {
+      *out_value = 0.0;
+    }
     if (legal_actions.empty()) return kInvalidAction;
     if (ftt_eval_ != nullptr) {
       if (state.IsTerminal()) return legal_actions.front();
@@ -227,6 +231,9 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
       auto res = dune_ftt::EvaluateStateWithPool(
           *ftt_eval_, *ftt_slot_pool_, *dune, current_player, legal_actions,
           /*allow_stateful_rollout=*/true);
+      if (out_value != nullptr) {
+        *out_value = res.ok ? static_cast<double>(res.value) : 0.0;
+      }
       if (!res.ok || res.logits.empty()) {
         return legal_actions.front();
       }
@@ -256,9 +263,19 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
       }
       g_total_network_evaluations.fetch_add(1, std::memory_order_relaxed);
       open_spiel::GreedyEvalResult res = batched_eval_->EvaluateGreedyAction(tls_obs, legal_actions, &tls_cand_data);
+      if (out_value != nullptr) {
+        *out_value = EvaluatePlayerValue(state, current_player);
+      }
       return (!res.ok || res.action == kInvalidAction) ? legal_actions.front() : res.action;
     }
     if (!batched_eval_) {
+      if (out_value != nullptr && !state.IsTerminal()) {
+        Player current_player = state.CurrentPlayer();
+        std::vector<double> vals = Evaluate(state);
+        if (current_player >= 0 && static_cast<size_t>(current_player) < vals.size()) {
+          *out_value = vals[current_player];
+        }
+      }
       ActionsAndProbs prior = Prior(state);
       if (prior.empty()) return legal_actions.front();
       double best_p = -1.0;
@@ -277,6 +294,9 @@ class BatchedNNEvaluator : public algorithms::Evaluator {
       return best_a;
     }
     open_spiel::CompactEvalResult result = PriorWithDetails(state, legal_actions);
+    if (out_value != nullptr && result.ok) {
+      *out_value = static_cast<double>(result.value);
+    }
     if (!result.ok || result.probabilities.empty()) {
       return legal_actions.front();
     }
