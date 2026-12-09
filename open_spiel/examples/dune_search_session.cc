@@ -236,16 +236,22 @@ void InitCudaSuperhumanPriors(std::array<double, 12>& ms_per_round,
                               bool is_ftt,
                               int num_evaluators) {
   if (is_ftt) {
+    const double layer_scale = std::max(
+        1.0, (static_cast<double>(rollout_num_blocks) + 2.0) / 8.0);
     if (num_evaluators >= 2) {
       constexpr std::array<double, 12> kCalibFttMsE2 = {
           {23.0, 20.0, 18.6, 16.8, 14.1, 11.1, 8.2, 5.0, 3.9, 2.5, 1.7, 1.2}};
-      ms_per_round = kCalibFttMsE2;
-      ms_ema = 12.2;
+      for (size_t i = 0; i < 12; ++i) {
+        ms_per_round[i] = kCalibFttMsE2[i] * layer_scale;
+      }
+      ms_ema = 12.2 * layer_scale;
     } else {
       constexpr std::array<double, 12> kCalibFttMs = {
           {26.4, 24.8, 20.7, 18.4, 16.4, 12.5, 9.1, 5.7, 4.5, 2.9, 1.9, 1.3}};
-      ms_per_round = kCalibFttMs;
-      ms_ema = 14.1;
+      for (size_t i = 0; i < 12; ++i) {
+        ms_per_round[i] = kCalibFttMs[i] * layer_scale;
+      }
+      ms_ema = 14.1 * layer_scale;
     }
     initialized_flag = true;
     return;

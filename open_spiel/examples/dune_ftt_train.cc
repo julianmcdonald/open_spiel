@@ -171,7 +171,8 @@ ABSL_FLAG(double, reward_scale, 4.0, "Reward normalization divisor.");
 
 ABSL_FLAG(bool, enable_ema_tracking, true,
           "Maintain an EMA copy of the actor weights.");
-ABSL_FLAG(double, ema_decay, 0.999, "EMA decay factor.");
+ABSL_FLAG(double, ema_decay, 0.9930924954370359,
+          "EMA decay ceiling per update (default pow(0.5, 1/100) = 100-update half-life).");
 ABSL_FLAG(double, ema_magnet_kl_coef, 0.0,
           "Forward KL regularization coefficient KL(pi_ema || pi).");
 ABSL_FLAG(bool, purchase_exploration, false,
@@ -362,6 +363,7 @@ std::string ComputeConfigFingerprint(
     }
     obj["new_block_indices"] = std::move(idx_arr);
   }
+  obj["ema_decay"] = absl::GetFlag(FLAGS_ema_decay);
   return open_spiel::ComputeStringSHA256(
       open_spiel::json::ToString(obj, /*wrap=*/false));
 }

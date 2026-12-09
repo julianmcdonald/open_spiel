@@ -99,7 +99,9 @@ BranchRemResult CountBranchSearchedWeighted(
     Action second_action,
     int max_count,
     double stage1_high_conf_prior_skip,
-    bool allow_non_hs_subsearch) {
+    bool allow_non_hs_subsearch,
+    bool stakes_weighted) {
+  if (prior_eval == nullptr) return {0.0, 0};
   auto sim = state.Clone();
   sim->ApplyAction(first_action);
   if (graft_action != kInvalidAction) {
@@ -187,16 +189,104 @@ BranchRemResult CountBranchSearchedWeighted(
         }
       }
       raw_rem_count++;
-      weighted_rem += (stage1_high_conf_prior_skip > 0.0 &&
-                       sub_max_p >= stage1_high_conf_prior_skip)
-                          ? 0.18
-                          : 1.0;
+      double w_step = 1.0;
+      if (stage1_high_conf_prior_skip > 0.0 &&
+          sub_max_p >= stage1_high_conf_prior_skip) {
+        w_step = 0.18;
+      } else if (stakes_weighted && sub_max_p >= 0.80 &&
+                 !dune_imperium::IsPurchaseDecisionState(*sim)) {
+        w_step = 0.55;
+      }
+      weighted_rem += w_step;
       if (raw_rem_count >= max_count) break;
     }
     Action next_a = dune_imperium::PickGreedyAction(sub_prior, nl);
     if (next_a == dune_imperium::kActionEndTurn ||
         next_a == dune_imperium::kActionReveal) {
       break;
+    }
+    sim->ApplyAction(next_a);
+  }
+  return {weighted_rem, raw_rem_count};
+}
+
+BranchRemResult CountRevealBranchSearchedWeighted(
+    const State& state,
+    Player p,
+    BatchedNNEvaluator* prior_eval,
+    Action first_action,
+    int max_count,
+    double stage1_high_conf_prior_skip,
+    bool stakes_weighted) {
+  if (prior_eval == nullptr) return {0.0, 0};
+  auto sim = state.Clone();
+  sim->ApplyAction(first_action);
+  double weighted_rem = 0.0;
+  int raw_rem_count = 0;
+  for (int step = 0; step < 12 && !sim->IsTerminal(); ++step) {
+    if (sim->IsChanceNode()) {
+      auto outs = sim->ChanceOutcomes();
+      if (outs.empty()) break;
+      sim->ApplyAction(outs[0].first);
+      continue;
+    }
+    if (sim->CurrentPlayer() != p) break;
+    const auto& sim_d =
+        static_cast<const dune_imperium::DuneImperiumState&>(*sim);
+    const bool in_reveal =
+        (sim_d.phase() == dune_imperium::GamePhase::kRevealTurns ||
+         (sim_d.phase() == dune_imperium::GamePhase::kAgentTurns &&
+          sim_d.IsPlayerInRevealTurn(p)));
+    if (!in_reveal) break;
+
+    const std::vector<Action> nl = sim->LegalActions();
+    if (nl.empty()) break;
+    if (nl.size() == 1) {
+      if (nl[0] == dune_imperium::kActionEndTurn) break;
+      sim->ApplyAction(nl[0]);
+      continue;
+    }
+    bool has_end = false;
+    int non_spec = 0;
+    for (Action na : nl) {
+      if (na == dune_imperium::kActionEndTurn) has_end = true;
+      if (!dune_imperium::IsConvertSpecimenAction(na)) non_spec++;
+    }
+    if (has_end && non_spec < 2) break;
+
+    ActionsAndProbs sub_prior = prior_eval->Prior(*sim);
+    Action next_a = dune_imperium::PickGreedyAction(sub_prior, nl);
+    double sub_max_p = 0.0;
+    double end_p = 0.0;
+    for (const auto& ap : sub_prior) {
+      if (std::find(nl.begin(), nl.end(), ap.first) != nl.end()) {
+        sub_max_p = std::max(sub_max_p, ap.second);
+        if (ap.first == dune_imperium::kActionEndTurn) {
+          end_p = ap.second;
+        }
+      }
+    }
+    const bool has_buy = dune_imperium::IsPurchaseDecisionState(*sim);
+    const bool sub_search =
+        has_buy || dune_imperium::IsHighStakesStrategicState(*sim, p) ||
+        dune_imperium::IsFullStrategicState(*sim, p, sub_prior, 0.020);
+    if (next_a == dune_imperium::kActionEndTurn) {
+      if (!sub_search || end_p >= 0.95) break;
+      raw_rem_count++;
+      weighted_rem += (stakes_weighted && sub_max_p >= 0.80 && !has_buy) ? 0.55 : 1.0;
+      break;
+    }
+    if (sub_search) {
+      raw_rem_count++;
+      double w_step = 1.0;
+      if (stage1_high_conf_prior_skip > 0.0 &&
+          sub_max_p >= stage1_high_conf_prior_skip) {
+        w_step = 0.18;
+      } else if (stakes_weighted && sub_max_p >= 0.80 && !has_buy) {
+        w_step = 0.55;
+      }
+      weighted_rem += w_step;
+      if (raw_rem_count >= max_count) break;
     }
     sim->ApplyAction(next_a);
   }
@@ -480,7 +570,7 @@ V1RolloutConfigs BuildV1RolloutConfigs(
                          : params.top5_min_budget;
   const bool use_top5 =
       params.fixed_top5_candidates && 3 * params.ref_rollouts >= min_top5_budget;
-  cfg.effective_top_k = use_top5 ? 5 : 0;
+  cfg.effective_top_k = use_top5 ? std::max(2, params.stage1_top_k) : 0;
   cfg.include_all_buys =
       params.all_buy_candidates && dune_imperium::IsBuyDecisionState(state) &&
       (use_top5 || (params.full_search && 3 * params.ref_rollouts >= 48));
@@ -536,6 +626,10 @@ V1RolloutConfigs BuildV1RolloutConfigs(
   cfg.sh_s2_cfg.stage1_futility_stop_margin = params.stage1_futility_stop_margin;
   cfg.sh_s2_cfg.stage1_futility_min_worlds = params.stage1_futility_min_worlds;
   cfg.sh_s2_cfg.gumbel_q_scale = params.gumbel_q_scale;
+  cfg.sh_s2_cfg.stage1_budget_frac =
+      std::clamp(params.stage1_budget_frac, 0.20, 0.75);
+  cfg.sh_s2_cfg.extended_max_time_ms = params.extended_target_ms;
+  cfg.sh_s2_cfg.close_root_s1_gap = std::max(0.0, params.close_root_s1_gap);
   return cfg;
 }
 
@@ -675,7 +769,9 @@ void PlanV1SearchBudget(
     double& target_ms,
     int& ref_rollouts,
     int rollout_num_blocks,
-    bool rollout_is_ftt) {
+    bool rollout_is_ftt,
+    const V1TimeBudgetOptions& opts,
+    double* out_extended_target_ms) {
   double usable_ms = full_search
       ? ((is_agent_turn_phase ? 0.980 : 0.980) * available_after_reserve_ms)
       : available_after_reserve_ms;
@@ -683,7 +779,10 @@ void PlanV1SearchBudget(
       ? 0.60
       : (superhuman_mode ? ((reserve_ms > 0.0) ? 0.96 : 0.92)
                          : (full_search ? 1.0 : 0.75));
-  double cap = is_agent_turn_phase ? 25000.0 : 30000.0;
+  const double other_cap = std::max(1000.0, opts.max_other_decision_ms);
+  const double agent_cap = std::max(1000.0, opts.max_agent_decision_ms);
+  double cap = is_agent_turn_phase ? 25000.0 : other_cap;
+  double eff_rem_for_ext = 0.0;
   if (full_search && is_agent_turn_phase) {
     const int hand0 = dune_state.GetPlayerCardsInHand(p);
     const int int0 =
@@ -692,61 +791,158 @@ void PlanV1SearchBudget(
                                    remaining_time_ms >= 0.0 &&
                                    available_after_reserve_ms <= 4500.0;
 
-    int rem_0 = 0;
-    int max_other_rem = 0;
     const auto sorted_cands =
         dune_imperium::GetSortedCandidatesByPrior(raw_prior, legal);
-    if (!sorted_cands.empty()) {
-      rem_0 = CountBranchSearchedWeighted(
-                  state, p, prior_eval, hand0, int0, sorted_cands[0].first,
-                  kInvalidAction, kInvalidAction, 3, 0.0, !sub_blitz_hs_only)
-                  .raw_rem_count;
+    cap = agent_cap;
+    if (superhuman_mode && opts.use_weighted_rem_budget) {
+      double w_rem0 = 0.0;
+      double w_other = 0.0;
+      if (!sorted_cands.empty()) {
+        w_rem0 = CountBranchSearchedWeighted(
+                     state, p, prior_eval, hand0, int0, sorted_cands[0].first,
+                     kInvalidAction, kInvalidAction, 3,
+                     opts.stage1_high_conf_prior_skip, !sub_blitz_hs_only,
+                     /*stakes_weighted=*/true)
+                     .weighted_rem;
+      }
+      const size_t k_check = std::min<size_t>(5, sorted_cands.size());
+      for (size_t ci = 1; ci < k_check; ++ci) {
+        double w_ci = CountBranchSearchedWeighted(
+                          state, p, prior_eval, hand0, int0,
+                          sorted_cands[ci].first, kInvalidAction,
+                          kInvalidAction, 2, opts.stage1_high_conf_prior_skip,
+                          !sub_blitz_hs_only, /*stakes_weighted=*/true)
+                          .weighted_rem;
+        w_other = std::max(w_other, w_ci);
+      }
+      const double eff_rem =
+          w_rem0 + ((w_rem0 < 0.25 && w_other > 0.25)
+                        ? (0.20 * std::min(1.0, w_other))
+                        : 0.0);
+      eff_rem_for_ext = eff_rem;
+      const double max_frac = (reserve_ms > 0.0) ? 0.96 : 0.90;
+      frac = (eff_rem <= 1e-6)
+          ? max_frac
+          : std::clamp(1.0 / (1.0 + 0.72 * eff_rem), 0.34, max_frac);
+    } else {
+      int rem_0 = 0;
+      int max_other_rem = 0;
+      if (!sorted_cands.empty()) {
+        rem_0 = CountBranchSearchedWeighted(
+                    state, p, prior_eval, hand0, int0, sorted_cands[0].first,
+                    kInvalidAction, kInvalidAction, 3, 0.0, !sub_blitz_hs_only)
+                    .raw_rem_count;
+      }
+      const size_t k_check = std::min<size_t>(5, sorted_cands.size());
+      for (size_t ci = 1; ci < k_check; ++ci) {
+        int r_ci = CountBranchSearchedWeighted(
+                       state, p, prior_eval, hand0, int0, sorted_cands[ci].first,
+                       kInvalidAction, kInvalidAction, 1, 0.0,
+                       !sub_blitz_hs_only)
+                       .raw_rem_count;
+        max_other_rem = std::max(max_other_rem, r_ci);
+        if (max_other_rem >= 1) break;
+      }
+      eff_rem_for_ext = static_cast<double>(rem_0);
+
+      if (superhuman_mode) {
+        if (rem_0 == 0) {
+          frac = (max_other_rem == 0) ? ((reserve_ms > 0.0) ? 0.96 : 0.90) : 0.82;
+        } else if (rem_0 == 1) {
+          frac = (max_other_rem == 0) ? 0.54 : 0.50;
+        } else if (rem_0 == 2) {
+          frac = 0.44;
+        } else {
+          frac = 0.36;
+        }
+      } else {
+        if (rem_0 == 0) {
+          frac = (max_other_rem == 0) ? 1.0 : 0.94;
+        } else if (rem_0 == 1) {
+          if (usable_ms >= 38000.0) {
+            frac = 0.50;
+          } else {
+            frac = (max_other_rem == 0) ? 0.68 : 0.65;
+          }
+        } else if (rem_0 == 2) {
+          frac = (usable_ms >= 38000.0) ? 0.45 : 0.54;
+        } else {
+          frac = 0.40;
+        }
+      }
     }
+  } else if (full_search && superhuman_mode && !is_agent_turn_phase &&
+             opts.enable_reveal_turn_lookahead &&
+             (dune_state.phase() == dune_imperium::GamePhase::kRevealTurns ||
+              dune_state.IsPlayerInRevealTurn(p))) {
+    const auto sorted_cands =
+        dune_imperium::GetSortedCandidatesByPrior(raw_prior, legal);
+    const double skip =
+        opts.use_weighted_rem_budget ? opts.stage1_high_conf_prior_skip : 0.0;
+    const bool stakes_w = opts.use_weighted_rem_budget;
+    BranchRemResult rem0_res;
+    if (!sorted_cands.empty()) {
+      rem0_res = CountRevealBranchSearchedWeighted(
+          state, p, prior_eval, sorted_cands[0].first, 3, skip, stakes_w);
+    }
+    double max_other_w = 0.0;
+    int max_other_raw = 0;
     const size_t k_check = std::min<size_t>(5, sorted_cands.size());
     for (size_t ci = 1; ci < k_check; ++ci) {
-      int r_ci = CountBranchSearchedWeighted(
-                     state, p, prior_eval, hand0, int0, sorted_cands[ci].first,
-                     kInvalidAction, kInvalidAction, 1, 0.0,
-                     !sub_blitz_hs_only)
-                     .raw_rem_count;
-      max_other_rem = std::max(max_other_rem, r_ci);
-      if (max_other_rem >= 1) break;
+      const auto r_ci = CountRevealBranchSearchedWeighted(
+          state, p, prior_eval, sorted_cands[ci].first, 1, skip, stakes_w);
+      max_other_w = std::max(max_other_w, r_ci.weighted_rem);
+      max_other_raw = std::max(max_other_raw, r_ci.raw_rem_count);
+      if (!stakes_w && max_other_raw >= 1) break;
     }
-
-    cap = 49200.0;
-    if (superhuman_mode) {
+    if (stakes_w) {
+      const double eff_rem =
+          rem0_res.weighted_rem +
+          ((rem0_res.weighted_rem < 0.25 && max_other_w > 0.25)
+               ? (0.20 * std::min(1.0, max_other_w))
+               : 0.0);
+      eff_rem_for_ext = eff_rem;
+      const double max_frac = (reserve_ms > 0.0) ? 0.96 : 0.90;
+      frac = (eff_rem <= 1e-6)
+          ? max_frac
+          : std::clamp(1.0 / (1.0 + 0.72 * eff_rem), 0.34, max_frac);
+    } else {
+      const int rem_0 = rem0_res.raw_rem_count;
+      eff_rem_for_ext = static_cast<double>(rem_0);
       if (rem_0 == 0) {
-        frac = (max_other_rem == 0) ? ((reserve_ms > 0.0) ? 0.96 : 0.90) : 0.82;
+        frac = (max_other_raw == 0) ? ((reserve_ms > 0.0) ? 0.96 : 0.90) : 0.82;
       } else if (rem_0 == 1) {
-        frac = (max_other_rem == 0) ? 0.54 : 0.50;
+        frac = (max_other_raw == 0) ? 0.54 : 0.50;
       } else if (rem_0 == 2) {
         frac = 0.44;
       } else {
         frac = 0.36;
       }
-    } else {
-      if (rem_0 == 0) {
-        frac = (max_other_rem == 0) ? 1.0 : 0.94;
-      } else if (rem_0 == 1) {
-        if (usable_ms >= 38000.0) {
-          frac = 0.50;
-        } else {
-          frac = (max_other_rem == 0) ? 0.68 : 0.65;
-        }
-      } else if (rem_0 == 2) {
-        frac = (usable_ms >= 38000.0) ? 0.45 : 0.54;
-      } else {
-        frac = 0.40;
-      }
     }
   }
   target_ms = std::min(cap, frac * usable_ms);
+  double extended_target_ms = target_ms;
+  if (superhuman_mode && full_search &&
+      opts.close_root_time_ext_factor > 1.0 && eff_rem_for_ext > 0.05) {
+    const double ext_factor =
+        std::clamp(opts.close_root_time_ext_factor, 1.0, 2.0);
+    const double followup_floor_ms =
+        std::max(3500.0 * eff_rem_for_ext, 0.22 * usable_ms);
+    const double safe_turn_ceiling =
+        std::max(target_ms, usable_ms - followup_floor_ms);
+    extended_target_ms =
+        std::min({cap, safe_turn_ceiling, ext_factor * target_ms});
+  }
+  if (out_extended_target_ms != nullptr) {
+    *out_extended_target_ms = extended_target_ms;
+  }
   result.diagnostics.hard_time_limit_ms = target_ms;
   result.diagnostics.soft_time_limit_ms = remaining_time_ms;
   double plan_ms = full_search ? (0.82 * target_ms) : target_ms;
   int total_rollout_budget = static_cast<int>(plan_ms / round_ms_est);
+  const int max_s1_ref = std::max(16, opts.stage1_max_ref_rollouts);
   ref_rollouts = superhuman_mode
-      ? std::min(320, total_rollout_budget / 3)
+      ? std::min(max_s1_ref, total_rollout_budget / 3)
       : (full_search
              ? (total_rollout_budget / 3)
              : std::min(4 * reference_rollouts_per_action,

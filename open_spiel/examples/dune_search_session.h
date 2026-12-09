@@ -319,6 +319,8 @@ struct DuneSearchSessionConfig {
   bool enable_learned_opponent_belief = false;
   int learned_belief_sir_candidates = 8;
   double learned_belief_temperature = 1.0;
+  int learned_belief_min_round = 1;
+  bool learned_belief_on_purchases = true;
   bool enable_endgame_subgame_resolve = false;
   int endgame_subgame_min_round = 7;
   int endgame_subgame_min_vp = 7;
@@ -338,6 +340,16 @@ struct DuneSearchSessionConfig {
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
   double gumbel_q_scale = 0.0;
+  double max_agent_decision_ms = 49200.0;
+  double max_other_decision_ms = 30000.0;
+  double max_leader_decision_ms = 25000.0;
+  int stage1_max_ref_rollouts = 320;
+  int stage1_top_k = 5;
+  double stage1_budget_frac = 0.46;
+  bool use_weighted_rem_budget = false;
+  bool enable_reveal_turn_lookahead = false;
+  double close_root_time_ext_factor = 1.0;
+  double close_root_s1_gap = 0.12;
   std::string rollout_checkpoint = "";
 
   static DuneSearchSessionConfig Superhuman() {
@@ -450,6 +462,26 @@ class DuneAdaptiveRolloutSession {
   void set_stage1_futility_min_worlds(int val) { stage1_futility_min_worlds_ = std::max(2, val); }
   double gumbel_q_scale() const { return gumbel_q_scale_; }
   void set_gumbel_q_scale(double val) { gumbel_q_scale_ = std::max(0.0, val); }
+  double max_agent_decision_ms() const { return max_agent_decision_ms_; }
+  void set_max_agent_decision_ms(double val) { max_agent_decision_ms_ = std::max(1000.0, val); }
+  double max_other_decision_ms() const { return max_other_decision_ms_; }
+  void set_max_other_decision_ms(double val) { max_other_decision_ms_ = std::max(1000.0, val); }
+  double max_leader_decision_ms() const { return max_leader_decision_ms_; }
+  void set_max_leader_decision_ms(double val) { max_leader_decision_ms_ = std::max(1000.0, val); }
+  int stage1_max_ref_rollouts() const { return stage1_max_ref_rollouts_; }
+  void set_stage1_max_ref_rollouts(int val) { stage1_max_ref_rollouts_ = std::max(16, val); }
+  int stage1_top_k() const { return stage1_top_k_; }
+  void set_stage1_top_k(int val) { stage1_top_k_ = std::max(2, val); }
+  double stage1_budget_frac() const { return stage1_budget_frac_; }
+  void set_stage1_budget_frac(double val) { stage1_budget_frac_ = std::clamp(val, 0.20, 0.75); }
+  bool use_weighted_rem_budget() const { return use_weighted_rem_budget_; }
+  void set_use_weighted_rem_budget(bool val) { use_weighted_rem_budget_ = val; }
+  bool enable_reveal_turn_lookahead() const { return enable_reveal_turn_lookahead_; }
+  void set_enable_reveal_turn_lookahead(bool val) { enable_reveal_turn_lookahead_ = val; }
+  double close_root_time_ext_factor() const { return close_root_time_ext_factor_; }
+  void set_close_root_time_ext_factor(double val) { close_root_time_ext_factor_ = std::clamp(val, 1.0, 2.0); }
+  double close_root_s1_gap() const { return close_root_s1_gap_; }
+  void set_close_root_s1_gap(double val) { close_root_s1_gap_ = std::max(0.0, val); }
   bool search_v2() const { return search_v2_; }
   void set_search_v2(bool val) {
     search_v2_ = val;
@@ -521,6 +553,10 @@ class DuneAdaptiveRolloutSession {
   void set_learned_belief_sir_candidates(int val) { learned_belief_sir_candidates_ = std::max(1, val); }
   double learned_belief_temperature() const { return learned_belief_temperature_; }
   void set_learned_belief_temperature(double val) { learned_belief_temperature_ = std::max(0.05, val); }
+  int learned_belief_min_round() const { return learned_belief_min_round_; }
+  void set_learned_belief_min_round(int val) { learned_belief_min_round_ = std::max(1, val); }
+  bool learned_belief_on_purchases() const { return learned_belief_on_purchases_; }
+  void set_learned_belief_on_purchases(bool val) { learned_belief_on_purchases_ = val; }
 
   bool enable_endgame_subgame_resolve() const { return enable_endgame_subgame_resolve_; }
   void set_enable_endgame_subgame_resolve(bool val) { enable_endgame_subgame_resolve_ = val; }
@@ -547,7 +583,8 @@ class DuneAdaptiveRolloutSession {
       int ref_rollouts,
       double round_ms_est,
       uint64_t decision_seed,
-      Action forced_include_action) const;
+      Action forced_include_action,
+      double extended_target_ms = -1.0) const;
 
   std::string checkpoint_path_;
   std::string device_str_;
@@ -584,6 +621,16 @@ class DuneAdaptiveRolloutSession {
   double stage1_futility_stop_margin_ = -1e9;
   int stage1_futility_min_worlds_ = 12;
   double gumbel_q_scale_ = 0.0;
+  double max_agent_decision_ms_ = 49200.0;
+  double max_other_decision_ms_ = 30000.0;
+  double max_leader_decision_ms_ = 25000.0;
+  int stage1_max_ref_rollouts_ = 320;
+  int stage1_top_k_ = 5;
+  double stage1_budget_frac_ = 0.46;
+  bool use_weighted_rem_budget_ = false;
+  bool enable_reveal_turn_lookahead_ = false;
+  double close_root_time_ext_factor_ = 1.0;
+  double close_root_s1_gap_ = 0.12;
   bool search_v2_ = false;
   bool search_v2_round_priors_initialized_ = false;
   dune_imperium::SearchV2TuningConfig search_v2_tuning_{};
@@ -611,6 +658,8 @@ class DuneAdaptiveRolloutSession {
   bool enable_learned_opponent_belief_ = false;
   int learned_belief_sir_candidates_ = 8;
   double learned_belief_temperature_ = 1.0;
+  int learned_belief_min_round_ = 1;
+  bool learned_belief_on_purchases_ = true;
   bool enable_endgame_subgame_resolve_ = false;
   int endgame_subgame_min_round_ = 7;
   int endgame_subgame_min_vp_ = 7;

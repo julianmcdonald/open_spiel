@@ -868,6 +868,15 @@ inline bool ShouldEarlyStopTwoArmStage2(
           cur_s2_stats.mean_d - 4.0 * cur_s2_stats.se_eb > s2_margin_est);
 }
 
+inline bool ShouldExtendCloseRootStage2(
+    double best_challenger_adv_1,
+    double eff_margin,
+    double close_gap) {
+  if (best_challenger_adv_1 < -0.05) return false;
+  if (best_challenger_adv_1 > 0.0) return true;
+  return std::abs(best_challenger_adv_1 - eff_margin) <= std::max(0.0, close_gap);
+}
+
 inline int RunSHStage1ClockedWaves(
     const State& state,
     const DuneImperiumState* dune,

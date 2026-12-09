@@ -4214,6 +4214,17 @@ void FttCheckpointSessionAndEvaluatorTest(
     SPIEL_CHECK_TRUE(ftt_init_e2);
     SPIEL_CHECK_EQ(ftt_ms_e2[1], 20.0);
     SPIEL_CHECK_EQ(ftt_ema_e2, 12.2);
+
+    std::array<double, 12> ftt_ms12_e2{};
+    double ftt_ema12_e2 = 0.0;
+    bool ftt_init12_e2 = false;
+    dune_search_session_internal::InitCudaSuperhumanPriors(
+        ftt_ms12_e2, ftt_ema12_e2, 12, ftt_init12_e2, /*enable_fp8_trunk=*/false,
+        /*is_ftt=*/true, /*num_evaluators=*/2);
+    SPIEL_CHECK_TRUE(ftt_init12_e2);
+    SPIEL_CHECK_LT(std::abs(ftt_ms12_e2[1] - 35.0), 1e-12);
+    SPIEL_CHECK_LT(std::abs(ftt_ema12_e2 - 21.35), 1e-12);
+
     SPIEL_CHECK_EQ(DuneSearchSessionConfig::Superhuman().prior_log_ratio_weight, 0.0);
     SPIEL_CHECK_EQ(session.prior_log_ratio_weight(), 0.0);
 
@@ -5374,6 +5385,457 @@ void NarrowEndgameSafeSubgameResolverTest(
   SPIEL_CHECK_EQ(res_safe.chosen_action, kActionCombatPass);
 }
 
+void TimeBudget75sAndStockfishAllocationTest(
+    const std::shared_ptr<const Game>& game) {
+  auto build_agent_space_state = [&](int card_id, int garrison_troops) {
+    auto state = game->NewInitialState();
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    for (int steps = 0; steps < 1000; ++steps) {
+      if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
+          state->CurrentPlayer() == 0) {
+        break;
+      }
+      state->ApplyAction(state->IsChanceNode()
+                             ? state->ChanceOutcomes().front().first
+                             : state->LegalActions().front());
+    }
+    dune->SetTroopsForTesting(0, garrison_troops, 0);
+    dune->SetPlayerSpiceForTesting(0, 0);
+    dune->SetPlayerSolariForTesting(0, 0);
+    dune->SetPlayerWaterForTesting(0, 0);
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetPlayerIntriguesForTesting(0, {});
+    dune->SetAtomicsUsedForTesting(0, true);
+    dune->SetPlayerHandForTesting(0, {card_id});
+    const auto legals = state->LegalActions();
+    Action card_act = kInvalidAction;
+    for (Action a : legals) {
+      if (IsSelectAgentCardAction(a)) {
+        card_act = a;
+        break;
+      }
+    }
+    SPIEL_CHECK_NE(card_act, kInvalidAction);
+    state->ApplyAction(card_act);
+    while (!state->IsTerminal() && state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    }
+    const auto post_card_legals = state->LegalActions();
+    if (std::find(post_card_legals.begin(), post_card_legals.end(),
+                  kActionPlayAgentSolo) != post_card_legals.end()) {
+      state->ApplyAction(kActionPlayAgentSolo);
+      while (!state->IsTerminal() && state->IsChanceNode()) {
+        state->ApplyAction(state->ChanceOutcomes().front().first);
+      }
+    }
+    return state;
+  };
+
+  auto build_reveal_state = [&](int persuasion) {
+    auto state = game->NewInitialState();
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    for (int steps = 0; steps < 1000; ++steps) {
+      if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
+          state->CurrentPlayer() == 0) {
+        break;
+      }
+      state->ApplyAction(state->IsChanceNode()
+                             ? state->ChanceOutcomes().front().first
+                             : state->LegalActions().front());
+    }
+    dune->SetTroopsForTesting(0, 0, 0);
+    dune->SetPlayerSpiceForTesting(0, 0);
+    dune->SetPlayerSolariForTesting(0, 0);
+    dune->SetPlayerWaterForTesting(0, 0);
+    dune->SetSpecimensForTesting(0, 0);
+    dune->SetPlayerIntriguesForTesting(0, {});
+    dune->SetAtomicsUsedForTesting(0, true);
+    dune->SetPlayerHandForTesting(0, {});
+    const auto pre_legals = state->LegalActions();
+    SPIEL_CHECK_TRUE(std::find(pre_legals.begin(), pre_legals.end(),
+                               kActionReveal) != pre_legals.end());
+    state->ApplyAction(kActionReveal);
+    while (!state->IsTerminal() && state->IsChanceNode()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    }
+    dune->SetImperiumRowForTesting({
+        kCardKwisatzHaderach, kCardKwisatzHaderach, kCardKwisatzHaderach,
+        kCardKwisatzHaderach, kCardKwisatzHaderach});
+    dune->SetTleilaxuRowForTesting({});
+    dune->SetPlayerPersuasionForTesting(0, persuasion);
+    const auto rev_legals = state->LegalActions();
+    SPIEL_CHECK_TRUE(
+        std::find(rev_legals.begin(), rev_legals.end(),
+                  kActionBuyReserveArrakisLiaison) != rev_legals.end());
+    return state;
+  };
+
+  // Build 0-followup Agent state and prior favoring 0-followup spaces.
+  auto agent_0 = build_agent_space_state(kCardDiplomacy, /*garrison_troops=*/0);
+  auto* dune_0 = static_cast<DuneImperiumState*>(agent_0.get());
+  dune_0->SetAgentSpaceOwnerForTesting(3, 1);  // Foldspace
+  dune_0->SetAgentSpaceOwnerForTesting(5, 1);  // Secrets
+  dune_0->SetAgentSpaceOwnerForTesting(6, 1);  // Hardy Warriors
+  dune_0->SetAgentSpaceOwnerForTesting(7, 1);  // Stillsuits
+  FixedPriorEvaluator uniform_eval(/*tied=*/true);
+  std::unordered_map<Action, double> zero_weights;
+  int zero_count = 0;
+  for (Action a : agent_0->LegalActions()) {
+    if (!IsBoardSpaceAction(a)) continue;
+    const auto br = dune_search_session_internal::CountBranchSearchedWeighted(
+        *agent_0, 0, &uniform_eval, dune_0->GetPlayerCardsInHand(0), 0, a,
+        kInvalidAction, kInvalidAction, 3, 0.0, true);
+    if (br.raw_rem_count == 0) {
+      zero_weights[a] = 1.0;
+      zero_count++;
+      if (zero_count >= 5) break;
+    }
+  }
+  SPIEL_CHECK_GE(zero_count, 1);
+  TablePriorEvaluator eval_zero(zero_weights);
+  const auto agent_0_legal = agent_0->LegalActions();
+  const auto agent_0_prior = eval_zero.Prior(*agent_0);
+
+  auto rev_1buy = build_reveal_state(/*persuasion=*/2);
+  auto* dune_rev_1 = static_cast<DuneImperiumState*>(rev_1buy.get());
+  auto rev_2buy = build_reveal_state(/*persuasion=*/4);
+  auto* dune_rev_2 = static_cast<DuneImperiumState*>(rev_2buy.get());
+  TablePriorEvaluator eval_buy(
+      {{kActionBuyReserveArrakisLiaison, 0.90}, {kActionEndTurn, 0.10}});
+  const auto rev_1_legal = rev_1buy->LegalActions();
+  const auto rev_1_prior = eval_buy.Prior(*rev_1buy);
+  const auto rev_2_legal = rev_2buy->LegalActions();
+  const auto rev_2_prior = eval_buy.Prior(*rev_2buy);
+
+  // 1. Legacy defaults still enforce 49.2 s / 30 s / 320 caps and no extension.
+  {
+    DuneSearchResult r_agent;
+    double target_agent = 0.0;
+    double ext_agent = 0.0;
+    int ref_agent = 0;
+    dune_search_session_internal::V1TimeBudgetOptions legacy_opts;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *agent_0, *dune_0, 0, agent_0_legal, agent_0_prior,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_zero, r_agent, target_agent, ref_agent,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, legacy_opts,
+        &ext_agent);
+    SPIEL_CHECK_FLOAT_NEAR(target_agent, 49200.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(ext_agent, target_agent, 1e-6);
+    SPIEL_CHECK_EQ(ref_agent, 320);
+
+    DuneSearchResult r_rev;
+    double target_rev = 0.0;
+    double ext_rev = 0.0;
+    int ref_rev = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *rev_1buy, *dune_rev_1, 0, rev_1_legal, rev_1_prior,
+        /*is_agent_turn_phase=*/false, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_buy, r_rev, target_rev, ref_rev,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, legacy_opts,
+        &ext_rev);
+    SPIEL_CHECK_FLOAT_NEAR(target_rev, 30000.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(ext_rev, target_rev, 1e-6);
+    SPIEL_CHECK_EQ(ref_rev, 320);
+  }
+
+  // 2. Lifted caps (82,000 ms, 640 ref rollouts) break old 49.2 s / 30 s / 320 ceilings.
+  {
+    dune_search_session_internal::V1TimeBudgetOptions lifted_opts;
+    lifted_opts.max_agent_decision_ms = 82000.0;
+    lifted_opts.max_other_decision_ms = 82000.0;
+    lifted_opts.stage1_max_ref_rollouts = 640;
+
+    DuneSearchResult r_agent;
+    double target_agent = 0.0;
+    int ref_agent = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *agent_0, *dune_0, 0, agent_0_legal, agent_0_prior,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_zero, r_agent, target_agent, ref_agent,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, lifted_opts);
+    SPIEL_CHECK_GT(target_agent, 70000.0);
+    SPIEL_CHECK_GT(ref_agent, 320);
+
+    DuneSearchResult r_rev;
+    double target_rev = 0.0;
+    int ref_rev = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *rev_1buy, *dune_rev_1, 0, rev_1_legal, rev_1_prior,
+        /*is_agent_turn_phase=*/false, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_buy, r_rev, target_rev, ref_rev,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, lifted_opts);
+    SPIEL_CHECK_GT(target_rev, 70000.0);
+    SPIEL_CHECK_GT(ref_rev, 320);
+  }
+
+  // 3. Confidence/stakes-weighted remaining-prompt allocation + 5. Close-root extension.
+  {
+    auto agent_1 =
+        build_agent_space_state(kCardReconnaissance, /*garrison_troops=*/2);
+    auto* dune_1 = static_cast<DuneImperiumState*>(agent_1.get());
+    Action a_one = kInvalidAction;
+    const Action sub_a0 = kActionCombatCommit0;
+    const Action sub_a1 = kActionCombatCommit0 + 1;
+    for (Action a : agent_1->LegalActions()) {
+      if (!IsBoardSpaceAction(a)) continue;
+      const auto br = dune_search_session_internal::CountBranchSearchedWeighted(
+          *agent_1, 0, &uniform_eval, dune_1->GetPlayerCardsInHand(0), 0, a,
+          kInvalidAction, kInvalidAction, 3, 0.0, true);
+      if (br.raw_rem_count == 1) {
+        auto sim = agent_1->Clone();
+        sim->ApplyAction(a);
+        while (!sim->IsTerminal() && sim->IsChanceNode()) {
+          sim->ApplyAction(sim->ChanceOutcomes().front().first);
+        }
+        const auto sub_legals = sim->LegalActions();
+        if (sim->CurrentPlayer() == 0 &&
+            std::find(sub_legals.begin(), sub_legals.end(), sub_a0) !=
+                sub_legals.end() &&
+            std::find(sub_legals.begin(), sub_legals.end(), sub_a1) !=
+                sub_legals.end()) {
+          a_one = a;
+          break;
+        }
+      }
+    }
+    SPIEL_CHECK_NE(a_one, kInvalidAction);
+
+    TablePriorEvaluator eval_high_conf = [&]() {
+      std::unordered_map<Action, double> w{
+          {a_one, 0.90}, {sub_a0, 0.98}, {sub_a1, 0.005}};
+      int zc = 0;
+      for (Action a : agent_1->LegalActions()) {
+        if (a == a_one || !IsBoardSpaceAction(a)) continue;
+        const auto br0 = dune_search_session_internal::CountBranchSearchedWeighted(
+            *agent_1, 0, &uniform_eval, dune_1->GetPlayerCardsInHand(0), 0, a,
+            kInvalidAction, kInvalidAction, 1, 0.0, true);
+        if (br0.raw_rem_count == 0) {
+          w[a] = 0.02;
+          if (++zc >= 4) break;
+        }
+      }
+      return TablePriorEvaluator(std::move(w));
+    }();
+    TablePriorEvaluator eval_uncertain(
+        {{a_one, 0.90}, {sub_a0, 0.50}, {sub_a1, 0.50}});
+    for (Action b : agent_1->LegalActions()) {
+      if (b != a_one && IsBoardSpaceAction(b) && b >= 600 && b < 622 &&
+          agent_1->LegalActions().size() > 1) {
+        const auto br_b = dune_search_session_internal::CountBranchSearchedWeighted(
+            *agent_1, 0, &eval_high_conf, dune_1->GetPlayerCardsInHand(0), 0, b,
+            kInvalidAction, kInvalidAction, 2, 0.95, true,
+            /*stakes_weighted=*/true);
+        if (br_b.weighted_rem > 0.25) {
+          dune_1->SetAgentSpaceOwnerForTesting(b - 600, 1);
+        }
+      }
+    }
+    const auto a1_legal = agent_1->LegalActions();
+    const auto a1_prior_hc = eval_high_conf.Prior(*agent_1);
+    const auto a1_prior_unc = eval_uncertain.Prior(*agent_1);
+
+    dune_search_session_internal::V1TimeBudgetOptions unweighted_opts;
+    unweighted_opts.max_agent_decision_ms = 82000.0;
+    unweighted_opts.max_other_decision_ms = 82000.0;
+    unweighted_opts.use_weighted_rem_budget = false;
+    unweighted_opts.close_root_time_ext_factor = 1.4;
+
+    DuneSearchResult r_unw;
+    double target_unw = 0.0;
+    double ext_unw = 0.0;
+    int ref_unw = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *agent_1, *dune_1, 0, a1_legal, a1_prior_hc,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_high_conf, r_unw, target_unw, ref_unw,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, unweighted_opts,
+        &ext_unw);
+    SPIEL_CHECK_LE(target_unw, 0.54 * 82000.0 + 1.0);
+    const double usable_ms = 0.980 * 82000.0;
+    const double expected_floor = std::max(3500.0 * 1.0, 0.22 * usable_ms);
+    SPIEL_CHECK_GT(ext_unw, target_unw);
+    SPIEL_CHECK_GE(usable_ms - ext_unw, expected_floor - 1e-6);
+
+    dune_search_session_internal::V1TimeBudgetOptions weighted_opts =
+        unweighted_opts;
+    weighted_opts.use_weighted_rem_budget = true;
+
+    DuneSearchResult r_whc;
+    double target_whc = 0.0;
+    int ref_whc = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *agent_1, *dune_1, 0, a1_legal, a1_prior_hc,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_high_conf, r_whc, target_whc, ref_whc,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, weighted_opts);
+    SPIEL_CHECK_GT(target_whc, 0.80 * 82000.0);
+
+    DuneSearchResult r_wunc;
+    double target_wunc = 0.0;
+    int ref_wunc = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *agent_1, *dune_1, 0, a1_legal, a1_prior_unc,
+        /*is_agent_turn_phase=*/true, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_uncertain, r_wunc, target_wunc, ref_wunc,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, weighted_opts);
+    SPIEL_CHECK_LT(target_wunc, 0.65 * 82000.0);
+  }
+
+  // 4. Reveal-turn lookahead keeps > 70 s for 1 buy and splits cleanly for 2 buys.
+  {
+    dune_search_session_internal::V1TimeBudgetOptions rev_opts;
+    rev_opts.max_other_decision_ms = 82000.0;
+    rev_opts.enable_reveal_turn_lookahead = true;
+
+    DuneSearchResult r_rev1;
+    double target_rev1 = 0.0;
+    int ref_rev1 = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *rev_1buy, *dune_rev_1, 0, rev_1_legal, rev_1_prior,
+        /*is_agent_turn_phase=*/false, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_buy, r_rev1, target_rev1, ref_rev1,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, rev_opts);
+    SPIEL_CHECK_GT(target_rev1, 70000.0);
+
+    DuneSearchResult r_rev2;
+    double target_rev2 = 0.0;
+    int ref_rev2 = 0;
+    dune_search_session_internal::PlanV1SearchBudget(
+        *rev_2buy, *dune_rev_2, 0, rev_2_legal, rev_2_prior,
+        /*is_agent_turn_phase=*/false, /*full_search=*/true,
+        /*superhuman_mode=*/true, /*is_cuda=*/true, /*reserve_ms=*/8000.0,
+        /*reference_rollouts_per_action=*/64,
+        /*available_after_reserve_ms=*/82000.0, /*remaining_time_ms=*/90000.0,
+        /*round_ms_est=*/6.0, &eval_buy, r_rev2, target_rev2, ref_rev2,
+        /*rollout_num_blocks=*/12, /*rollout_is_ftt=*/true, rev_opts);
+    SPIEL_CHECK_LT(target_rev2, 0.65 * 82000.0);
+  }
+
+  // 5. ShouldExtendCloseRootStage2 unit behavior.
+  {
+    SPIEL_CHECK_TRUE(ShouldExtendCloseRootStage2(0.08, 0.05, 0.12));
+    SPIEL_CHECK_TRUE(ShouldExtendCloseRootStage2(-0.02, 0.05, 0.12));
+    SPIEL_CHECK_FALSE(ShouldExtendCloseRootStage2(-0.15, 0.05, 0.12));
+  }
+
+  // 6. DuneAdaptiveRolloutSession ApplySessionConfig / GetSessionConfig round-trip & clamping.
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_time_budget_session_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const auto checkpoint = (temp_dir / "tiny.pt").string();
+    auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+        kLegacyInformationStateSize, /*hidden_dim=*/16,
+        kNumDistinctPlayerActions, /*num_blocks=*/1);
+    {
+      torch::NoGradGuard no_grad;
+      for (auto& parameter : model->parameters()) parameter.zero_();
+    }
+    torch::save(model, checkpoint);
+    {
+      const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+      std::ofstream metadata(temp_dir / "tiny.json");
+      metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+               << ",\"hidden_dim\":16,\"num_blocks\":1,"
+               << "\"market_appendix_mode\":\"none\","
+               << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+               << "\"enable_semantic_scorer\":false}\n";
+    }
+    DuneAdaptiveRolloutSession session(
+        checkpoint, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261208ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+
+    DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+    cfg.max_agent_decision_ms = 75000.0;
+    cfg.max_other_decision_ms = 68000.0;
+    cfg.max_leader_decision_ms = 40000.0;
+    cfg.stage1_max_ref_rollouts = 640;
+    cfg.stage1_top_k = 7;
+    cfg.stage1_budget_frac = 0.40;
+    cfg.use_weighted_rem_budget = true;
+    cfg.enable_reveal_turn_lookahead = true;
+    cfg.close_root_time_ext_factor = 1.35;
+    cfg.close_root_s1_gap = 0.10;
+    cfg.enable_learned_opponent_belief = true;
+    cfg.learned_belief_min_round = 6;
+    cfg.learned_belief_on_purchases = true;
+    session.ApplySessionConfig(cfg);
+
+    const DuneSearchSessionConfig rt = session.GetSessionConfig();
+    SPIEL_CHECK_FLOAT_NEAR(rt.max_agent_decision_ms, 75000.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(rt.max_other_decision_ms, 68000.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(rt.max_leader_decision_ms, 40000.0, 1e-6);
+    SPIEL_CHECK_EQ(rt.stage1_max_ref_rollouts, 640);
+    SPIEL_CHECK_EQ(rt.stage1_top_k, 7);
+    SPIEL_CHECK_FLOAT_NEAR(rt.stage1_budget_frac, 0.40, 1e-9);
+    SPIEL_CHECK_TRUE(rt.use_weighted_rem_budget);
+    SPIEL_CHECK_TRUE(rt.enable_reveal_turn_lookahead);
+    SPIEL_CHECK_FLOAT_NEAR(rt.close_root_time_ext_factor, 1.35, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(rt.close_root_s1_gap, 0.10, 1e-9);
+    SPIEL_CHECK_TRUE(rt.enable_learned_opponent_belief);
+    SPIEL_CHECK_EQ(rt.learned_belief_min_round, 6);
+    SPIEL_CHECK_TRUE(rt.learned_belief_on_purchases);
+
+    session.set_max_agent_decision_ms(10.0);
+    session.set_max_other_decision_ms(50.0);
+    session.set_max_leader_decision_ms(20.0);
+    session.set_stage1_max_ref_rollouts(1);
+    session.set_stage1_top_k(1);
+    session.set_stage1_budget_frac(0.99);
+    session.set_close_root_time_ext_factor(5.0);
+    session.set_close_root_s1_gap(-0.5);
+    session.set_learned_belief_min_round(0);
+    session.set_learned_belief_on_purchases(false);
+    SPIEL_CHECK_FLOAT_NEAR(session.max_agent_decision_ms(), 1000.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(session.max_other_decision_ms(), 1000.0, 1e-6);
+    SPIEL_CHECK_FLOAT_NEAR(session.max_leader_decision_ms(), 1000.0, 1e-6);
+    SPIEL_CHECK_EQ(session.stage1_max_ref_rollouts(), 16);
+    SPIEL_CHECK_EQ(session.stage1_top_k(), 2);
+    SPIEL_CHECK_FLOAT_NEAR(session.stage1_budget_frac(), 0.75, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.close_root_time_ext_factor(), 2.0, 1e-9);
+    SPIEL_CHECK_FLOAT_NEAR(session.close_root_s1_gap(), 0.0, 1e-9);
+    SPIEL_CHECK_EQ(session.learned_belief_min_round(), 1);
+    SPIEL_CHECK_FALSE(session.learned_belief_on_purchases());
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
 }  // namespace
 }  // namespace dune_imperium
 }  // namespace open_spiel
@@ -5463,5 +5925,7 @@ int main(int argc, char** argv) {
   LearnedOpponentBeliefSirDeterminizationTest(game);
   std::cout << "[RUNNING] NarrowEndgameSafeSubgameResolverTest" << std::endl;
   NarrowEndgameSafeSubgameResolverTest(game);
+  std::cout << "[RUNNING] TimeBudget75sAndStockfishAllocationTest" << std::endl;
+  TimeBudget75sAndStockfishAllocationTest(game);
   std::cout << "[ALL TESTS PASSED]" << std::endl;
 }

@@ -264,19 +264,46 @@ void PlanV2SearchBudget(
   ref_rollouts = std::max(4, total_rollout_budget / 3);
 }
 
+bool ShouldUseLearnedOpponentBelief(
+    const State& state,
+    bool enable_learned_belief,
+    int min_round,
+    bool on_purchases) {
+  if (!enable_learned_belief) {
+    return false;
+  }
+  const auto* dune_state =
+      dynamic_cast<const dune_imperium::DuneImperiumState*>(&state);
+  if (dune_state == nullptr || dune_state->IsTerminal()) {
+    return false;
+  }
+  if (dune_state->GetCurrentRound() >= std::max(1, min_round)) {
+    return true;
+  }
+  return on_purchases && dune_imperium::IsPurchaseDecisionState(state);
+}
+
 }  // namespace
 
 void PopulateLearnedOpponentBeliefParams(
     const State& state,
     Player p,
     bool enable_learned_belief,
+    int learned_belief_min_round,
+    bool learned_belief_on_purchases,
     bool is_ftt,
     const std::shared_ptr<dune_ftt::DuneFttActorImpl>& ftt_actor,
     const std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>>&
         ftt_coordinators,
     const torch::Device& device,
     dune_search_session_internal::AdaptiveRolloutDispatchParams* params) {
-  if (params == nullptr || !enable_learned_belief || !is_ftt || !ftt_actor ||
+  const bool active = ShouldUseLearnedOpponentBelief(
+      state, enable_learned_belief, learned_belief_min_round,
+      learned_belief_on_purchases);
+  if (params != nullptr) {
+    params->enable_learned_opponent_belief = active;
+  }
+  if (params == nullptr || !active || !is_ftt || !ftt_actor ||
       !ftt_actor->HasOpponentBeliefHead()) {
     return;
   }
@@ -302,7 +329,8 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
     int ref_rollouts,
     double round_ms_est,
     uint64_t decision_seed,
-    Action forced_include_action) const {
+    Action forced_include_action,
+    double extended_target_ms) const {
   const int worker_s2_cap = 128 * std::max(1, num_evaluators_);
   dune_search_session_internal::AdaptiveRolloutDispatchParams params;
   params.player = p;
@@ -349,6 +377,10 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.stage1_futility_stop_margin = stage1_futility_stop_margin_;
   params.stage1_futility_min_worlds = stage1_futility_min_worlds_;
   params.gumbel_q_scale = gumbel_q_scale_;
+  params.extended_target_ms = extended_target_ms;
+  params.stage1_top_k = stage1_top_k_;
+  params.stage1_budget_frac = stage1_budget_frac_;
+  params.close_root_s1_gap = close_root_s1_gap_;
   params.search_v2_tuning = search_v2_tuning_;
   params.search_v2_tuning.s2_inflight_cap =
       std::min(params.search_v2_tuning.s2_inflight_cap, worker_s2_cap);
@@ -402,7 +434,8 @@ PonderStepResult DuneAdaptiveRolloutSession::PonderStep(
       reference_rollouts_per_action_, /*round_ms_est=*/24.0,
       pstate->decision_seed, kInvalidAction);
   PopulateLearnedOpponentBeliefParams(
-      state, p, enable_learned_opponent_belief_, is_ftt_, impl_->ftt_actor,
+      state, p, enable_learned_opponent_belief_, learned_belief_min_round_,
+      learned_belief_on_purchases_, is_ftt_, impl_->ftt_actor,
       impl_->ftt_coordinators, impl_->device, &params);
   const auto cfgs =
       dune_search_session_internal::BuildV1RolloutConfigs(state, params);
@@ -613,20 +646,22 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
             : ((search_v2_ || full_search_)
                    ? (0.965 * available_after_reserve_ms)
                    : available_after_reserve_ms);
-        target_ms = std::min(25000.0, usable_leader_ms);
+        target_ms = std::min(max_leader_decision_ms_, usable_leader_ms);
         int num_cands = std::max(1, static_cast<int>(legal.size()));
         double leader_ms_est = (search_v2_ || full_search_)
             ? std::max(2.0, ms_per_rollout_by_round_[0])
             : std::max(2.0, ms_per_rollout_ema_);
         double plan_ms = (search_v2_ || full_search_) ? (0.975 * target_ms) : target_ms;
         int total_leader_rollout_budget = static_cast<int>(plan_ms / leader_ms_est);
+        const int max_leader_ro = std::max(
+            48, static_cast<int>(std::round(48.0 * max_leader_decision_ms_ / 25000.0)));
         if (superhuman_mode_) {
           if (remaining_time_ms <= 1600.0) {
             effective_leader_rollouts = (remaining_time_ms > 120.0) ? 2 : 0;
           } else {
             effective_leader_rollouts = std::clamp(
                 static_cast<int>((0.45 * plan_ms) / (leader_ms_est * num_cands)),
-                2, 48);
+                2, max_leader_ro);
           }
         } else {
           effective_leader_rollouts = (search_v2_ || full_search_)
@@ -712,6 +747,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
       } else {
         int ref_rollouts = reference_rollouts_per_action_;
         double target_ms = -1.0;
+        double extended_target_ms = -1.0;
         const bool is_agent_turn_phase =
             (dune_state.phase() == dune_imperium::GamePhase::kAgentTurns &&
              !dune_state.IsPlayerInRevealTurn(p));
@@ -732,6 +768,14 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               stage1_high_conf_prior_skip_, search_v2_tuning_, impl_->evaluators,
               joint_cands, result, target_ms, ref_rollouts);
         } else if (!search_v2_ && remaining_time_ms >= 0.0) {
+          dune_search_session_internal::V1TimeBudgetOptions budget_opts;
+          budget_opts.max_agent_decision_ms = max_agent_decision_ms_;
+          budget_opts.max_other_decision_ms = max_other_decision_ms_;
+          budget_opts.stage1_max_ref_rollouts = stage1_max_ref_rollouts_;
+          budget_opts.use_weighted_rem_budget = use_weighted_rem_budget_;
+          budget_opts.enable_reveal_turn_lookahead = enable_reveal_turn_lookahead_;
+          budget_opts.stage1_high_conf_prior_skip = stage1_high_conf_prior_skip_;
+          budget_opts.close_root_time_ext_factor = close_root_time_ext_factor_;
           dune_search_session_internal::PlanV1SearchBudget(
               state, dune_state, p, legal, raw_prior, is_agent_turn_phase,
               full_search_, superhuman_mode_,
@@ -739,7 +783,7 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               reference_rollouts_per_action_, available_after_reserve_ms,
               remaining_time_ms, round_ms_est, impl_->evaluators.front().get(),
               result, target_ms, ref_rollouts, rollout_num_blocks_,
-              rollout_is_ftt_);
+              rollout_is_ftt_, budget_opts, &extended_target_ms);
         }
 
         if (!search_v2_ && !superhuman_mode_ && remaining_time_ms >= 0.0 && ref_rollouts < 4) {
@@ -754,9 +798,10 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               dune_seed::DeriveSeed(seed_, static_cast<uint64_t>(p), search_seed_counter_++);
           auto params = BuildAdaptiveV1DispatchParams(
               p, remaining_time_ms, target_ms, ref_rollouts, round_ms_est,
-              decision_seed, forced_include_action);
+              decision_seed, forced_include_action, extended_target_ms);
           PopulateLearnedOpponentBeliefParams(
-              state, p, enable_learned_opponent_belief_, is_ftt_,
+              state, p, enable_learned_opponent_belief_,
+              learned_belief_min_round_, learned_belief_on_purchases_, is_ftt_,
               impl_->ftt_actor, impl_->ftt_coordinators, impl_->device,
               &params);
 
@@ -870,7 +915,10 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
         subgame_belief_cfg.mean_age = ev.mean_age;
         subgame_belief_cfg.close_passes = ev.close_passes;
       }
-      if (enable_learned_opponent_belief_ && is_ftt_ && impl_->ftt_actor &&
+      if (ShouldUseLearnedOpponentBelief(
+              state, enable_learned_opponent_belief_, learned_belief_min_round_,
+              learned_belief_on_purchases_) &&
+          is_ftt_ && impl_->ftt_actor &&
           impl_->ftt_actor->HasOpponentBeliefHead()) {
         subgame_belief_cfg.use_learned_belief = true;
         subgame_belief_cfg.learned_sir_candidates =

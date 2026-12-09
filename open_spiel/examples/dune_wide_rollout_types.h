@@ -36,6 +36,9 @@ struct SHStage2Config {
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
   double gumbel_q_scale = 0.0;
+  double stage1_budget_frac = 0.46;
+  double extended_max_time_ms = -1.0;
+  double close_root_s1_gap = 0.12;
 };
 
 struct ResumableSHPonderState {

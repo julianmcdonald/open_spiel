@@ -520,6 +520,18 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
       .def("set_learned_belief_temperature",
            &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_temperature,
            py::arg("val"))
+      .def_property("learned_belief_min_round",
+                    &open_spiel::DuneAdaptiveRolloutSession::learned_belief_min_round,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_min_round)
+      .def("set_learned_belief_min_round",
+           &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_min_round,
+           py::arg("val"))
+      .def_property("learned_belief_on_purchases",
+                    &open_spiel::DuneAdaptiveRolloutSession::learned_belief_on_purchases,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_on_purchases)
+      .def("set_learned_belief_on_purchases",
+           &open_spiel::DuneAdaptiveRolloutSession::set_learned_belief_on_purchases,
+           py::arg("val"))
       .def_property("enable_endgame_subgame_resolve",
                     &open_spiel::DuneAdaptiveRolloutSession::enable_endgame_subgame_resolve,
                     &open_spiel::DuneAdaptiveRolloutSession::set_enable_endgame_subgame_resolve)
@@ -561,6 +573,66 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
                     &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_margin)
       .def("set_endgame_subgame_min_margin",
            &open_spiel::DuneAdaptiveRolloutSession::set_endgame_subgame_min_margin,
+           py::arg("val"))
+      .def_property("max_agent_decision_ms",
+                    &open_spiel::DuneAdaptiveRolloutSession::max_agent_decision_ms,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_max_agent_decision_ms)
+      .def("set_max_agent_decision_ms",
+           &open_spiel::DuneAdaptiveRolloutSession::set_max_agent_decision_ms,
+           py::arg("val"))
+      .def_property("max_other_decision_ms",
+                    &open_spiel::DuneAdaptiveRolloutSession::max_other_decision_ms,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_max_other_decision_ms)
+      .def("set_max_other_decision_ms",
+           &open_spiel::DuneAdaptiveRolloutSession::set_max_other_decision_ms,
+           py::arg("val"))
+      .def_property("max_leader_decision_ms",
+                    &open_spiel::DuneAdaptiveRolloutSession::max_leader_decision_ms,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_max_leader_decision_ms)
+      .def("set_max_leader_decision_ms",
+           &open_spiel::DuneAdaptiveRolloutSession::set_max_leader_decision_ms,
+           py::arg("val"))
+      .def_property("stage1_max_ref_rollouts",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage1_max_ref_rollouts,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage1_max_ref_rollouts)
+      .def("set_stage1_max_ref_rollouts",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage1_max_ref_rollouts,
+           py::arg("val"))
+      .def_property("stage1_top_k",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage1_top_k,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage1_top_k)
+      .def("set_stage1_top_k",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage1_top_k,
+           py::arg("val"))
+      .def_property("stage1_budget_frac",
+                    &open_spiel::DuneAdaptiveRolloutSession::stage1_budget_frac,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_stage1_budget_frac)
+      .def("set_stage1_budget_frac",
+           &open_spiel::DuneAdaptiveRolloutSession::set_stage1_budget_frac,
+           py::arg("val"))
+      .def_property("use_weighted_rem_budget",
+                    &open_spiel::DuneAdaptiveRolloutSession::use_weighted_rem_budget,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_use_weighted_rem_budget)
+      .def("set_use_weighted_rem_budget",
+           &open_spiel::DuneAdaptiveRolloutSession::set_use_weighted_rem_budget,
+           py::arg("val"))
+      .def_property("enable_reveal_turn_lookahead",
+                    &open_spiel::DuneAdaptiveRolloutSession::enable_reveal_turn_lookahead,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_enable_reveal_turn_lookahead)
+      .def("set_enable_reveal_turn_lookahead",
+           &open_spiel::DuneAdaptiveRolloutSession::set_enable_reveal_turn_lookahead,
+           py::arg("val"))
+      .def_property("close_root_time_ext_factor",
+                    &open_spiel::DuneAdaptiveRolloutSession::close_root_time_ext_factor,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_close_root_time_ext_factor)
+      .def("set_close_root_time_ext_factor",
+           &open_spiel::DuneAdaptiveRolloutSession::set_close_root_time_ext_factor,
+           py::arg("val"))
+      .def_property("close_root_s1_gap",
+                    &open_spiel::DuneAdaptiveRolloutSession::close_root_s1_gap,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_close_root_s1_gap)
+      .def("set_close_root_s1_gap",
+           &open_spiel::DuneAdaptiveRolloutSession::set_close_root_s1_gap,
            py::arg("val"))
       .def("get_search_v2_tuning", [](const open_spiel::DuneAdaptiveRolloutSession& self) {
         py::dict d;

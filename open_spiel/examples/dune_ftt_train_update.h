@@ -67,7 +67,7 @@ struct FttUpdateConfig {
   double grad_clip_norm = 0.5;
   int64_t schedule_t = 1000;
   bool enable_ema_tracking = true;
-  double ema_decay = 0.999;
+  double ema_decay = 0.9930924954370359;  // 100-update half-life: pow(0.5, 1/100).
   bool train_amp = true;
   bool trim_padded_chunks = true;
   bool ftt_fp8_ema = false;

@@ -5885,6 +5885,90 @@ void TestNewBlockLrAndPreUpdateDiagnostics() {
   }
 }
 
+void TestFttEmaDecayCapsAtHalfLife100() {
+  const double expected_decay = std::pow(0.5, 1.0 / 100.0);
+  FttUpdateConfig default_ucfg;
+  FTT_CHECK(std::abs(default_ucfg.ema_decay - expected_decay) < 1e-12);
+
+  torch::manual_seed(9803);
+  FttConfig cfg = MakeTinyCpuConfig(/*temporal_window=*/4);
+  cfg.use_privileged_critic = false;
+  cfg.enable_q_head = false;
+  auto actor = std::make_shared<DuneFttActorImpl>(cfg);
+  actor->to(torch::kCPU);
+  auto ema_actor = std::make_shared<DuneFttActorImpl>(cfg);
+  ema_actor->to(torch::kCPU);
+  ema_actor->CopyParametersFrom(*actor);
+
+  std::shared_ptr<const Game> game = LoadGame("dune_imperium");
+  actor->eval();
+  auto sim_eval = std::make_shared<DuneFttBatchedEvaluator>(
+      actor, actor->cfg_, torch::kCPU, /*max_slots=*/4, /*max_batch_size=*/4,
+      /*timeout_ms=*/1, /*rollout_amp=*/false, /*allow_tf32=*/false,
+      /*enable_cuda_graphs=*/false);
+  FttRolloutConfig rcfg;
+  rcfg.mode = "ppo";
+  rcfg.rollout_games = 1;
+  rcfg.threads = 1;
+  rcfg.master_seed = 9803;
+  rcfg.deterministic_eval = true;
+  rcfg.extract_privileged_overlay = false;
+  const FttRolloutSummary rollout =
+      CollectFttRollouts(*game, rcfg, sim_eval, {}, {});
+  sim_eval->Shutdown();
+
+  FttOptimConfig opt_cfg;
+  opt_cfg.use_muon = false;
+  opt_cfg.adam_lr = 0.0;
+  opt_cfg.adam_wd = 0.0;
+  DuneMuonAdamW opt(actor, opt_cfg);
+
+  const torch::Tensor actor_w_ref =
+      actor->action_head->out_proj->weight.detach().to(torch::kFloat32).clone();
+  FTT_CHECK(actor_w_ref.norm().item<double>() > 1e-3);
+
+  auto measure_move_fraction = [&](int64_t global_update) -> double {
+    {
+      torch::NoGradGuard no_grad;
+      ema_actor->CopyParametersFrom(*actor);
+      ema_actor->action_head->out_proj->weight.zero_();
+      ema_actor->InvalidateInferenceCache();
+    }
+    FttUpdateConfig ucfg = default_ucfg;
+    ucfg.mode = "ppo";
+    ucfg.use_privileged_critic = false;
+    ucfg.seq_chunk_len = 8;
+    ucfg.microbatch_seqs = 2;
+    ucfg.grad_accum_steps = 1;
+    ucfg.epochs = 1;
+    ucfg.train_amp = false;
+    ucfg.target_kl = 0.0;
+    ucfg.ema_magnet_kl_coef = 0.0;
+    ucfg.enable_ema_tracking = true;
+    ucfg.global_update = global_update;
+    (void)RunFttUpdate(rollout.trajectories, ucfg, actor, ema_actor,
+                       /*critic=*/nullptr, opt, torch::kCPU);
+    FTT_CHECK(torch::equal(
+        actor->action_head->out_proj->weight.detach().to(torch::kFloat32),
+        actor_w_ref));
+    const torch::Tensor ema_after =
+        ema_actor->action_head->out_proj->weight.detach().to(torch::kFloat32);
+    return ema_after.norm().item<double>() / actor_w_ref.norm().item<double>();
+  };
+
+  // Late step (U3350): must cap at 1 - pow(0.5, 1/100) (~0.006908), not ~0.002679.
+  const double frac_late = measure_move_fraction(3350);
+  const double expected_late = 1.0 - expected_decay;
+  FTT_CHECK_MSG(std::abs(frac_late - expected_late) < 1e-5,
+                "frac_late=" + std::to_string(frac_late) +
+                    " expected=" + std::to_string(expected_late));
+
+  // Early warmup step (U5): (1 + 5)/(10 + 5) = 0.4 < expected_decay -> 1 - 0.4 = 0.6.
+  const double frac_early = measure_move_fraction(5);
+  FTT_CHECK_MSG(std::abs(frac_early - 0.6) < 1e-4,
+                "frac_early=" + std::to_string(frac_early));
+}
+
 template <typename Fn>
 bool RunTest(const char* name, Fn fn) {
   try {
@@ -6017,6 +6101,11 @@ int main() {
   if (!open_spiel::dune_ftt::RunTest(
           "TestNewBlockLrAndPreUpdateDiagnostics",
           open_spiel::dune_ftt::TestNewBlockLrAndPreUpdateDiagnostics)) {
+    ++failures;
+  }
+  if (!open_spiel::dune_ftt::RunTest(
+          "TestFttEmaDecayCapsAtHalfLife100",
+          open_spiel::dune_ftt::TestFttEmaDecayCapsAtHalfLife100)) {
     ++failures;
   }
 

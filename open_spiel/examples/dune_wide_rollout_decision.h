@@ -981,8 +981,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
   const bool has_deadline = (max_time_ms > 0.0);
   const bool use_bounded_stage = has_deadline || use_bounded_pool_when_unclocked;
   const auto start_time = std::chrono::steady_clock::now();
+  const double s1_frac_cfg = std::clamp(sh_s2_cfg.stage1_budget_frac, 0.20, 0.75);
   const double s1_deadline_frac = full_clock_stage2
-      ? ((has_deadline && max_time_ms <= 2500.0) ? 0.62 : 0.46)
+      ? ((has_deadline && max_time_ms <= 2500.0) ? std::max(0.62, s1_frac_cfg) : s1_frac_cfg)
       : 0.50;
   const double final_deadline_frac = 1.00;
   const auto stage1_deadline = has_deadline
@@ -1205,6 +1206,26 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
                                          : sh_s2_cfg.min_override_margin);
 
   // --- STAGE 2: Deep Finale ---
+  double effective_max_time_ms = max_time_ms;
+  auto effective_final_deadline = final_deadline;
+  if (full_clock_stage2 && has_deadline &&
+      sh_s2_cfg.extended_max_time_ms > max_time_ms + 1.0 &&
+      r_stage1_done >= 2 && best_c_idx > 0 && best_c_idx < K) {
+    const double best_adv_1 =
+        s1_means.mean_d_1[best_c_idx] - prior_penalty[best_c_idx];
+    const double eff_margin_s1 = ComputeEffectiveOverrideMargin(
+        effective_min_override_margin, raw_mean_1, win_speed_tiebreak_eps,
+        ceiling_aware_margin);
+    if (ShouldExtendCloseRootStage2(
+            best_adv_1, eff_margin_s1, sh_s2_cfg.close_root_s1_gap)) {
+      effective_max_time_ms = sh_s2_cfg.extended_max_time_ms;
+      effective_final_deadline =
+          start_time +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double, std::milli>(
+                  final_deadline_frac * effective_max_time_ms));
+    }
+  }
   const int stage2_budget = std::max(2, total_budget - static_cast<int>(K) * r_stage1);
   int r_stage2 = std::max(2, stage2_budget / 2);
   if (full_clock_stage2 && has_deadline &&
@@ -1212,7 +1233,8 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
     const double s1_ms_per_sim = (s1_ms_per_sim_override > 0.0)
         ? s1_ms_per_sim_override
         : (stage1_elapsed_ms / std::max(1.0, static_cast<double>(K * r_stage1_done)));
-    const double rem_stage2_ms = std::max(0.0, 0.968 * max_time_ms - stage1_elapsed_ms);
+    const double rem_stage2_ms =
+        std::max(0.0, 0.968 * effective_max_time_ms - stage1_elapsed_ms);
     const double est_s2_sims = rem_stage2_ms / std::max(0.1, s1_ms_per_sim);
     r_stage2 = std::max(2, static_cast<int>(est_s2_sims / 2.0));
   }
@@ -1378,8 +1400,9 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         state, dune, search_player, evaluators, ordered_candidates,
         best_c_idx, r_stage1, r_stage1_done, r_stage2, stage1_elapsed_ms,
         raw_mean_1, effective_min_override_margin, prior_penalty[best_c_idx],
-        decision_seed, crn_mode, has_deadline, full_clock_stage2, max_time_ms,
-        start_time, final_deadline, max_inflight_worlds, active_tree,
+        decision_seed, crn_mode, has_deadline, full_clock_stage2,
+        effective_max_time_ms, start_time, effective_final_deadline,
+        max_inflight_worlds, active_tree,
         per_candidate_rollouts, new_rollouts_executed, stage2_planned_worlds,
         second_actions, graft_actions, win_speed_tiebreak_eps,
         ceiling_aware_margin, eff_ply2_s2, belief_cfg,

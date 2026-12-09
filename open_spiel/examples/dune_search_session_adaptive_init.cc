@@ -1,6 +1,7 @@
 #include "dune_search_session_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace open_spiel {
@@ -58,10 +59,18 @@ dune_ftt::FttConfig InitFttEvaluatorPool(
   slot_pools.resize(num_evaluators);
   coordinators.resize(num_evaluators);
   evaluators.resize(num_evaluators);
+  const double ref_kv_units = 6.0 * 256.0 * 32.0;
+  const double model_kv_units =
+      std::max(1.0, static_cast<double>(ftt_cfg.num_layers) *
+                        static_cast<double>(ftt_cfg.d_model) *
+                        static_cast<double>(ftt_cfg.temporal_window));
+  const double kv_scale = std::max(1.0, model_kv_units / ref_kv_units);
+  const int base_groups =
+      (num_evaluators == 1)
+          ? 224
+          : std::max(32, 256 / std::max(1, num_evaluators));
   int num_groups = use_cuda_amp
-      ? ((num_evaluators == 1)
-             ? 224
-             : std::max(32, 256 / std::max(1, num_evaluators)))
+      ? std::max(16, static_cast<int>(std::lround(base_groups / kv_scale)))
       : 4;
   if (use_cuda_amp) {
     if (const char* env_groups = std::getenv("DUNE_FTT_ROLLOUT_GROUPS")) {
@@ -409,6 +418,16 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
   stage1_futility_stop_margin_ = cfg.stage1_futility_stop_margin;
   stage1_futility_min_worlds_ = std::max(2, cfg.stage1_futility_min_worlds);
   gumbel_q_scale_ = std::max(0.0, cfg.gumbel_q_scale);
+  max_agent_decision_ms_ = std::max(1000.0, cfg.max_agent_decision_ms);
+  max_other_decision_ms_ = std::max(1000.0, cfg.max_other_decision_ms);
+  max_leader_decision_ms_ = std::max(1000.0, cfg.max_leader_decision_ms);
+  stage1_max_ref_rollouts_ = std::max(16, cfg.stage1_max_ref_rollouts);
+  stage1_top_k_ = std::max(2, cfg.stage1_top_k);
+  stage1_budget_frac_ = std::clamp(cfg.stage1_budget_frac, 0.20, 0.75);
+  use_weighted_rem_budget_ = cfg.use_weighted_rem_budget;
+  enable_reveal_turn_lookahead_ = cfg.enable_reveal_turn_lookahead;
+  close_root_time_ext_factor_ = std::clamp(cfg.close_root_time_ext_factor, 1.0, 2.0);
+  close_root_s1_gap_ = std::max(0.0, cfg.close_root_s1_gap);
   if (cfg.superhuman_mode) {
     superhuman_mode_ = true;
     if (!was_superhuman_mode) {
@@ -448,6 +467,8 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
   enable_learned_opponent_belief_ = cfg.enable_learned_opponent_belief;
   learned_belief_sir_candidates_ = std::max(1, cfg.learned_belief_sir_candidates);
   learned_belief_temperature_ = std::max(0.05, cfg.learned_belief_temperature);
+  learned_belief_min_round_ = std::max(1, cfg.learned_belief_min_round);
+  learned_belief_on_purchases_ = cfg.learned_belief_on_purchases;
   enable_endgame_subgame_resolve_ = cfg.enable_endgame_subgame_resolve;
   endgame_subgame_min_round_ = std::max(1, cfg.endgame_subgame_min_round);
   endgame_subgame_min_vp_ = std::max(1, cfg.endgame_subgame_min_vp);
@@ -490,6 +511,8 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.enable_learned_opponent_belief = enable_learned_opponent_belief_;
   cfg.learned_belief_sir_candidates = learned_belief_sir_candidates_;
   cfg.learned_belief_temperature = learned_belief_temperature_;
+  cfg.learned_belief_min_round = learned_belief_min_round_;
+  cfg.learned_belief_on_purchases = learned_belief_on_purchases_;
   cfg.enable_endgame_subgame_resolve = enable_endgame_subgame_resolve_;
   cfg.endgame_subgame_min_round = endgame_subgame_min_round_;
   cfg.endgame_subgame_min_vp = endgame_subgame_min_vp_;
@@ -509,6 +532,16 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
   cfg.stage1_futility_stop_margin = stage1_futility_stop_margin_;
   cfg.stage1_futility_min_worlds = stage1_futility_min_worlds_;
   cfg.gumbel_q_scale = gumbel_q_scale_;
+  cfg.max_agent_decision_ms = max_agent_decision_ms_;
+  cfg.max_other_decision_ms = max_other_decision_ms_;
+  cfg.max_leader_decision_ms = max_leader_decision_ms_;
+  cfg.stage1_max_ref_rollouts = stage1_max_ref_rollouts_;
+  cfg.stage1_top_k = stage1_top_k_;
+  cfg.stage1_budget_frac = stage1_budget_frac_;
+  cfg.use_weighted_rem_budget = use_weighted_rem_budget_;
+  cfg.enable_reveal_turn_lookahead = enable_reveal_turn_lookahead_;
+  cfg.close_root_time_ext_factor = close_root_time_ext_factor_;
+  cfg.close_root_s1_gap = close_root_s1_gap_;
   cfg.rollout_checkpoint = rollout_checkpoint_path_;
   return cfg;
 }
@@ -619,7 +652,7 @@ void DuneAdaptiveRolloutSession::set_rollout_checkpoint(const std::string& path)
     dune_search_session_internal::InitCudaSuperhumanPriors(
         ms_per_rollout_by_round_, ms_per_rollout_ema_, rollout_num_blocks_,
         cuda_superhuman_priors_initialized_, enable_fp8_trunk_,
-        rollout_is_ftt_);
+        rollout_is_ftt_, num_evaluators_);
   }
 }
 

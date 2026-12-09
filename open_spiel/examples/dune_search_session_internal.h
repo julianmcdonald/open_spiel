@@ -120,7 +120,27 @@ BranchRemResult CountBranchSearchedWeighted(
     Action second_action,
     int max_count,
     double stage1_high_conf_prior_skip,
-    bool allow_non_hs_subsearch);
+    bool allow_non_hs_subsearch,
+    bool stakes_weighted = false);
+
+BranchRemResult CountRevealBranchSearchedWeighted(
+    const State& state,
+    Player p,
+    BatchedNNEvaluator* prior_eval,
+    Action first_action,
+    int max_count,
+    double stage1_high_conf_prior_skip,
+    bool stakes_weighted = false);
+
+struct V1TimeBudgetOptions {
+  double max_agent_decision_ms = 49200.0;
+  double max_other_decision_ms = 30000.0;
+  int stage1_max_ref_rollouts = 320;
+  bool use_weighted_rem_budget = false;
+  bool enable_reveal_turn_lookahead = false;
+  double stage1_high_conf_prior_skip = 0.95;
+  double close_root_time_ext_factor = 1.0;
+};
 
 int ComputeEffectiveRoundBucket(const State& state, Player p);
 
@@ -221,6 +241,10 @@ struct AdaptiveRolloutDispatchParams {
   double stage1_futility_stop_margin = -1e9;
   int stage1_futility_min_worlds = 12;
   double gumbel_q_scale = 0.0;
+  double extended_target_ms = -1.0;
+  int stage1_top_k = 5;
+  double stage1_budget_frac = 0.46;
+  double close_root_s1_gap = 0.12;
   dune_imperium::SearchV2TuningConfig search_v2_tuning{};
   const std::atomic<bool>* cancel_flag = nullptr;
 };
@@ -329,7 +353,9 @@ void PlanV1SearchBudget(
     double& target_ms,
     int& ref_rollouts,
     int rollout_num_blocks = 16,
-    bool rollout_is_ftt = false);
+    bool rollout_is_ftt = false,
+    const V1TimeBudgetOptions& opts = {},
+    double* out_extended_target_ms = nullptr);
 
 }  // namespace dune_search_session_internal
 
