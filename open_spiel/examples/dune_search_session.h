@@ -134,6 +134,13 @@ class DuneSearchSession {
   void SetEpisodeId(int episode_id) { episode_id_ = episode_id; }
   void SetUpdateId(int update_id) { update_id_ = update_id; }
   void ResetSession(const std::string& reason);
+  void SetExternalFttHistory(
+      Player observer,
+      const std::vector<const State*>& past_observer_states,
+      const State& anchor_state);
+  void ClearExternalFttHistory();
+  bool ftt_root_history_synced() const;
+  int ftt_root_history_steps() const;
   void HandleReRootMismatch(const std::string& reason);
   bool HasActiveSession() const { return has_active_session_; }
   std::shared_ptr<DunePUCTISMCTSBot> GetBot() const { return placement_bot_; }
@@ -316,6 +323,7 @@ struct DuneSearchSessionConfig {
 
   bool enable_macro_space_candidates = false;
   int macro_space_min_round = 1;
+  bool macro_space_collision_only = false;
   bool enable_endgame_ply2 = false;
   bool endgame_ply2_stage2_only = true;
   int endgame_ply2_worlds = 4;
@@ -420,6 +428,13 @@ class DuneAdaptiveRolloutSession {
   PolicyPriorDetails PriorWithDetails(const State& state) const;
   void DiscardPendingAction();
   void ResetSession(const std::string& reason);
+  void SetExternalFttHistory(
+      Player observer,
+      const std::vector<const State*>& past_observer_states,
+      const State& anchor_state);
+  void ClearExternalFttHistory();
+  bool ftt_root_history_synced() const;
+  int ftt_root_history_steps() const;
   bool HasActiveSession() const { return has_active_session_; }
   void set_seed(uint64_t seed) { seed_ = seed; search_seed_counter_ = 0; }
   int session_new_simulations_completed() const { return session_new_simulations_completed_; }
@@ -560,6 +575,8 @@ class DuneAdaptiveRolloutSession {
   void set_enable_macro_space_candidates(bool val) { enable_macro_space_candidates_ = val; }
   int macro_space_min_round() const { return macro_space_min_round_; }
   void set_macro_space_min_round(int val) { macro_space_min_round_ = val; }
+  bool macro_space_collision_only() const { return macro_space_collision_only_; }
+  void set_macro_space_collision_only(bool val) { macro_space_collision_only_ = val; }
 
   bool enable_endgame_ply2() const { return enable_endgame_ply2_; }
   void set_enable_endgame_ply2(bool val) { enable_endgame_ply2_ = val; }
@@ -684,6 +701,7 @@ class DuneAdaptiveRolloutSession {
 
   bool enable_macro_space_candidates_ = false;
   int macro_space_min_round_ = 1;
+  bool macro_space_collision_only_ = false;
   Action pending_macro_space_hint_ = kInvalidAction;
 
   bool enable_endgame_ply2_ = false;
@@ -718,6 +736,9 @@ class DuneAdaptiveRolloutSession {
   int cached_joint_followup_round_ = -1;
   Player cached_joint_followup_player_ = kInvalidPlayer;
   std::vector<CachedJointFollowupStep> cached_joint_followups_;
+  int cached_macro_followup_round_ = -1;
+  Player cached_macro_followup_player_ = kInvalidPlayer;
+  std::vector<CachedJointFollowupStep> cached_macro_followups_;
 
   bool has_active_session_ = false;
   bool has_pending_commit_ = false;

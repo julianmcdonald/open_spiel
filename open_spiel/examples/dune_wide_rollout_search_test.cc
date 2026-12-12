@@ -3104,6 +3104,578 @@ void MacroSpaceCandidateExpansionTest(const std::shared_ptr<const Game>& game) {
   SPIEL_CHECK_TRUE(has_space_child);
 }
 
+class ControlledMacroPriorEvaluator : public BatchedNNEvaluator {
+ public:
+  ControlledMacroPriorEvaluator(
+      std::unordered_map<Action, double> root_weights,
+      std::unordered_map<Action, std::unordered_map<Action, double>>
+          per_card_space_weights)
+      : BatchedNNEvaluator(nullptr, 10.0f),
+        root_weights_(std::move(root_weights)),
+        per_card_space_weights_(std::move(per_card_space_weights)) {}
+
+  ActionsAndProbs Prior(const State& state) override {
+    const auto legals = state.LegalActions();
+    if (legals.empty()) return {};
+
+    const bool is_space_step =
+        std::all_of(legals.begin(), legals.end(), IsBoardSpaceAction);
+    const std::unordered_map<Action, double>* weight_map = &root_weights_;
+    if (is_space_step) {
+      const auto& hist = state.History();
+      for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+        if (IsSelectAgentCardAction(*it)) {
+          auto card_it = per_card_space_weights_.find(*it);
+          if (card_it != per_card_space_weights_.end()) {
+            weight_map = &card_it->second;
+          }
+          break;
+        }
+      }
+    }
+
+    ActionsAndProbs prior;
+    prior.reserve(legals.size());
+    double sum = 0.0;
+    for (Action a : legals) {
+      double w = 1e-9;
+      auto wit = weight_map->find(a);
+      if (wit != weight_map->end()) {
+        w = std::max(0.0, wit->second);
+      }
+      prior.push_back({a, w});
+      sum += w;
+    }
+    if (sum > 0.0) {
+      for (auto& ap : prior) ap.second /= sum;
+    } else {
+      const double u = 1.0 / static_cast<double>(legals.size());
+      for (auto& ap : prior) ap.second = u;
+    }
+    return prior;
+  }
+
+ private:
+  std::unordered_map<Action, double> root_weights_;
+  std::unordered_map<Action, std::unordered_map<Action, double>>
+      per_card_space_weights_;
+};
+
+void MacroSpaceCollisionAndBackupDelayExpansionTest(
+    const std::shared_ptr<const Game>& game) {
+  auto make_r3_state = [&](int agents_available) {
+    auto s = game->NewInitialState();
+    auto* d = static_cast<DuneImperiumState*>(s.get());
+    for (int steps = 0; steps < 1000; ++steps) {
+      if (!s->IsChanceNode() && d->phase() == GamePhase::kAgentTurns &&
+          s->CurrentPlayer() == 0) {
+        break;
+      }
+      s->ApplyAction(s->IsChanceNode() ? s->ChanceOutcomes().front().first
+                                       : s->LegalActions().front());
+    }
+    d->SetRoundNumberForTesting(3);
+    d->SetCurrentPlayerForTesting(0);
+    d->SetPlayerAgentsRemainingForTesting(0, agents_available);
+    d->SetPlayerSolariForTesting(0, 8);
+    d->SetPlayerSpiceForTesting(0, 4);
+    d->SetPlayerWaterForTesting(0, 2);
+    d->SetPlayerHandForTesting(
+        0, {kCardSignetRing, kCardFoldspace, kCardDiplomacy});
+    return s;
+  };
+
+  const Action act_sr = kActionSelectAgentCard0 + kCardSignetRing;
+  const Action act_fs = kActionSelectAgentCard0 + kCardFoldspace;
+  const Action act_dip = kActionSelectAgentCard0 + kCardDiplomacy;
+
+  // Case A1: Standard collision (Signet Ring -> Swordmaster, Foldspace greedy
+  // is Swordmaster with alt PlaceAgent[Foldspace] = 0.39). With agents == 1,
+  // backup-delay Card 0 expansion is disabled so only Foldspace alt expands.
+  {
+    auto state = make_r3_state(/*agents_available=*/1);
+    auto* dune = static_cast<const DuneImperiumState*>(state.get());
+    std::unordered_map<Action, double> sr_w = {
+        {kActionAgentSpaceSwordmaster, 0.90},
+        {kActionAgentSpaceArrakeen, 0.04},
+        {kActionAgentSpaceHighCouncil, 0.03},
+        {kActionAgentSpaceMentat, 0.03},
+    };
+    std::unordered_map<Action, double> fs_w = {
+        {kActionAgentSpaceSwordmaster, 0.60},
+        {kActionAgentSpaceFoldspace, 0.39},
+        {kActionAgentSpaceArrakeen, 0.01},
+    };
+    std::unordered_map<Action, double> dip_w = {
+        {kActionAgentSpaceConspire, 0.92},
+        {kActionAgentSpaceWealth, 0.08},
+    };
+    ControlledMacroPriorEvaluator eval(
+        {{act_sr, 0.70}, {act_fs, 0.20}, {act_dip, 0.10}},
+        {{act_sr, sr_w}, {act_fs, fs_w}, {act_dip, dip_w}});
+
+    MacroSpaceConfig cfg;
+    cfg.enabled = true;
+    cfg.min_round = 1;
+    cfg.collision_only = true;
+
+    std::vector<Action> ordered = {act_sr, act_fs, act_dip};
+    std::vector<double> priors = {0.70, 0.20, 0.10};
+    std::vector<Action> grafts(3, kInvalidAction);
+    std::vector<Action> seconds(3, kInvalidAction);
+    ExpandMacroSpaceCandidates(*state, dune, 0, &eval, cfg, ordered, priors,
+                               grafts, seconds);
+
+    SPIEL_CHECK_EQ(ordered.size(), 4u);
+    SPIEL_CHECK_EQ(ordered[1], act_fs);
+    SPIEL_CHECK_EQ(seconds[1], kActionAgentSpaceSwordmaster);
+    SPIEL_CHECK_EQ(ordered[3], act_fs);
+    SPIEL_CHECK_EQ(seconds[3], kActionAgentSpaceFoldspace);
+  }
+
+  // Case A2: Softmax-collapsed collision on Turn 1 (agents == 2 vs agents == 1).
+  // Even when alt raw space prob is only 0.02, p_cond >= 0.35 expands with
+  // agents_available >= 2, and does NOT expand with agents_available == 1.
+  {
+    std::unordered_map<Action, double> sr_w = {
+        {kActionAgentSpaceSwordmaster, 0.99},
+    };
+    std::unordered_map<Action, double> fs_w = {
+        {kActionAgentSpaceSwordmaster, 0.96},
+        {kActionAgentSpaceFoldspace, 0.02},
+        {kActionAgentSpaceArrakeen, 0.01},
+        {kActionAgentSpaceHighCouncil, 0.005},
+    };
+    std::unordered_map<Action, double> dip_w = {
+        {kActionAgentSpaceConspire, 0.95},
+        {kActionAgentSpaceWealth, 0.02},
+    };
+    ControlledMacroPriorEvaluator eval(
+        {{act_sr, 0.75}, {act_fs, 0.20}, {act_dip, 0.05}},
+        {{act_sr, sr_w}, {act_fs, fs_w}, {act_dip, dip_w}});
+
+    MacroSpaceConfig cfg;
+    cfg.enabled = true;
+    cfg.min_round = 1;
+    cfg.collision_only = true;
+
+    {
+      auto state2 = make_r3_state(/*agents_available=*/2);
+      auto* dune2 = static_cast<const DuneImperiumState*>(state2.get());
+      std::vector<Action> ordered = {act_sr, act_fs, act_dip};
+      std::vector<double> priors = {0.75, 0.20, 0.05};
+      std::vector<Action> grafts(3, kInvalidAction);
+      std::vector<Action> seconds(3, kInvalidAction);
+      ExpandMacroSpaceCandidates(*state2, dune2, 0, &eval, cfg, ordered, priors,
+                                 grafts, seconds);
+      SPIEL_CHECK_EQ(ordered.size(), 4u);
+      SPIEL_CHECK_EQ(ordered[3], act_fs);
+      SPIEL_CHECK_EQ(seconds[3], kActionAgentSpaceFoldspace);
+    }
+    {
+      auto state1 = make_r3_state(/*agents_available=*/1);
+      auto* dune1 = static_cast<const DuneImperiumState*>(state1.get());
+      std::vector<Action> ordered = {act_sr, act_fs, act_dip};
+      std::vector<double> priors = {0.75, 0.20, 0.05};
+      std::vector<Action> grafts(3, kInvalidAction);
+      std::vector<Action> seconds(3, kInvalidAction);
+      ExpandMacroSpaceCandidates(*state1, dune1, 0, &eval, cfg, ordered, priors,
+                                 grafts, seconds);
+      SPIEL_CHECK_EQ(ordered.size(), 3u);
+    }
+  }
+
+  // Case B: No collision + low alt (< 0.20) adds 0 extra arms in collision_only;
+  // strong alt (>= 0.20, joint >= 0.03) expands without collision.
+  // Also verifies non-space root actions (e.g. kActionReveal) do not consume
+  // the 3-agent-card check quota, and Card 0 having l_space.size() == 1 still
+  // records claimed_spaces to trigger collision detection for Card 1.
+  {
+    auto state = make_r3_state(/*agents_available=*/1);
+    auto* dune = static_cast<const DuneImperiumState*>(state.get());
+    std::unordered_map<Action, double> sr_w = {
+        {kActionAgentSpaceSwordmaster, 0.95},
+        {kActionAgentSpaceArrakeen, 0.02},
+        {kActionAgentSpaceCarthag, 0.02},
+        {kActionAgentSpaceHighCouncil, 0.01},
+    };
+    std::unordered_map<Action, double> dip_w = {
+        {kActionAgentSpaceConspire, 0.95},
+        {kActionAgentSpaceWealth, 0.03},
+        {kActionAgentSpaceSecrets, 0.02},
+    };
+    std::unordered_map<Action, double> fs_w = {
+        {kActionAgentSpaceFoldspace, 0.70},
+        {kActionAgentSpaceArrakeen, 0.25},
+    };
+    ControlledMacroPriorEvaluator eval_no_coll(
+        {{kActionReveal, 0.01}, {act_sr, 0.70}, {act_dip, 0.29}},
+        {{act_sr, sr_w}, {act_dip, dip_w}});
+    MacroSpaceConfig cfg;
+    cfg.enabled = true;
+    cfg.min_round = 1;
+    cfg.collision_only = true;
+    {
+      std::vector<Action> ordered = {kActionReveal, act_sr, act_dip};
+      std::vector<double> priors = {0.01, 0.70, 0.29};
+      std::vector<Action> grafts(3, kInvalidAction);
+      std::vector<Action> seconds(3, kInvalidAction);
+      ExpandMacroSpaceCandidates(*state, dune, 0, &eval_no_coll, cfg, ordered,
+                                 priors, grafts, seconds);
+      SPIEL_CHECK_EQ(ordered.size(), 3u);
+    }
+
+    // Card 0 behind non-space action still allows Card 1 and Card 2 (3 cards total).
+    // Give fs_w strong non-greedy alt (Arrakeen = 0.25 -> joint 0.20 * 0.25 = 0.05).
+    ControlledMacroPriorEvaluator eval_skip_nonspace(
+        {{kActionReveal, 0.01}, {act_sr, 0.60}, {act_dip, 0.19}, {act_fs, 0.20}},
+        {{act_sr, sr_w}, {act_dip, dip_w}, {act_fs, fs_w}});
+    {
+      std::vector<Action> ordered = {kActionReveal, act_sr, act_dip, act_fs};
+      std::vector<double> priors = {0.01, 0.60, 0.19, 0.20};
+      std::vector<Action> grafts(4, kInvalidAction);
+      std::vector<Action> seconds(4, kInvalidAction);
+      ExpandMacroSpaceCandidates(*state, dune, 0, &eval_skip_nonspace, cfg,
+                                 ordered, priors, grafts, seconds);
+      SPIEL_CHECK_EQ(ordered.size(), 5u);
+      SPIEL_CHECK_EQ(ordered[4], act_fs);
+      SPIEL_CHECK_EQ(seconds[4], kActionAgentSpaceArrakeen);
+    }
+
+    // Single legal space on Card 0 (occupy all other spaces reachable by Dagger
+    // except Swordmaster) still registers Swordmaster in claimed_spaces.
+    auto single_state = game->NewInitialState();
+    auto* sdune = static_cast<DuneImperiumState*>(single_state.get());
+    for (int steps = 0; steps < 1000; ++steps) {
+      if (!single_state->IsChanceNode() && sdune->phase() == GamePhase::kAgentTurns &&
+          single_state->CurrentPlayer() == 0) {
+        break;
+      }
+      single_state->ApplyAction(single_state->IsChanceNode()
+                                    ? single_state->ChanceOutcomes().front().first
+                                    : single_state->LegalActions().front());
+    }
+    sdune->SetRoundNumberForTesting(3);
+    sdune->SetCurrentPlayerForTesting(0);
+    sdune->SetPlayerAgentsRemainingForTesting(0, 1);
+    sdune->SetPlayerSolariForTesting(0, 8);
+    sdune->SetPlayerHandForTesting(0, {kCardDagger, kCardFoldspace});
+    const Action act_dagger = kActionSelectAgentCard0 + kCardDagger;
+    {
+      auto probe = single_state->Clone();
+      probe->ApplyAction(act_dagger);
+      for (Action sp : probe->LegalActions()) {
+        if (IsBoardSpaceAction(sp) && sp != kActionAgentSpaceSwordmaster) {
+          sdune->SetAgentSpaceOwnerForTesting(
+              static_cast<int>(sp - kActionAgentSpaceConspire), 1);
+        }
+      }
+    }
+    ControlledMacroPriorEvaluator eval_single(
+        {{act_dagger, 0.70}, {act_fs, 0.30}},
+        {{act_fs,
+          {{kActionAgentSpaceSwordmaster, 0.75},
+           {kActionAgentSpaceFoldspace, 0.15},
+           {kActionAgentSpaceArrakeen, 0.05}}}});
+    std::vector<Action> ordered = {act_dagger, act_fs};
+    std::vector<double> priors = {0.70, 0.30};
+    std::vector<Action> grafts(2, kInvalidAction);
+    std::vector<Action> seconds(2, kInvalidAction);
+    ExpandMacroSpaceCandidates(*single_state, sdune, 0, &eval_single, cfg,
+                               ordered, priors, grafts, seconds);
+    SPIEL_CHECK_EQ(seconds[0], kActionAgentSpaceSwordmaster);
+    SPIEL_CHECK_EQ(ordered.size(), 3u);
+    SPIEL_CHECK_EQ(ordered[2], act_fs);
+    SPIEL_CHECK_EQ(seconds[2], kActionAgentSpaceFoldspace);
+  }
+
+  // Case C: Backup-delay Card 0 expansion when agents_available == 2 and a
+  // lower-prior card shares Card 0's greedy space (Swordmaster), clamping
+  // candidate_priors[0] from 0.96 -> 0.90.
+  {
+    auto state = make_r3_state(/*agents_available=*/2);
+    auto* dune = static_cast<const DuneImperiumState*>(state.get());
+    std::unordered_map<Action, double> sr_w = {
+        {kActionAgentSpaceSwordmaster, 0.98},
+        {kActionAgentSpaceArrakeen, 0.015},
+        {kActionAgentSpaceHighCouncil, 0.002},
+    };
+    std::unordered_map<Action, double> fs_w = {
+        {kActionAgentSpaceSwordmaster, 0.98},
+        {kActionAgentSpaceFoldspace, 0.005},
+        {kActionAgentSpaceArrakeen, 0.005},
+        {kActionAgentSpaceHighCouncil, 0.005},
+        {kActionAgentSpaceCarthag, 0.005},
+    };
+    ControlledMacroPriorEvaluator eval(
+        {{act_sr, 0.96}, {act_fs, 0.04}},
+        {{act_sr, sr_w}, {act_fs, fs_w}});
+    MacroSpaceConfig cfg;
+    cfg.enabled = true;
+    cfg.min_round = 1;
+    cfg.collision_only = true;
+
+    std::vector<Action> ordered = {act_sr, act_fs};
+    std::vector<double> priors = {0.96, 0.04};
+    std::vector<Action> grafts(2, kInvalidAction);
+    std::vector<Action> seconds(2, kInvalidAction);
+    ExpandMacroSpaceCandidates(*state, dune, 0, &eval, cfg, ordered, priors,
+                               grafts, seconds);
+
+    SPIEL_CHECK_EQ(ordered.size(), 3u);
+    SPIEL_CHECK_EQ(ordered[2], act_sr);
+    SPIEL_CHECK_EQ(seconds[2], kActionAgentSpaceArrakeen);
+    SPIEL_CHECK_FLOAT_NEAR(priors[0], 0.90, 1e-9);
+  }
+}
+
+void PopulateDiagnosticsAndV1MacroFollowupCacheTest(
+    const std::shared_ptr<const Game>& game) {
+  // 1. Duplicate root action diagnostics pick max visits (breaking ties by max Q)
+  // regardless of candidate order in CompoundSearchDecisionResult.
+  {
+    const Action a0 = 10;
+    const Action a1 = 11;
+    const Action a2 = 12;
+    const std::vector<Action> legal = {a0, a1, a2};
+    auto check_diag_order = [&](bool stage2_last) {
+      DuneSearchResult res;
+      res.diagnostics.actions = legal;
+      res.diagnostics.visit_counts.assign(legal.size(), 0);
+      res.diagnostics.q_values.assign(legal.size(), 0.0);
+
+      CompoundSearchDecisionResult c_res;
+      c_res.candidate_utilities = {
+          {a0, 0.10},
+          stage2_last ? std::pair<Action, double>{a1, 0.05}
+                      : std::pair<Action, double>{a1, 0.45},
+          {a2, -0.20},
+          stage2_last ? std::pair<Action, double>{a1, 0.45}
+                      : std::pair<Action, double>{a1, 0.05},
+      };
+      c_res.candidate_rollout_utilities = {
+          {a0, std::vector<double>(32, 0.10)},
+          stage2_last ? std::pair<Action, std::vector<double>>{a1, std::vector<double>(8, 0.05)}
+                      : std::pair<Action, std::vector<double>>{a1, std::vector<double>(32, 0.45)},
+          {a2, std::vector<double>(8, -0.20)},
+          stage2_last ? std::pair<Action, std::vector<double>>{a1, std::vector<double>(32, 0.45)}
+                      : std::pair<Action, std::vector<double>>{a1, std::vector<double>(8, 0.05)},
+      };
+      dune_search_session_internal::PopulateCandidateDiagnosticsByAction(
+          res, legal, c_res);
+      SPIEL_CHECK_EQ(res.diagnostics.visit_counts[1], 32);
+      SPIEL_CHECK_FLOAT_NEAR(res.diagnostics.q_values[1], 0.45, 1e-9);
+    };
+    check_diag_order(/*stage2_last=*/true);
+    check_diag_order(/*stage2_last=*/false);
+  }
+
+  // 2. End-to-end DuneAdaptiveRolloutSession test: config roundtrip,
+  // non-greedy Step-2 macro_followup_cache hit, preview survival, reset invalidation,
+  // and greedy-space non-caching.
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_v1_macro_cache_test_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int previous_cpu_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    auto write_tiny_ckpt = [&](const std::string& name, float sw_bias, float wealth_bias) {
+      const auto ckpt_path = (temp_dir / (name + ".pt")).string();
+      auto model = std::make_shared<SharedDunePolicyValueNetImpl>(
+          kLegacyInformationStateSize, /*hidden_dim=*/16,
+          kNumDistinctPlayerActions, /*num_blocks=*/1);
+      {
+        torch::NoGradGuard no_grad;
+        for (auto& parameter : model->parameters()) parameter.zero_();
+        auto p_bias = model->policy_head->bias;
+        p_bias[kActionSelectAgentCard0 + kCardFoldspace] = 8.0f;
+        p_bias[kActionAgentSpaceSwordmaster] = sw_bias;
+        p_bias[kActionAgentSpaceWealth] = wealth_bias;
+        p_bias[kActionAgentRewardInfluenceEmperor] = 5.0f;
+        p_bias[kActionEndTurn] = 5.0f;
+        p_bias[kActionReveal] = 5.0f;
+        p_bias[kActionAgentPass] = 5.0f;
+        p_bias[kActionCombatCommit0] = 5.0f;
+      }
+      torch::save(model, ckpt_path);
+      {
+        const auto schema = GetInformationStateSchema(MarketAppendixMode::kNone);
+        std::ofstream metadata(temp_dir / (name + ".json"));
+        metadata << "{\"observation_dim\":" << kLegacyInformationStateSize
+                 << ",\"hidden_dim\":16,\"num_blocks\":1,"
+                 << "\"market_appendix_mode\":\"none\","
+                 << "\"feature_schema_sha256\":\"" << schema.sha256 << "\","
+                 << "\"enable_semantic_scorer\":false}\n";
+      }
+      return ckpt_path;
+    };
+
+    auto make_r10_state = [&]() {
+      auto state = game->NewInitialState();
+      auto* dune = static_cast<DuneImperiumState*>(state.get());
+      for (int steps = 0; steps < 1000; ++steps) {
+        if (!state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
+            state->CurrentPlayer() == 0) {
+          break;
+        }
+        state->ApplyAction(state->IsChanceNode() ? state->ChanceOutcomes().front().first
+                                                 : state->LegalActions().front());
+      }
+      dune->SetRoundNumberForTesting(10);
+      dune->SetCurrentPlayerForTesting(0);
+      dune->SetFirstPlayerForTesting(0);
+      dune->SetPlayerAgentsRemainingForTesting(0, 1);
+      dune->SetPlayerVpForTesting(0, 9);
+      dune->SetPlayerSolariForTesting(0, 8);
+      dune->SetPlayerSpiceForTesting(0, 0);
+      dune->SetPlayerWaterForTesting(0, 0);
+      dune->SetPlayerInfluenceForTesting(0, Faction::kEmperor, 1);
+      dune->SetPlayerTroopsInGarrisonForTesting(0, 0);
+      dune->SetPlayerDreadnoughtsInGarrisonForTesting(0, 0);
+      dune->SetPlayerTroopsInCombatForTesting(0, 0);
+      dune->SetPlayerDreadnoughtsInCombatForTesting(0, 0);
+      dune->SetPlayerIntrigueHandForTesting(0, {});
+      dune->SetPlayerHandForTesting(0, {kCardFoldspace, kCardConvincingArgument});
+      dune->SetPlayerDrawDeckForTesting(
+          0, {kCardConvincingArgument, kCardConvincingArgument});
+      for (int slot = 0; slot < 5; ++slot) {
+        dune->SetImperiumRowCardForTesting(slot, kCardDagger);
+      }
+      for (int opp = 1; opp < 4; ++opp) {
+        dune->SetPlayerVpForTesting(opp, 9);
+        dune->SetPlayerSpiceForTesting(opp, 20);
+        dune->SetPlayerSolariForTesting(opp, 0);
+        dune->SetPlayerWaterForTesting(opp, 0);
+        dune->SetPlayerAgentsRemainingForTesting(opp, 0);
+        dune->SetPlayerRevealedForTesting(opp, true);
+        dune->SetRevealDoneForTesting(opp, true);
+        dune->SetPlayerHandForTesting(opp, {});
+        dune->SetPlayerDrawDeckForTesting(opp, {});
+        dune->SetPlayerIntrigueHandForTesting(opp, {});
+        dune->SetPlayerTroopsInGarrisonForTesting(opp, 0);
+        dune->SetPlayerDreadnoughtsInGarrisonForTesting(opp, 0);
+        dune->SetPlayerTroopsInCombatForTesting(opp, 0);
+        dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
+      }
+      return state;
+    };
+
+    const auto non_greedy_ckpt = write_tiny_ckpt("macro_non_greedy", 5.0f, 4.4f);
+    DuneAdaptiveRolloutSession session(
+        non_greedy_ckpt, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261212ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+    SPIEL_CHECK_FALSE(session.macro_space_collision_only());
+
+    DuneSearchSessionConfig cfg = DuneSearchSessionConfig::Superhuman();
+    cfg.enable_macro_space_candidates = true;
+    cfg.macro_space_min_round = 1;
+    cfg.macro_space_collision_only = true;
+    cfg.reserve_ms = 0.0;
+    cfg.prior_log_ratio_weight = 0.0;
+    cfg.min_override_margin = 0.05;
+    cfg.min_override_t_stat = 1.0;
+    cfg.stage1_high_conf_prior_skip = 0.95;
+    session.ApplySessionConfig(cfg);
+    SPIEL_CHECK_TRUE(session.macro_space_collision_only());
+    SPIEL_CHECK_TRUE(session.GetSessionConfig().macro_space_collision_only);
+
+    session.set_macro_space_collision_only(false);
+    SPIEL_CHECK_FALSE(session.macro_space_collision_only());
+    session.set_macro_space_collision_only(true);
+    SPIEL_CHECK_TRUE(session.macro_space_collision_only());
+
+    auto root_state = make_r10_state();
+    const auto res_root = session.Search(*root_state, -1.0);
+    SPIEL_CHECK_FALSE(res_root.used_fallback);
+    SPIEL_CHECK_EQ(res_root.diagnostics.selected_action,
+                   kActionSelectAgentCard0 + kCardFoldspace);
+    SPIEL_CHECK_TRUE(res_root.diagnostics.mcts_overrode_raw);
+    session.DiscardPendingAction();
+
+    auto step2_state = root_state->Clone();
+    step2_state->ApplyAction(kActionSelectAgentCard0 + kCardFoldspace);
+    const auto res_step2 = session.Search(*step2_state, -1.0);
+    SPIEL_CHECK_EQ(res_step2.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    SPIEL_CHECK_EQ(res_step2.simulations_completed, 0);
+    SPIEL_CHECK_EQ(res_step2.diagnostics.selected_action,
+                   kActionAgentSpaceWealth);
+    SPIEL_CHECK_TRUE(res_step2.diagnostics.mcts_overrode_raw);
+    SPIEL_CHECK_TRUE(res_step2.policy == res_step2.raw_policy);
+    SPIEL_CHECK_EQ(PickGreedyAction(res_step2.raw_policy, step2_state->LegalActions()),
+                   kActionAgentSpaceSwordmaster);
+    session.DiscardPendingAction();
+
+    // Hop-2 preview (after Wealth) misses cleanly, and re-querying Step 2 still
+    // hits macro_followup_cache (important for Steam Bridge preview reuse).
+    auto step3_state = step2_state->Clone();
+    step3_state->ApplyAction(kActionAgentSpaceWealth);
+    const auto res_step3 = session.Search(*step3_state, -1.0);
+    SPIEL_CHECK_NE(res_step3.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    session.DiscardPendingAction();
+
+    const auto res_step2_again = session.Search(*step2_state, -1.0);
+    SPIEL_CHECK_EQ(res_step2_again.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    SPIEL_CHECK_EQ(res_step2_again.diagnostics.selected_action,
+                   kActionAgentSpaceWealth);
+    session.DiscardPendingAction();
+
+    // Round change clears the cached macro follow-up.
+    auto wrong_round_state = step2_state->Clone();
+    static_cast<DuneImperiumState*>(wrong_round_state.get())->SetRoundNumberForTesting(9);
+    const auto res_wrong_round = session.Search(*wrong_round_state, -1.0);
+    SPIEL_CHECK_NE(res_wrong_round.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    session.DiscardPendingAction();
+
+    // ResetSession also clears the cached macro follow-up on the exact Step-2 state.
+    const auto res_reseed = session.Search(*root_state, -1.0);
+    SPIEL_CHECK_EQ(res_reseed.diagnostics.selected_action,
+                   kActionSelectAgentCard0 + kCardFoldspace);
+    session.DiscardPendingAction();
+    session.ResetSession("test_clear_macro");
+    const auto res_after_reset = session.Search(*step2_state, -1.0);
+    SPIEL_CHECK_NE(res_after_reset.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    session.DiscardPendingAction();
+
+    // Greedy-space checkpoint must NOT populate macro_followup_cache.
+    const auto greedy_ckpt = write_tiny_ckpt("macro_greedy", 4.0f, 8.0f);
+    DuneAdaptiveRolloutSession greedy_session(
+        greedy_ckpt, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/6, /*leader_rollouts=*/2,
+        /*target_batch_size=*/16, /*seed=*/20261213ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/true,
+        /*max_inflight_worlds=*/4, /*num_evaluators=*/1);
+    greedy_session.ApplySessionConfig(cfg);
+
+    auto greedy_root = make_r10_state();
+    const auto res_g_root = greedy_session.Search(*greedy_root, -1.0);
+    SPIEL_CHECK_EQ(res_g_root.diagnostics.selected_action,
+                   kActionSelectAgentCard0 + kCardFoldspace);
+    greedy_session.DiscardPendingAction();
+
+    auto greedy_step2 = greedy_root->Clone();
+    greedy_step2->ApplyAction(kActionSelectAgentCard0 + kCardFoldspace);
+    const auto res_g_step2 = greedy_session.Search(*greedy_step2, -1.0);
+    SPIEL_CHECK_NE(res_g_step2.diagnostics.termination_reason,
+                   "macro_followup_cache");
+    greedy_session.DiscardPendingAction();
+  } catch (...) {
+    at::set_num_threads(previous_cpu_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(previous_cpu_threads);
+  std::filesystem::remove_all(temp_dir);
+}
+
 void IntrigueBeliefReweightingPreservesMultisetTest(const std::shared_ptr<const Game>& game) {
   auto state = game->NewInitialState();
   auto* dune = static_cast<DuneImperiumState*>(state.get());
@@ -5944,6 +6516,7 @@ void HistoryReplayDivergenceSafetyTest(
   dune->SetTechMarketForTesting(1, kTechHoltzmanEngine);
   dune->SetTechMarketForTesting(2, kTechMinimicFilm);
 
+  std::vector<std::unique_ptr<State>> all_pre_states;
   for (int steps = 0;
        steps < 400 && !state->IsTerminal() &&
        !( !state->IsChanceNode() && dune->phase() == GamePhase::kAgentTurns &&
@@ -5954,6 +6527,7 @@ void HistoryReplayDivergenceSafetyTest(
     } else {
       const auto legal = state->LegalActions();
       SPIEL_CHECK_FALSE(legal.empty());
+      all_pre_states.push_back(state->Clone());
       state->ApplyAction(legal.front());
     }
   }
@@ -5962,17 +6536,25 @@ void HistoryReplayDivergenceSafetyTest(
   }
   SPIEL_CHECK_FALSE(state->IsTerminal());
   SPIEL_CHECK_GE(state->CurrentPlayer(), 0);
+  const Player hero = state->CurrentPlayer();
+  std::vector<const State*> past_ptrs;
+  for (const auto& st : all_pre_states) {
+    if (st && !st->IsChanceNode() && st->CurrentPlayer() == hero) {
+      past_ptrs.push_back(st.get());
+    }
+  }
+  SPIEL_CHECK_GE(past_ptrs.size(), 1u);
 
   // Must not throw SpielFatalError on diverged initial-setup history.
   const auto ev =
-      ComputeOpponentIntrigueEvidenceFromHistory(*state, state->CurrentPlayer());
+      ComputeOpponentIntrigueEvidenceFromHistory(*state, hero);
   for (int p = 0; p < 4; ++p) {
     SPIEL_CHECK_GE(ev.mean_age[p], 0.0);
     SPIEL_CHECK_GE(ev.close_passes[p], 0);
   }
 
-  // Verify PredictFttOpponentBeliefsFromHistory also returns false safely
-  // without throwing SpielFatalError on the exact diverged history.
+  // Verify PredictFttOpponentBeliefsFromHistory returns false without external
+  // history, and succeeds with finite logits when external history is supplied.
   dune_ftt::FttConfig ftt_cfg;
   ftt_cfg.d_model = 16;
   ftt_cfg.num_layers = 1;
@@ -5988,9 +6570,120 @@ void HistoryReplayDivergenceSafetyTest(
   ftt_actor->eval();
   std::array<float, 3 * dune_ftt::kFttOpponentBeliefDim> logits{};
   const bool ok = dune_ftt::PredictFttOpponentBeliefsFromHistory(
-      ftt_actor, ftt_cfg, torch::kCPU, torch::kFloat32, *state,
-      state->CurrentPlayer(), &logits);
+      ftt_actor, ftt_cfg, torch::kCPU, torch::kFloat32, *state, hero, &logits);
   SPIEL_CHECK_FALSE(ok);
+
+  dune_ftt::ExternalFttHistory ext_hist;
+  SPIEL_CHECK_TRUE(dune_ftt::PopulateExternalFttHistory(
+      hero, past_ptrs, *state, &ext_hist));
+  const bool ext_ok = dune_ftt::PredictFttOpponentBeliefsFromHistory(
+      ftt_actor, ftt_cfg, torch::kCPU, torch::kFloat32, *state, hero, &logits,
+      &ext_hist);
+  SPIEL_CHECK_TRUE(ext_ok);
+  for (float v : logits) {
+    SPIEL_CHECK_TRUE(std::isfinite(v));
+  }
+
+  // Build a child state extending anchor_state to test suffix extension parity.
+  std::unique_ptr<State> child_state = state->Clone();
+  if (!child_state->IsTerminal() && !child_state->IsChanceNode()) {
+    const auto cl = child_state->LegalActions();
+    if (!cl.empty()) {
+      child_state->ApplyAction(cl.front());
+      for (int s = 0; s < 200 && !child_state->IsTerminal(); ++s) {
+        if (child_state->IsChanceNode()) {
+          child_state->ApplyAction(child_state->ChanceOutcomes().front().first);
+        } else if (child_state->CurrentPlayer() == hero) {
+          break;
+        } else {
+          const auto ol = child_state->LegalActions();
+          if (ol.empty()) break;
+          child_state->ApplyAction(ol.front());
+        }
+      }
+    }
+  }
+  const bool has_hero_child =
+      (!child_state->IsTerminal() && !child_state->IsChanceNode() &&
+       child_state->CurrentPlayer() == hero &&
+       child_state->History().size() > state->History().size());
+
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+      ("dune_ext_ftt_sync_" + std::to_string(getpid()) + "_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  const int prev_threads = at::get_num_threads();
+  at::set_num_threads(1);
+  try {
+    const std::string ckpt_path = (temp_dir / "tiny_ext_ftt.pt").string();
+    dune_ftt::SaveFttCheckpoint(ckpt_path, ftt_actor, nullptr, nullptr, ftt_cfg);
+
+    DuneAdaptiveRolloutSession session(
+        ckpt_path, "cpu", /*hidden_dim=*/16, /*num_blocks=*/1,
+        /*reference_rollouts_per_action=*/2, /*leader_rollouts=*/2,
+        /*target_batch_size=*/4, /*seed=*/20261212ULL,
+        /*use_successive_halving=*/true, /*fixed_top5_candidates=*/false,
+        /*max_inflight_worlds=*/2, /*num_evaluators=*/1);
+    const PolicyPriorDetails unsynced = session.PriorWithDetails(*state);
+    SPIEL_CHECK_TRUE(unsynced.ok);
+    SPIEL_CHECK_FALSE(session.ftt_root_history_synced());
+    SPIEL_CHECK_EQ(session.ftt_root_history_steps(), 0);
+
+    session.SetExternalFttHistory(hero, past_ptrs, *state);
+    const PolicyPriorDetails synced = session.PriorWithDetails(*state);
+    SPIEL_CHECK_TRUE(synced.ok);
+    SPIEL_CHECK_TRUE(session.ftt_root_history_synced());
+    SPIEL_CHECK_EQ(session.ftt_root_history_steps(),
+                   static_cast<int>(past_ptrs.size()) + 1);
+
+    if (has_hero_child) {
+      SPIEL_CHECK_TRUE(dune_ftt::PredictFttOpponentBeliefsFromHistory(
+          ftt_actor, ftt_cfg, torch::kCPU, torch::kFloat32, *child_state,
+          hero, &logits, &ext_hist));
+      const PolicyPriorDetails child_synced =
+          session.PriorWithDetails(*child_state);
+      SPIEL_CHECK_TRUE(child_synced.ok);
+      SPIEL_CHECK_TRUE(session.ftt_root_history_synced());
+      SPIEL_CHECK_EQ(session.ftt_root_history_steps(),
+                     static_cast<int>(past_ptrs.size()) + 2);
+    }
+
+    DuneSearchConfig scfg;
+    scfg.model_checkpoint_path = ckpt_path;
+    scfg.max_simulations = 1;
+    auto nn_eval = MakeDuneNNEvaluator(ckpt_path, "cpu");
+    DuneSearchSession search_session(
+        scfg, nn_eval, DuneSearchBudgetMode::kPolicyOnly);
+    (void)search_session.Search(*state);
+    search_session.DiscardPendingAction();
+    SPIEL_CHECK_FALSE(search_session.ftt_root_history_synced());
+    SPIEL_CHECK_EQ(search_session.ftt_root_history_steps(), 0);
+
+    search_session.SetExternalFttHistory(hero, past_ptrs, *state);
+    (void)search_session.Search(*state);
+    search_session.DiscardPendingAction();
+    SPIEL_CHECK_TRUE(search_session.ftt_root_history_synced());
+    SPIEL_CHECK_EQ(search_session.ftt_root_history_steps(),
+                   static_cast<int>(past_ptrs.size()) + 1);
+
+    // Regression: fresh DuneSearchSession triggers ResetSession("new_placement_activation")
+    // on the first kAgentPrimary Search() call and must still preserve external history.
+    DuneSearchSession fresh_search_session(
+        scfg, nn_eval, DuneSearchBudgetMode::kPolicyOnly);
+    fresh_search_session.SetExternalFttHistory(hero, past_ptrs, *state);
+    (void)fresh_search_session.Search(*state);
+    fresh_search_session.DiscardPendingAction();
+    SPIEL_CHECK_TRUE(fresh_search_session.ftt_root_history_synced());
+    SPIEL_CHECK_EQ(fresh_search_session.ftt_root_history_steps(),
+                   static_cast<int>(past_ptrs.size()) + 1);
+  } catch (...) {
+    at::set_num_threads(prev_threads);
+    std::filesystem::remove_all(temp_dir);
+    throw;
+  }
+  at::set_num_threads(prev_threads);
+  std::filesystem::remove_all(temp_dir);
 }
 
 void CombatCommitDominancePruningTest(
@@ -6039,7 +6732,7 @@ void CombatCommitDominancePruningTest(
     for (int opp = 1; opp < 4; ++opp) {
       dune->SetLeaderForTesting(opp, static_cast<int>(LeaderId::kPaulAtreides));
       dune->SetPlayerRevealedForTesting(opp, true);
-      dune->SetRevealDoneForTesting(opp, true);
+      SPIEL_CHECK_FALSE(dune->IsPlayerRevealDone(opp));
       dune->SetPlayerTroopsInCombatForTesting(opp, 0);
       dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
       dune->SetCombatCardBonusForTesting(opp, 0);
@@ -6170,11 +6863,24 @@ void CombatCommitDominancePruningTest(
 
   // Case 6: Opponent not finished revealing -> no pruning.
   {
+    // (6a) Opponent 1 has not revealed yet.
     auto state = prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
     auto* dune = static_cast<DuneImperiumState*>(state.get());
-    dune->SetRevealDoneForTesting(1, false);
+    dune->SetPlayerRevealedForTesting(1, false);
     const auto legal = state->LegalActions();
     SPIEL_CHECK_TRUE(ComputeDominatedCombatCommitRemap(*dune, 0, legal).empty());
+
+    // (6b) Opponent 1 has revealed=true and is currently in their reveal turn.
+    auto active_rev_state =
+        prepare_clean_commit_state(/*garrison_t=*/2, /*gained_t=*/0);
+    auto* active_rev_dune =
+        static_cast<DuneImperiumState*>(active_rev_state.get());
+    active_rev_dune->SetCurrentPlayerForTesting(1);
+    SPIEL_CHECK_TRUE(active_rev_dune->IsPlayerInRevealTurn(1));
+    SPIEL_CHECK_TRUE(
+        ComputeDominatedCombatCommitRemap(*active_rev_dune, 0,
+                                          active_rev_state->LegalActions())
+            .empty());
   }
 
   // Case 7: Active opponent with intrigue.
@@ -6246,7 +6952,6 @@ void CombatCommitDominancePruningTest(
       for (int opp = 0; opp < 4; ++opp) {
         if (opp != p0) {
           dune->SetPlayerRevealedForTesting(opp, true);
-          dune->SetRevealDoneForTesting(opp, true);
           dune->SetPlayerTroopsInCombatForTesting(opp, 0);
           dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
         }
@@ -6375,7 +7080,6 @@ void CombatCommitDominancePruningTest(
     for (int opp = 1; opp < 4; ++opp) {
       dune->SetLeaderForTesting(opp, static_cast<int>(LeaderId::kPaulAtreides));
       dune->SetPlayerRevealedForTesting(opp, true);
-      dune->SetRevealDoneForTesting(opp, true);
       dune->SetPlayerTroopsInCombatForTesting(opp, 0);
       dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
       dune->SetCombatCardBonusForTesting(opp, 0);
@@ -6451,6 +7155,107 @@ void CombatCommitDominancePruningTest(
     }
     at::set_num_threads(previous_cpu_threads);
     std::filesystem::remove_all(temp_dir);
+  }
+
+  // Case 14: Real trajectory end-of-round (never calls SetPlayerRevealedForTesting
+  // or SetRevealDoneForTesting): 3 opponents actually reveal and EndTurn while
+  // reveal_done_ stays false until FinishRevealTurns().
+  {
+    auto state = game->NewInitialState();
+    auto* dune = static_cast<DuneImperiumState*>(state.get());
+    for (int steps = 0;
+         steps < 400 && !state->IsTerminal() &&
+         dune->phase() != GamePhase::kAgentTurns;
+         ++steps) {
+      state->ApplyAction(state->IsChanceNode()
+                             ? state->ChanceOutcomes().front().first
+                             : state->LegalActions().front());
+    }
+    while (state->IsChanceNode() && !state->IsTerminal()) {
+      state->ApplyAction(state->ChanceOutcomes().front().first);
+    }
+    SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+    dune->SetCurrentConflictForTesting(non_intrigue_conflict_id);
+
+    const Player first_p = state->CurrentPlayer();
+    const Player hero = (first_p + 3) % kNumPlayers;
+    for (int step = 0; step < 3; ++step) {
+      const Player opp = (first_p + step) % kNumPlayers;
+      dune->SetLeaderForTesting(opp, static_cast<int>(LeaderId::kPaulAtreides));
+      dune->SetPlayerHandForTesting(opp, {});
+      dune->SetPlayerIntriguesForTesting(opp, {});
+      dune->SetTechTilesOwnedForTesting(opp, {});
+      dune->SetPlayerPersuasionForTesting(opp, 0);
+      dune->SetPlayerTroopsInGarrisonForTesting(opp, 0);
+      dune->SetPlayerTroopsInCombatForTesting(opp, 0);
+      dune->SetPlayerDreadnoughtsInCombatForTesting(opp, 0);
+    }
+    dune->SetLeaderForTesting(hero, static_cast<int>(LeaderId::kPaulAtreides));
+    dune->SetPlayerHandForTesting(hero, {kCardExperimentation});
+    dune->SetPlayerIntriguesForTesting(hero, {});
+    dune->SetTechTilesOwnedForTesting(hero, {});
+    dune->SetPlayerAgentsRemainingForTesting(hero, 1);
+    dune->SetPlayerTroopsInGarrisonForTesting(hero, 2);
+    dune->SetPlayerTroopsInCombatForTesting(hero, 0);
+    dune->SetPlayerDreadnoughtsInCombatForTesting(hero, 0);
+
+    auto all_opponents_revealed = [&]() {
+      for (int opp = 0; opp < kNumPlayers; ++opp) {
+        if (opp != hero && !dune->IsPlayerRevealed(opp)) return false;
+      }
+      return true;
+    };
+    for (int steps = 0;
+         steps < 64 && !state->IsTerminal() &&
+         !(state->CurrentPlayer() == hero && all_opponents_revealed());
+         ++steps) {
+      if (state->IsChanceNode()) {
+        state->ApplyAction(state->ChanceOutcomes().front().first);
+        continue;
+      }
+      const Player cur = state->CurrentPlayer();
+      SPIEL_CHECK_NE(cur, hero);
+      const auto cur_legal = state->LegalActions();
+      if (std::find(cur_legal.begin(), cur_legal.end(), kActionReveal) !=
+          cur_legal.end()) {
+        state->ApplyAction(kActionReveal);
+      } else {
+        SPIEL_CHECK_TRUE(
+            std::find(cur_legal.begin(), cur_legal.end(), kActionEndTurn) !=
+            cur_legal.end());
+        state->ApplyAction(kActionEndTurn);
+      }
+    }
+
+    SPIEL_CHECK_EQ(state->CurrentPlayer(), hero);
+    SPIEL_CHECK_TRUE(dune->phase() == GamePhase::kAgentTurns);
+    for (int opp = 0; opp < kNumPlayers; ++opp) {
+      if (opp == hero) continue;
+      SPIEL_CHECK_TRUE(dune->IsPlayerRevealed(opp));
+      SPIEL_CHECK_FALSE(dune->IsPlayerRevealDone(opp));
+      SPIEL_CHECK_FALSE(dune->IsPlayerInRevealTurn(opp));
+      SPIEL_CHECK_EQ(dune->TroopsInCombat(opp), 0);
+    }
+
+    state->ApplyAction(kActionSelectAgentCard0 + kCardExperimentation);
+    const auto post_card_legal = state->LegalActions();
+    if (std::find(post_card_legal.begin(), post_card_legal.end(),
+                  kActionPlayAgentSolo) != post_card_legal.end()) {
+      state->ApplyAction(kActionPlayAgentSolo);
+    }
+    const auto space_legal = state->LegalActions();
+    SPIEL_CHECK_TRUE(std::find(space_legal.begin(), space_legal.end(),
+                               kActionAgentSpaceImperialBasin) !=
+                     space_legal.end());
+    state->ApplyAction(kActionAgentSpaceImperialBasin);
+
+    SPIEL_CHECK_EQ(dune->PendingCombatCommitPlayer(), hero);
+    const auto commit_legal = state->LegalActions();
+    const auto remap =
+        ComputeDominatedCombatCommitRemap(*dune, hero, commit_legal);
+    SPIEL_CHECK_EQ(remap.at(commit_action(0, 2)), commit_action(0, 1));
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 0)), 0u);
+    SPIEL_CHECK_EQ(remap.count(commit_action(0, 1)), 0u);
   }
 }
 
@@ -6678,6 +7483,73 @@ void Phase2HybridAndHighCertGateTest(const std::shared_ptr<const Game>& game) {
     SPIEL_CHECK_FALSE(res_noncombat.overridden);
     SPIEL_CHECK_EQ(res_noncombat.action, 10);
   }
+
+  // 5. high_cert_combat_only=true restricts 0.015 margin and skip suppression
+  //    to genuine combat action pairs (never FamilyAtomics or Specimen convert).
+  {
+    auto commit_state =
+        BuildCleanPostPlacementTurnForPlayer0(game, /*consume_atomics=*/false);
+    auto* cdune = static_cast<DuneImperiumState*>(commit_state.get());
+    cdune->SetPlayerTroopsInGarrisonForTesting(0, 2);
+    cdune->SetPlayerTroopsGainedThisTurnForTesting(0, 0);
+    cdune->BeginPendingCombatCommitForTesting(0);
+    const auto legal = commit_state->LegalActions();
+    SPIEL_CHECK_TRUE(std::find(legal.begin(), legal.end(),
+                               kActionFamilyAtomics) != legal.end());
+
+    SPIEL_CHECK_TRUE(IsHighCertCombatOverridePair(
+        cdune, commit_action(0, 2), commit_action(0, 1)));
+    SPIEL_CHECK_FALSE(IsHighCertCombatOverridePair(
+        cdune, commit_action(0, 2), kActionFamilyAtomics));
+    SPIEL_CHECK_FALSE(IsHighCertCombatOverridePair(
+        cdune, commit_action(0, 2), kActionConvertSpecimenToTroop0 + 1));
+    SPIEL_CHECK_FALSE(IsHighCertCombatOverridePair(
+        cdune, commit_action(0, 2), kActionAgentRewardCardDraw));
+
+    SHStage2Config sh_combat_only;
+    sh_combat_only.min_override_margin = 0.05;
+    sh_combat_only.min_override_t_stat = 1.0;
+    sh_combat_only.high_cert_override_margin = 0.015;
+    sh_combat_only.high_cert_override_t_stat = 3.0;
+    sh_combat_only.high_cert_combat_only = true;
+    sh_combat_only.stage2_early_stop_min_worlds = 8;
+
+    const std::vector<double> priors = {0.96, 0.04};
+    const std::vector<double> pen = {0.0, 0.0};
+    const std::vector<std::vector<double>> clean_rollouts = {
+        std::vector<double>(80, 0.0),
+        std::vector<double>(80, 0.03),
+    };
+    const std::vector<size_t> s2_cands = {0, 1};
+    const std::vector<Action> cands_atomics = {commit_action(0, 2),
+                                               kActionFamilyAtomics};
+    const std::vector<Action> cands_commit = {commit_action(0, 2),
+                                              commit_action(0, 1)};
+
+    // Challenger FamilyAtomics must NOT trigger skip suppression or 0.015 floor.
+    const auto gate_atomics = EvaluateSHStage1Gate(
+        clean_rollouts, 16, priors, pen, /*stage1_high_conf_prior_skip=*/0.95,
+        /*full_clock_stage2=*/true, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, sh_combat_only,
+        /*is_combat_or_commit=*/true, &cands_atomics, cdune);
+    SPIEL_CHECK_TRUE(gate_atomics.should_early_stop);
+    SPIEL_CHECK_TRUE(ShouldEarlyStopTwoArmStage2(
+        s2_cands, clean_rollouts, /*r_stage1_done=*/16, /*s2_done=*/64,
+        /*base_s2_margin_est=*/0.05, 0.0, 0, 0.0, sh_combat_only,
+        /*is_combat_or_commit=*/true, &cands_atomics, cdune));
+
+    // Genuine CombatCommit challenger DOES keep skip suppression and 0.015 floor.
+    const auto gate_commit = EvaluateSHStage1Gate(
+        clean_rollouts, 16, priors, pen, /*stage1_high_conf_prior_skip=*/0.95,
+        /*full_clock_stage2=*/true, /*has_deadline=*/false, /*max_time_ms=*/-1.0,
+        /*stage1_elapsed_ms=*/10.0, /*s1_waves_completed=*/1, sh_combat_only,
+        /*is_combat_or_commit=*/true, &cands_commit, cdune);
+    SPIEL_CHECK_FALSE(gate_commit.should_early_stop);
+    SPIEL_CHECK_FALSE(ShouldEarlyStopTwoArmStage2(
+        s2_cands, clean_rollouts, /*r_stage1_done=*/16, /*s2_done=*/64,
+        /*base_s2_margin_est=*/0.05, 0.0, 0, 0.0, sh_combat_only,
+        /*is_combat_or_commit=*/true, &cands_commit, cdune));
+  }
 }
 
 }  // namespace
@@ -6745,6 +7617,10 @@ int main(int argc, char** argv) {
   EndgamePly2NonClairvoyanceTest(game);
   std::cout << "[RUNNING] MacroSpaceCandidateExpansionTest" << std::endl;
   MacroSpaceCandidateExpansionTest(game);
+  std::cout << "[RUNNING] MacroSpaceCollisionAndBackupDelayExpansionTest" << std::endl;
+  MacroSpaceCollisionAndBackupDelayExpansionTest(game);
+  std::cout << "[RUNNING] PopulateDiagnosticsAndV1MacroFollowupCacheTest" << std::endl;
+  PopulateDiagnosticsAndV1MacroFollowupCacheTest(game);
   std::cout << "[RUNNING] IntrigueBeliefReweightingPreservesMultisetTest" << std::endl;
   IntrigueBeliefReweightingPreservesMultisetTest(game);
   std::cout << "[RUNNING] OptionalAbilityRescueTest" << std::endl;

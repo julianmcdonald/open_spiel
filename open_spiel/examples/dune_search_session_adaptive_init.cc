@@ -114,6 +114,8 @@ void DuneAdaptiveRolloutSession::Impl::ClearFttRootHistory() {
   ftt_root_replay_history.clear();
   ftt_root_warmed_player = kInvalidPlayer;
   ftt_root_warmed_valid = false;
+  ftt_root_pre_steps = 0;
+  ftt_root_warmed_steps = 0;
   for (const auto& pool : ftt_slot_pools) {
     if (pool) {
       pool->ClearRootSnapshot();
@@ -124,6 +126,13 @@ void DuneAdaptiveRolloutSession::Impl::ClearFttRootHistory() {
       pool->ClearRootSnapshot();
     }
   }
+}
+
+void DuneAdaptiveRolloutSession::Impl::ClearExternalFttHistory() {
+  for (auto& ext : external_ftt_histories) {
+    ext.Clear();
+  }
+  ClearFttRootHistory();
 }
 
 void DuneAdaptiveRolloutSession::Impl::SyncFttRootHistory(const State& state,
@@ -192,16 +201,38 @@ void DuneAdaptiveRolloutSession::Impl::SyncFttRootHistory(const State& state,
     }
   }
 
-  if (!can_extend) {
-    ftt_root_replay_state = state.GetGame()->NewInitialState();
-    ftt_root_replay_history.clear();
-    ftt_root_warmed_player = hero_player;
-  }
-
   dune_ftt::FttStepInput step_buf;
   dune_semantic::CandidateActionData empty_cands;
   std::vector<float> v5_obs_buf;
   const std::vector<int64_t> empty_fields;
+
+  if (!can_extend) {
+    ftt_root_pre_steps = 0;
+    ftt_root_warmed_steps = 0;
+    const auto& ext = external_ftt_histories[hero_player];
+    if (ext.MatchesTarget(hero_player, target_hist)) {
+      for (const auto& ext_step : ext.observer_steps) {
+        for (const auto& [coord, pool] : targets) {
+          const auto res = coord->EvaluateStepSync(
+              pool->RootPreSlot(), ext_step.step_input, empty_cands, empty_fields,
+              /*reset_slot_before_step=*/false, /*advance_pos=*/true,
+              /*copy_from_slot=*/-1);
+          if (!res.ok) {
+            ClearFttRootHistory();
+            return;
+          }
+        }
+        ++ftt_root_pre_steps;
+      }
+      ftt_root_replay_state = ext.anchor_state->Clone();
+      ftt_root_replay_history = ext.anchor_history;
+      ftt_root_warmed_player = hero_player;
+    } else {
+      ftt_root_replay_state = state.GetGame()->NewInitialState();
+      ftt_root_replay_history.clear();
+      ftt_root_warmed_player = hero_player;
+    }
+  }
 
   for (size_t i = ftt_root_replay_history.size(); i < target_hist.size(); ++i) {
     if (ftt_root_replay_state->IsTerminal() ||
@@ -246,6 +277,7 @@ void DuneAdaptiveRolloutSession::Impl::SyncFttRootHistory(const State& state,
             return;
           }
         }
+        ++ftt_root_pre_steps;
       }
       ftt_root_replay_state->ApplyAction(a);
     }
@@ -280,6 +312,7 @@ void DuneAdaptiveRolloutSession::Impl::SyncFttRootHistory(const State& state,
     pool->SetRootSnapshot(hero_player, static_cast<int64_t>(target_hist.size()));
   }
 
+  ftt_root_warmed_steps = ftt_root_pre_steps + 1;
   ftt_root_warmed_player = hero_player;
   ftt_root_warmed_valid = true;
 }
@@ -466,6 +499,7 @@ void DuneAdaptiveRolloutSession::ApplySessionConfig(
 
   enable_macro_space_candidates_ = cfg.enable_macro_space_candidates;
   macro_space_min_round_ = cfg.macro_space_min_round;
+  macro_space_collision_only_ = cfg.macro_space_collision_only;
   enable_endgame_ply2_ = cfg.enable_endgame_ply2;
   endgame_ply2_stage2_only_ = cfg.endgame_ply2_stage2_only;
   endgame_ply2_worlds_ = cfg.endgame_ply2_worlds;
@@ -510,6 +544,7 @@ DuneSearchSessionConfig DuneAdaptiveRolloutSession::GetSessionConfig() const {
 
   cfg.enable_macro_space_candidates = enable_macro_space_candidates_;
   cfg.macro_space_min_round = macro_space_min_round_;
+  cfg.macro_space_collision_only = macro_space_collision_only_;
   cfg.enable_endgame_ply2 = enable_endgame_ply2_;
   cfg.endgame_ply2_stage2_only = endgame_ply2_stage2_only_;
   cfg.endgame_ply2_worlds = endgame_ply2_worlds_;
@@ -738,11 +773,44 @@ void DuneAdaptiveRolloutSession::DiscardPendingAction() {
   has_pending_commit_ = false;
 }
 
+void DuneAdaptiveRolloutSession::SetExternalFttHistory(
+    Player observer,
+    const std::vector<const State*>& past_observer_states,
+    const State& anchor_state) {
+  if (!impl_ || observer < 0 || observer >= 4) {
+    return;
+  }
+  bool changed = false;
+  if (dune_ftt::PopulateExternalFttHistory(
+          observer, past_observer_states, anchor_state,
+          &impl_->external_ftt_histories[observer], &changed) &&
+      changed && impl_->ftt_root_warmed_player == observer) {
+    impl_->ClearFttRootHistory();
+  }
+}
+
+void DuneAdaptiveRolloutSession::ClearExternalFttHistory() {
+  if (impl_) {
+    impl_->ClearExternalFttHistory();
+  }
+}
+
+bool DuneAdaptiveRolloutSession::ftt_root_history_synced() const {
+  return impl_ && impl_->ftt_root_warmed_valid;
+}
+
+int DuneAdaptiveRolloutSession::ftt_root_history_steps() const {
+  if (!impl_ || !impl_->ftt_root_warmed_valid) {
+    return 0;
+  }
+  return impl_->ftt_root_warmed_steps;
+}
+
 void DuneAdaptiveRolloutSession::ResetSession(const std::string& reason) {
   if (impl_) {
     impl_->tree.Reset();
     impl_->ponder_cache.clear();
-    impl_->ClearFttRootHistory();
+    impl_->ClearExternalFttHistory();
   }
   has_active_session_ = false;
   has_pending_commit_ = false;
@@ -774,6 +842,9 @@ void DuneAdaptiveRolloutSession::ResetSession(const std::string& reason) {
   cached_joint_followups_.clear();
   cached_joint_followup_round_ = -1;
   cached_joint_followup_player_ = kInvalidPlayer;
+  cached_macro_followups_.clear();
+  cached_macro_followup_round_ = -1;
+  cached_macro_followup_player_ = kInvalidPlayer;
 }
 
 }  // namespace open_spiel

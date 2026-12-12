@@ -349,6 +349,62 @@ void DuneSearchSession::ResetSession(const std::string& reason) {
   has_pending_commit_ = false;
   last_search_state_.reset();
   last_requested_max_sims_ = 0;
+  // Preserve caller-supplied external FTT histories across within-episode turn
+  // and seat-boundary resets triggered inside Search() right after
+  // SetExternalFttHistory(), clearing only on episode/initialization resets.
+  if (reason != "new_placement_activation" &&
+      reason != "seat_or_round_boundary") {
+    ClearExternalFttHistory();
+  }
+}
+
+void DuneSearchSession::SetExternalFttHistory(
+    Player observer,
+    const std::vector<const State*>& past_observer_states,
+    const State& anchor_state) {
+  std::vector<dune_ftt::DuneFttNNEvaluator*> seen;
+  for (const auto& ev : evaluators_) {
+    auto* ftt_eval = dynamic_cast<dune_ftt::DuneFttNNEvaluator*>(ev.get());
+    if (ftt_eval != nullptr &&
+        std::find(seen.begin(), seen.end(), ftt_eval) == seen.end()) {
+      seen.push_back(ftt_eval);
+      ftt_eval->SetExternalFttHistory(observer, past_observer_states, anchor_state);
+    }
+  }
+}
+
+void DuneSearchSession::ClearExternalFttHistory() {
+  std::vector<dune_ftt::DuneFttNNEvaluator*> seen;
+  for (const auto& ev : evaluators_) {
+    auto* ftt_eval = dynamic_cast<dune_ftt::DuneFttNNEvaluator*>(ev.get());
+    if (ftt_eval != nullptr &&
+        std::find(seen.begin(), seen.end(), ftt_eval) == seen.end()) {
+      seen.push_back(ftt_eval);
+      ftt_eval->ClearExternalFttHistory();
+    }
+  }
+}
+
+bool DuneSearchSession::ftt_root_history_synced() const {
+  for (const auto& ev : evaluators_) {
+    const auto* ftt_eval =
+        dynamic_cast<const dune_ftt::DuneFttNNEvaluator*>(ev.get());
+    if (ftt_eval != nullptr) {
+      return ftt_eval->LastHistorySynced();
+    }
+  }
+  return false;
+}
+
+int DuneSearchSession::ftt_root_history_steps() const {
+  for (const auto& ev : evaluators_) {
+    const auto* ftt_eval =
+        dynamic_cast<const dune_ftt::DuneFttNNEvaluator*>(ev.get());
+    if (ftt_eval != nullptr) {
+      return ftt_eval->LastHistorySteps();
+    }
+  }
+  return 0;
 }
 
 // HandleReRootMismatch represents caller desynchronization safety reset boundary.

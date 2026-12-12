@@ -412,6 +412,130 @@ inline FttEvalResult EvaluateStateWithPool(
                            /*advance_pos=*/false, copy_from);
 }
 
+struct ExternalFttObserverStep {
+  std::vector<Action> history;
+  FttStepInput step_input;
+};
+
+struct ExternalFttHistory {
+  Player observer = kInvalidPlayer;
+  std::vector<ExternalFttObserverStep> observer_steps;
+  std::vector<Action> anchor_history;
+  std::string anchor_obs_string;
+  std::unique_ptr<State> anchor_state;
+
+  void Clear() {
+    observer = kInvalidPlayer;
+    observer_steps.clear();
+    anchor_history.clear();
+    anchor_obs_string.clear();
+    anchor_state.reset();
+  }
+
+  bool MatchesTarget(Player target_observer,
+                     const std::vector<Action>& target_hist) const {
+    return anchor_state != nullptr && observer == target_observer &&
+           target_hist.size() >= anchor_history.size() &&
+           std::equal(anchor_history.begin(), anchor_history.end(),
+                      target_hist.begin());
+  }
+};
+
+inline bool PopulateExternalFttHistory(
+    Player observer,
+    const std::vector<const State*>& past_observer_states,
+    const State& anchor_state,
+    ExternalFttHistory* out,
+    bool* out_changed = nullptr) {
+  if (out_changed != nullptr) {
+    *out_changed = false;
+  }
+  if (out == nullptr || observer < 0 || observer >= 4 ||
+      anchor_state.IsTerminal()) {
+    return false;
+  }
+  const auto* anchor_ds =
+      dynamic_cast<const dune_imperium::DuneImperiumState*>(&anchor_state);
+  if (anchor_ds == nullptr) {
+    return false;
+  }
+  const std::vector<Action> anchor_hist = anchor_state.History();
+  const std::string anchor_obs = anchor_state.ObservationString(observer);
+
+  struct FilteredStep {
+    const dune_imperium::DuneImperiumState* ds = nullptr;
+    std::vector<Action> hist;
+  };
+  std::vector<FilteredStep> raw_filtered;
+  raw_filtered.reserve(past_observer_states.size());
+  for (const State* s : past_observer_states) {
+    if (s == nullptr || s->IsTerminal() || s->IsChanceNode() ||
+        s->CurrentPlayer() != observer) {
+      continue;
+    }
+    const auto* ds = dynamic_cast<const dune_imperium::DuneImperiumState*>(s);
+    if (ds == nullptr) {
+      continue;
+    }
+    std::vector<Action> h = s->History();
+    if (h.size() >= anchor_hist.size() ||
+        !std::equal(h.begin(), h.end(), anchor_hist.begin())) {
+      continue;
+    }
+    raw_filtered.push_back({ds, std::move(h)});
+  }
+  std::stable_sort(raw_filtered.begin(), raw_filtered.end(),
+                   [](const FilteredStep& a, const FilteredStep& b) {
+                     return a.hist.size() < b.hist.size();
+                   });
+  std::vector<FilteredStep> filtered;
+  filtered.reserve(raw_filtered.size());
+  for (auto& item : raw_filtered) {
+    if (!filtered.empty() && filtered.back().hist.size() == item.hist.size()) {
+      filtered.back() = std::move(item);
+    } else {
+      filtered.push_back(std::move(item));
+    }
+  }
+
+  bool same = (out->anchor_state != nullptr &&
+               out->observer == observer &&
+               out->anchor_history == anchor_hist &&
+               out->anchor_obs_string == anchor_obs &&
+               out->observer_steps.size() == filtered.size());
+  if (same) {
+    for (size_t i = 0; i < filtered.size(); ++i) {
+      if (out->observer_steps[i].history.size() != filtered[i].hist.size()) {
+        same = false;
+        break;
+      }
+    }
+  }
+  if (same) {
+    return true;
+  }
+
+  out->Clear();
+  out->observer = observer;
+  out->anchor_history = anchor_hist;
+  out->anchor_obs_string = anchor_obs;
+  out->anchor_state = anchor_state.Clone();
+  out->observer_steps.resize(filtered.size());
+
+  dune_semantic::CandidateActionData empty_cands;
+  std::vector<float> v5_obs_buf;
+  for (size_t i = 0; i < filtered.size(); ++i) {
+    out->observer_steps[i].history = std::move(filtered[i].hist);
+    ExtractFttStepInput(*filtered[i].ds, observer, {},
+                        &out->observer_steps[i].step_input,
+                        &empty_cands, &v5_obs_buf);
+  }
+  if (out_changed != nullptr) {
+    *out_changed = true;
+  }
+  return true;
+}
+
 inline bool PredictFttOpponentBeliefsFromHistory(
     const std::shared_ptr<DuneFttActorImpl>& actor,
     const FttConfig& cfg,
@@ -419,7 +543,8 @@ inline bool PredictFttOpponentBeliefsFromHistory(
     torch::ScalarType float_dtype,
     const State& state,
     Player observer,
-    std::array<float, 3 * kFttOpponentBeliefDim>* out_logits) {
+    std::array<float, 3 * kFttOpponentBeliefDim>* out_logits,
+    const ExternalFttHistory* external_history = nullptr) {
   if (!actor || !actor->HasOpponentBeliefHead() || out_logits == nullptr ||
       observer < 0 || observer >= 4) {
     return false;
@@ -434,14 +559,28 @@ inline bool PredictFttOpponentBeliefsFromHistory(
     return false;
   }
 
-  std::unique_ptr<State> replay = game->NewInitialState();
   const std::vector<Action> hist = state.History();
+  const bool use_external =
+      (external_history != nullptr &&
+       external_history->MatchesTarget(observer, hist));
+  std::unique_ptr<State> replay;
   std::vector<FttStepInput> observer_steps;
   observer_steps.reserve(hist.size() + 1);
+  size_t start_replay_idx = 0;
+  if (use_external) {
+    for (const auto& ext_step : external_history->observer_steps) {
+      observer_steps.push_back(ext_step.step_input);
+    }
+    replay = external_history->anchor_state->Clone();
+    start_replay_idx = external_history->anchor_history.size();
+  } else {
+    replay = game->NewInitialState();
+  }
   dune_semantic::CandidateActionData empty_cands;
   std::vector<float> v5_obs;
 
-  for (Action a : hist) {
+  for (size_t idx = start_replay_idx; idx < hist.size(); ++idx) {
+    const Action a = hist[idx];
     if (replay->IsTerminal() ||
         replay->CurrentPlayer() == kSimultaneousPlayerId) {
       return false;
@@ -659,13 +798,57 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
 
   const FttConfig& Config() const { return cfg_; }
 
+  void SetExternalFttHistory(
+      Player observer,
+      const std::vector<const State*>& past_observer_states,
+      const State& anchor_state) {
+    if (observer < 0 || observer >= 4) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    bool changed = false;
+    if (PopulateExternalFttHistory(observer, past_observer_states, anchor_state,
+                                   &external_histories_[observer], &changed) &&
+        changed) {
+      ResetSeatCacheLocked(observer);
+    }
+  }
+
+  void ClearExternalFttHistory() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (int s = 0; s < 4; ++s) {
+      external_histories_[s].Clear();
+      ResetSeatCacheLocked(s);
+    }
+    last_primary_seat_ = kInvalidPlayer;
+  }
+
+  bool LastHistorySynced() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (last_primary_seat_ < 0 || last_primary_seat_ >= 4) {
+      return false;
+    }
+    return seat_synced_valid_[last_primary_seat_];
+  }
+
+  int LastHistorySteps() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (last_primary_seat_ < 0 || last_primary_seat_ >= 4 ||
+        !seat_synced_valid_[last_primary_seat_]) {
+      return 0;
+    }
+    return seat_synced_steps_[last_primary_seat_] + 1;
+  }
+
   bool PredictOpponentBeliefs(
       const State& state,
       Player observer,
       std::array<float, 3 * kFttOpponentBeliefDim>* out_logits) {
     std::lock_guard<std::mutex> lock(mu_);
+    const ExternalFttHistory* ext =
+        (observer >= 0 && observer < 4) ? &external_histories_[observer] : nullptr;
     return PredictFttOpponentBeliefsFromHistory(
-        actor_, cfg_, device_, float_dtype_, state, observer, out_logits);
+        actor_, cfg_, device_, float_dtype_, state, observer, out_logits, ext);
   }
 
  private:
@@ -691,6 +874,8 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
     kv_cache_.ResetSlots({static_cast<int64_t>(player)});
     seat_replay_states_[player].reset();
     seat_replay_histories_[player].clear();
+    seat_synced_valid_[player] = false;
+    seat_synced_steps_[player] = 0;
   }
 
   void SyncSeatKvHistoryLocked(const dune_imperium::DuneImperiumState& dune,
@@ -698,6 +883,10 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
     const int seat = static_cast<int>(player);
     if (seat < 0 || seat >= 4) {
       return;
+    }
+    const bool is_primary = (!dune.IsChanceNode() && dune.CurrentPlayer() == player);
+    if (is_primary) {
+      last_primary_seat_ = player;
     }
     const std::vector<Action> target_hist = dune.History();
     const bool can_extend =
@@ -707,7 +896,24 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
                    seat_replay_histories_[seat].end(), target_hist.begin());
     if (!can_extend) {
       ResetSeatCacheLocked(seat);
-      seat_replay_states_[seat] = dune.GetGame()->NewInitialState();
+      if (external_histories_[seat].MatchesTarget(player, target_hist)) {
+        dune_semantic::CandidateActionData empty_cands;
+        const std::vector<int64_t> empty_fields;
+        for (const auto& ext_step : external_histories_[seat].observer_steps) {
+          FttStepBatch step_batch = PackFttStepBatchToDevice(
+              {&ext_step.step_input}, device_, float_dtype_, &staging_);
+          FttPackedCandidates cands_dev = PackFttCandidatesToDevice(
+              {&empty_cands}, {empty_fields}, device_, float_dtype_, &staging_);
+          (void)actor_->ForwardStep(step_batch, cands_dev, kv_cache_,
+                                    slot_devs_[seat], /*advance_pos=*/true);
+          ++seat_synced_steps_[seat];
+        }
+        seat_replay_states_[seat] =
+            external_histories_[seat].anchor_state->Clone();
+        seat_replay_histories_[seat] = external_histories_[seat].anchor_history;
+      } else {
+        seat_replay_states_[seat] = dune.GetGame()->NewInitialState();
+      }
     }
 
     FttStepInput step_buf;
@@ -757,6 +963,7 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
               {&empty_cands}, {empty_fields}, device_, float_dtype_, &staging_);
           (void)actor_->ForwardStep(step_batch, cands_dev, kv_cache_,
                                     slot_devs_[seat], /*advance_pos=*/true);
+          ++seat_synced_steps_[seat];
         }
         seat_replay_states_[seat]->ApplyAction(a);
       }
@@ -765,9 +972,14 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
 
     if (seat_replay_states_[seat] == nullptr ||
         seat_replay_states_[seat]->IsTerminal() ||
-        seat_replay_states_[seat]->CurrentPlayer() != dune.CurrentPlayer()) {
+        seat_replay_states_[seat]->CurrentPlayer() != dune.CurrentPlayer() ||
+        (!dune.IsChanceNode() &&
+         (seat_replay_states_[seat]->IsChanceNode() ||
+          seat_replay_states_[seat]->LegalActions() != dune.LegalActions()))) {
       ResetSeatCacheLocked(seat);
+      return;
     }
+    seat_synced_valid_[seat] = true;
   }
 
   FttEvalResult EvaluateSingle(const dune_imperium::DuneImperiumState& dune,
@@ -821,8 +1033,12 @@ class DuneFttNNEvaluator : public open_spiel::algorithms::Evaluator {
   std::array<torch::Tensor, 5> slot_devs_;
   std::array<std::unique_ptr<State>, 4> seat_replay_states_;
   std::array<std::vector<Action>, 4> seat_replay_histories_;
+  std::array<ExternalFttHistory, 4> external_histories_;
+  std::array<bool, 4> seat_synced_valid_{{false, false, false, false}};
+  std::array<int, 4> seat_synced_steps_{{0, 0, 0, 0}};
+  Player last_primary_seat_ = kInvalidPlayer;
   FttStagingBuffers staging_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
 };
 
 }  // namespace dune_ftt

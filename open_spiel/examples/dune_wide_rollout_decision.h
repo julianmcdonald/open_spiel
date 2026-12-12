@@ -583,7 +583,9 @@ inline SHStage1GateOutcome EvaluateSHStage1Gate(
     double stage1_elapsed_ms,
     int s1_waves_completed,
     const SHStage2Config& sh_s2_cfg,
-    bool is_combat_or_commit = false) {
+    bool is_combat_or_commit = false,
+    const std::vector<Action>* ordered_candidates = nullptr,
+    const DuneImperiumState* dune = nullptr) {
   SHStage1GateOutcome out;
   out.means = ComputeSHStage1Means(per_candidate_rollouts, r_stage1_done);
   const size_t K = per_candidate_rollouts.size();
@@ -618,9 +620,16 @@ inline SHStage1GateOutcome EvaluateSHStage1Gate(
                          !candidate_priors.empty() &&
                          candidate_priors[0] >= stage1_high_conf_prior_skip &&
                          best_challenger_adv_1 <= 0.05);
+  const bool best_is_combat_pair =
+      (ordered_candidates != nullptr &&
+       ordered_candidates->size() > out.best_c_idx)
+          ? IsHighCertCombatOverridePair(
+                dune, (*ordered_candidates)[0],
+                (*ordered_candidates)[out.best_c_idx])
+          : is_combat_or_commit;
   const bool high_cert_allowed =
       (sh_s2_cfg.high_cert_override_margin > 0.0) &&
-      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+      (!sh_s2_cfg.high_cert_combat_only || best_is_combat_pair);
   if (high_conf_skip && high_cert_allowed && r_stage1_done >= 2 &&
       out.best_c_idx < per_candidate_rollouts.size() &&
       best_challenger_adv_1 >= sh_s2_cfg.high_cert_override_margin) {
@@ -835,7 +844,8 @@ inline PonderChunkResult RunSHPonderChunk(
           pstate.candidate_priors, pstate.prior_penalty,
           stage1_high_conf_prior_skip, full_clock_stage2,
           /*has_deadline=*/false, /*max_time_ms=*/-1.0, pstate.s1_elapsed_ms,
-          /*s1_waves_completed=*/0, sh_s2_cfg, pstate.is_combat_or_commit);
+          /*s1_waves_completed=*/0, sh_s2_cfg, pstate.is_combat_or_commit,
+          &pstate.ordered_candidates, dune);
       pstate.best_c_idx = gate.best_c_idx;
       pstate.second_best_c_idx = gate.second_best_c_idx;
       pstate.activate_3arm = gate.activate_3arm;
@@ -903,7 +913,7 @@ inline PonderChunkResult RunSHPonderChunk(
           pstate.s1_worlds_done, pstate.s2_worlds_done, base_s2_margin_est,
           pstate.prior_penalty[pstate.best_c_idx], pstate.second_best_c_idx,
           pstate.prior_penalty[pstate.second_best_c_idx], sh_s2_cfg,
-          pstate.is_combat_or_commit) ||
+          pstate.is_combat_or_commit, &pstate.ordered_candidates, dune) ||
       pstate.s2_worlds_done >= kMaxPonderStage2Worlds) {
     pstate.s2_converged = true;
   }
@@ -1226,7 +1236,7 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
         per_candidate_rollouts, r_stage1_done, candidate_priors, prior_penalty,
         stage1_high_conf_prior_skip, full_clock_stage2, has_deadline,
         max_time_ms, stage1_elapsed_ms, s1_waves_completed, sh_s2_cfg,
-        is_combat_or_commit);
+        is_combat_or_commit, &ordered_candidates, dune);
     s1_means = gate.means;
     best_c_idx = gate.best_c_idx;
     second_best_c_idx = gate.second_best_c_idx;
@@ -1648,9 +1658,15 @@ inline CompoundSearchDecisionResult SuccessiveHalvingRolloutSearchDecision(
                                  tot_stats.positive_diff_count));
     }
   }
+  const bool final_is_combat_pair =
+      (ordered_candidates.size() > final_best_c_idx)
+          ? IsHighCertCombatOverridePair(
+                dune, ordered_candidates[0],
+                ordered_candidates[final_best_c_idx])
+          : is_combat_or_commit;
   const bool high_cert_allowed =
       (sh_s2_cfg.high_cert_override_margin > 0.0) &&
-      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+      (!sh_s2_cfg.high_cert_combat_only || final_is_combat_pair);
   bool high_cert_override = false;
   if (high_cert_allowed) {
     const double hc_margin =

@@ -227,6 +227,13 @@ ABSL_FLAG(bool, allow_depth_growth, false,
           "When true in init_mode=checkpoint, surgically expand actor (and EMA) "
           "depth from checkpoint num_layers to --num_layers via zero-shock "
           "interleaved identity-initialized blocks and reset optimizer state.");
+ABSL_FLAG(bool, allow_temporal_window_transition, false,
+          "Allow warm-start change of temporal_window (e.g. 32 -> 64) on "
+          "checkpoint resume.");
+ABSL_FLAG(bool, allow_width_growth, false,
+          "When true in init_mode=checkpoint, surgically expand actor (and EMA) "
+          "width (d_model/num_heads/ffn_mult) via zero-shock function-preserving "
+          "growth and reset optimizer state.");
 ABSL_FLAG(double, new_block_lr, 0.0,
           "Optional learning rate for newly inserted depth-growth blocks (<=0 disables).");
 ABSL_FLAG(std::string, new_block_indices, "",
@@ -777,6 +784,26 @@ int main(int argc, char** argv) {
               << ").\n";
     return 1;
   }
+  const int64_t req_temporal_window =
+      static_cast<int64_t>(absl::GetFlag(FLAGS_temporal_window));
+  if (req_temporal_window < 1) {
+    std::cerr << "Fatal: --temporal_window must be >= 1 (got "
+              << req_temporal_window << ").\n";
+    return 1;
+  }
+  const int64_t req_d_model =
+      static_cast<int64_t>(absl::GetFlag(FLAGS_d_model));
+  const int64_t req_num_heads =
+      static_cast<int64_t>(absl::GetFlag(FLAGS_num_heads));
+  const int64_t req_ffn_mult =
+      static_cast<int64_t>(absl::GetFlag(FLAGS_ffn_mult));
+  if (req_d_model < 1 || req_num_heads < 1 || req_ffn_mult < 1 ||
+      (req_d_model % req_num_heads != 0)) {
+    std::cerr << "Fatal: invalid width flags --d_model=" << req_d_model
+              << " --num_heads=" << req_num_heads
+              << " --ffn_mult=" << req_ffn_mult << ".\n";
+    return 1;
+  }
   std::vector<int64_t> parsed_new_block_indices;
   const std::string raw_new_block_indices =
       absl::GetFlag(FLAGS_new_block_indices);
@@ -864,6 +891,7 @@ int main(int argc, char** argv) {
   bool did_future_readout_transition = false;
   bool did_opponent_belief_transition = false;
   bool did_depth_growth = false;
+  bool did_width_growth = false;
 
   if (init_mode == "checkpoint") {
     const std::string model_ckpt = absl::GetFlag(FLAGS_model_checkpoint);
@@ -916,6 +944,79 @@ int main(int argc, char** argv) {
                   << " does not match requested --num_layers=" << req_num_layers
                   << " (pass --allow_depth_growth=true only for strict depth "
                      "expansion).\n";
+        return 1;
+      }
+    }
+
+    if (req_temporal_window != loaded_cfg.temporal_window) {
+      if (loaded_cfg.temporal_window > 1 && req_temporal_window > 1 &&
+          absl::GetFlag(FLAGS_allow_temporal_window_transition)) {
+        actor = open_spiel::dune_ftt::ConvertFttActorTemporalWindow(
+            *actor, req_temporal_window, device);
+        if (ema_actor) {
+          ema_actor = open_spiel::dune_ftt::ConvertFttActorTemporalWindow(
+              *ema_actor, req_temporal_window, device);
+        }
+        ftt_cfg.temporal_window = req_temporal_window;
+        std::cout << "[TemporalWindow] Transitioned actor"
+                  << (ema_actor ? " and EMA" : "")
+                  << " temporal_window from " << loaded_cfg.temporal_window
+                  << " to " << req_temporal_window << ".\n";
+      } else {
+        std::cerr << "Fatal: checkpoint temporal_window="
+                  << loaded_cfg.temporal_window
+                  << " does not match requested --temporal_window="
+                  << req_temporal_window
+                  << " (pass --allow_temporal_window_transition=true only for "
+                     "warm-start window transition with >1 source and "
+                     "target).\n";
+        return 1;
+      }
+    }
+
+    if (req_d_model != loaded_cfg.d_model ||
+        req_num_heads != loaded_cfg.num_heads ||
+        req_ffn_mult != loaded_cfg.ffn_mult) {
+      const bool valid_width_growth =
+          req_d_model >= loaded_cfg.d_model &&
+          req_num_heads >= loaded_cfg.num_heads &&
+          req_ffn_mult >= loaded_cfg.ffn_mult &&
+          (req_d_model > loaded_cfg.d_model ||
+           req_ffn_mult > loaded_cfg.ffn_mult) &&
+          ((req_d_model / req_num_heads) ==
+           (loaded_cfg.d_model / loaded_cfg.num_heads));
+      if (valid_width_growth && absl::GetFlag(FLAGS_allow_width_growth)) {
+        if (ftt_cfg.use_privileged_critic) {
+          std::cerr << "Fatal: --allow_width_growth=true requires "
+                       "--use_privileged_critic=false.\n";
+          return 1;
+        }
+        actor = open_spiel::dune_ftt::ExpandFttActorWidth(
+            *actor, req_d_model, req_num_heads, req_ffn_mult, device);
+        if (ema_actor) {
+          ema_actor = open_spiel::dune_ftt::ExpandFttActorWidth(
+              *ema_actor, req_d_model, req_num_heads, req_ffn_mult, device);
+        }
+        ftt_cfg.d_model = req_d_model;
+        ftt_cfg.num_heads = req_num_heads;
+        ftt_cfg.ffn_mult = req_ffn_mult;
+        did_width_growth = true;
+        std::cout << "[WidthGrowth] Surgically expanded actor"
+                  << (ema_actor ? " and EMA" : "") << " from (d="
+                  << loaded_cfg.d_model << ", H=" << loaded_cfg.num_heads
+                  << ", ffn=" << loaded_cfg.ffn_mult << ") to (d="
+                  << req_d_model << ", H=" << req_num_heads
+                  << ", ffn=" << req_ffn_mult
+                  << ") (zero-shock function-preserving growth).\n";
+      } else {
+        std::cerr << "Fatal: checkpoint width (d_model=" << loaded_cfg.d_model
+                  << ", num_heads=" << loaded_cfg.num_heads
+                  << ", ffn_mult=" << loaded_cfg.ffn_mult
+                  << ") does not match requested (d_model=" << req_d_model
+                  << ", num_heads=" << req_num_heads
+                  << ", ffn_mult=" << req_ffn_mult
+                  << ") (pass --allow_width_growth=true only for strict "
+                     "head_dim-preserving width growth).\n";
         return 1;
       }
     }
@@ -1075,11 +1176,12 @@ int main(int argc, char** argv) {
 
   if (init_mode == "checkpoint") {
     const std::string optim_ckpt = absl::GetFlag(FLAGS_optim_checkpoint);
-    if (did_depth_growth) {
+    if (did_depth_growth || did_width_growth) {
       if (!optim_ckpt.empty()) {
-        std::cout << "[DepthGrowth] Skipping optimizer checkpoint load on "
-                     "depth transition (parameter layout shifted); starting "
-                     "with fresh optimizer moments.\n";
+        std::cout << (did_width_growth ? "[WidthGrowth]" : "[DepthGrowth]")
+                  << " Skipping optimizer checkpoint load on capacity "
+                     "expansion (parameter layout shifted); starting with "
+                     "fresh optimizer moments.\n";
       }
     } else if (!optim_ckpt.empty() && std::filesystem::exists(optim_ckpt)) {
       optimizer.Load(optim_ckpt, did_categorical_transition ||

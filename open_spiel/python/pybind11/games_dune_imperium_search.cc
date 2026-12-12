@@ -230,6 +230,28 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
       .def("set_episode_id", &open_spiel::DuneSearchSession::SetEpisodeId, py::arg("episode_id"))
       .def("set_update_id", &open_spiel::DuneSearchSession::SetUpdateId, py::arg("update_id"))
       .def("reset_session", &open_spiel::DuneSearchSession::ResetSession, py::arg("reason"))
+      .def("set_external_ftt_history",
+           [](open_spiel::DuneSearchSession& self,
+              open_spiel::Player observer,
+              const py::sequence& past_observer_states,
+              const open_spiel::State& anchor_state) {
+             std::vector<const open_spiel::State*> ptrs;
+             ptrs.reserve(py::len(past_observer_states));
+             for (const py::handle item : past_observer_states) {
+               ptrs.push_back(item.is_none()
+                                  ? nullptr
+                                  : item.cast<const open_spiel::State*>());
+             }
+             self.SetExternalFttHistory(observer, ptrs, anchor_state);
+           },
+           py::arg("observer"), py::arg("past_observer_states"),
+           py::arg("anchor_state"))
+      .def("clear_external_ftt_history",
+           &open_spiel::DuneSearchSession::ClearExternalFttHistory)
+      .def("ftt_root_history_synced",
+           &open_spiel::DuneSearchSession::ftt_root_history_synced)
+      .def("ftt_root_history_steps",
+           &open_spiel::DuneSearchSession::ftt_root_history_steps)
       .def("has_active_session", &open_spiel::DuneSearchSession::HasActiveSession)
       .def("get_bot", &open_spiel::DuneSearchSession::GetBot)
       .def("get_short_bot", &open_spiel::DuneSearchSession::GetShortBot)
@@ -274,6 +296,28 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
            py::arg("state"))
       .def("discard_pending_action", &open_spiel::DuneAdaptiveRolloutSession::DiscardPendingAction)
       .def("reset_session", &open_spiel::DuneAdaptiveRolloutSession::ResetSession, py::arg("reason"))
+      .def("set_external_ftt_history",
+           [](open_spiel::DuneAdaptiveRolloutSession& self,
+              open_spiel::Player observer,
+              const py::sequence& past_observer_states,
+              const open_spiel::State& anchor_state) {
+             std::vector<const open_spiel::State*> ptrs;
+             ptrs.reserve(py::len(past_observer_states));
+             for (const py::handle item : past_observer_states) {
+               ptrs.push_back(item.is_none()
+                                  ? nullptr
+                                  : item.cast<const open_spiel::State*>());
+             }
+             self.SetExternalFttHistory(observer, ptrs, anchor_state);
+           },
+           py::arg("observer"), py::arg("past_observer_states"),
+           py::arg("anchor_state"))
+      .def("clear_external_ftt_history",
+           &open_spiel::DuneAdaptiveRolloutSession::ClearExternalFttHistory)
+      .def("ftt_root_history_synced",
+           &open_spiel::DuneAdaptiveRolloutSession::ftt_root_history_synced)
+      .def("ftt_root_history_steps",
+           &open_spiel::DuneAdaptiveRolloutSession::ftt_root_history_steps)
       .def("set_seed", &open_spiel::DuneAdaptiveRolloutSession::set_seed, py::arg("seed"))
       .def("has_active_session", &open_spiel::DuneAdaptiveRolloutSession::HasActiveSession)
       .def_property_readonly("session_new_simulations_completed",
@@ -461,6 +505,12 @@ void RegisterDuneImperiumSearch(py::module_ &di) {
                     &open_spiel::DuneAdaptiveRolloutSession::set_macro_space_min_round)
       .def("set_macro_space_min_round",
            &open_spiel::DuneAdaptiveRolloutSession::set_macro_space_min_round,
+           py::arg("val"))
+      .def_property("macro_space_collision_only",
+                    &open_spiel::DuneAdaptiveRolloutSession::macro_space_collision_only,
+                    &open_spiel::DuneAdaptiveRolloutSession::set_macro_space_collision_only)
+      .def("set_macro_space_collision_only",
+           &open_spiel::DuneAdaptiveRolloutSession::set_macro_space_collision_only,
            py::arg("val"))
       .def_property("enable_endgame_ply2",
                     &open_spiel::DuneAdaptiveRolloutSession::enable_endgame_ply2,

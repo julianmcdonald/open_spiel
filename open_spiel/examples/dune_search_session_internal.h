@@ -49,9 +49,13 @@ struct DuneAdaptiveRolloutSession::Impl {
   std::vector<Action> ftt_root_replay_history;
   Player ftt_root_warmed_player = kInvalidPlayer;
   bool ftt_root_warmed_valid = false;
+  int ftt_root_pre_steps = 0;
+  int ftt_root_warmed_steps = 0;
+  std::array<dune_ftt::ExternalFttHistory, 4> external_ftt_histories;
 
   void SyncFttRootHistory(const State& state, Player hero_player);
   void ClearFttRootHistory();
+  void ClearExternalFttHistory();
 
   explicit Impl(torch::Device dev) : device(dev) {}
 };
@@ -218,6 +222,7 @@ struct AdaptiveRolloutDispatchParams {
   double stage1_high_conf_prior_skip = 0.95;
   bool enable_macro_space_candidates = false;
   int macro_space_min_round = 1;
+  bool macro_space_collision_only = false;
   Action forced_include_action = kInvalidAction;
   bool enable_endgame_ply2 = false;
   bool endgame_ply2_stage2_only = true;
@@ -318,6 +323,15 @@ V1RolloutConfigs BuildV1RolloutConfigs(
     const State& state,
     const AdaptiveRolloutDispatchParams& params);
 
+struct V1MacroFollowupInfo {
+  Action chosen_first_action = kInvalidAction;
+  Action chosen_graft_action = kInvalidAction;
+  Action chosen_second_action = kInvalidAction;
+  double chosen_q = 0.0;
+  int chosen_visits = 0;
+  bool overridden = false;
+};
+
 void RunAdaptiveV1RolloutSearch(
     const State& state,
     const AdaptiveRolloutDispatchParams& params,
@@ -327,7 +341,7 @@ void RunAdaptiveV1RolloutSearch(
     const std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
     BatchedNNEvaluator* prior_eval,
     DuneSearchResult& result,
-    Action& out_chosen_second_action,
+    V1MacroFollowupInfo& out_macro_followup,
     const dune_imperium::ResumableSHPonderState* resume_ponder = nullptr);
 
 void FinalizeTreeReuseOrFallback(

@@ -319,7 +319,8 @@ void PopulateLearnedOpponentBeliefParams(
     const std::vector<std::shared_ptr<dune_ftt::DuneFttBatchedEvaluator>>&
         ftt_coordinators,
     const torch::Device& device,
-    dune_search_session_internal::AdaptiveRolloutDispatchParams* params) {
+    dune_search_session_internal::AdaptiveRolloutDispatchParams* params,
+    const dune_ftt::ExternalFttHistory* external_history = nullptr) {
   const bool active = ShouldUseLearnedOpponentBelief(
       state, enable_learned_belief, learned_belief_min_round,
       learned_belief_on_purchases);
@@ -341,7 +342,7 @@ void PopulateLearnedOpponentBeliefParams(
   params->has_learned_belief_logits =
       dune_ftt::PredictFttOpponentBeliefsFromHistory(
           ftt_actor, ftt_cfg, device, dtype, state, p,
-          &params->learned_belief_logits);
+          &params->learned_belief_logits, external_history);
 }
 
 dune_search_session_internal::AdaptiveRolloutDispatchParams
@@ -379,6 +380,7 @@ DuneAdaptiveRolloutSession::BuildAdaptiveV1DispatchParams(
   params.stage1_high_conf_prior_skip = stage1_high_conf_prior_skip_;
   params.enable_macro_space_candidates = enable_macro_space_candidates_;
   params.macro_space_min_round = macro_space_min_round_;
+  params.macro_space_collision_only = macro_space_collision_only_;
   params.forced_include_action = forced_include_action;
   params.enable_endgame_ply2 = enable_endgame_ply2_;
   params.endgame_ply2_stage2_only = endgame_ply2_stage2_only_;
@@ -466,7 +468,8 @@ PonderStepResult DuneAdaptiveRolloutSession::PonderStep(
   PopulateLearnedOpponentBeliefParams(
       state, p, enable_learned_opponent_belief_, learned_belief_min_round_,
       learned_belief_on_purchases_, is_ftt_, impl_->ftt_actor,
-      impl_->ftt_coordinators, impl_->device, &params);
+      impl_->ftt_coordinators, impl_->device, &params,
+      (p >= 0 && p < 4) ? &impl_->external_ftt_histories[p] : nullptr);
   const auto cfgs =
       dune_search_session_internal::BuildV1RolloutConfigs(state, params);
   const auto chunk_res = dune_imperium::RunSHPonderChunk(
@@ -650,6 +653,70 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
         }
       }
     }
+  }
+
+  if (!cached_macro_followups_.empty() &&
+      (p != cached_macro_followup_player_ ||
+       dune_state.GetCurrentRound() != cached_macro_followup_round_)) {
+    cached_macro_followups_.clear();
+    cached_macro_followup_player_ = kInvalidPlayer;
+    cached_macro_followup_round_ = -1;
+  }
+
+  if (!search_v2_ && enable_macro_space_candidates_ &&
+      !cached_macro_followups_.empty()) {
+    const auto& cur_hist = state.History();
+    for (const auto& step : cached_macro_followups_) {
+      if (step.expected_history == cur_hist) {
+        auto leg_it = std::find(legal.begin(), legal.end(), step.action);
+        if (leg_it != legal.end()) {
+          const Action hit_action = step.action;
+          const double hit_q = step.q;
+          const int hit_visits = step.visits;
+
+          result.diagnostics.selected_action = hit_action;
+          result.diagnostics.mcts_proposed_action = hit_action;
+          result.diagnostics.mcts_overrode_raw = (hit_action != raw_action);
+          result.diagnostics.search_accepted = (hit_action != raw_action);
+          result.simulations_completed = 0;
+          result.used_fallback = false;
+          result.fallback_reason = "none";
+          result.diagnostics.fallback_reason = "none";
+          result.diagnostics.termination_reason = "macro_followup_cache";
+          result.policy = raw_prior;
+
+          const size_t chosen_idx = std::distance(legal.begin(), leg_it);
+          result.diagnostics.q_values[chosen_idx] = hit_q;
+          result.diagnostics.visit_counts[chosen_idx] = hit_visits;
+
+          result.diagnostics.total_root_visits = hit_visits;
+          result.diagnostics.num_covered_actions = 1;
+
+          const auto t_end = std::chrono::steady_clock::now();
+          const double elapsed_ms =
+              std::chrono::duration<double, std::milli>(t_end - t_start).count();
+          result.elapsed_time_ms = elapsed_ms;
+          result.diagnostics.elapsed_search_time_ms = elapsed_ms;
+          session_elapsed_time_ms_ += elapsed_ms;
+          turn_elapsed_search_time_ms_ += elapsed_ms;
+
+          last_search_state_ = state.Clone();
+          last_search_result_ = result;
+          has_pending_commit_ = true;
+          return result;
+        }
+      }
+    }
+  }
+
+  const bool is_select_card_step =
+      !legal.empty() &&
+      std::any_of(legal.begin(), legal.end(),
+                  dune_imperium::IsSelectAgentCardAction);
+  if (is_select_card_step && !cached_macro_followups_.empty()) {
+    cached_macro_followups_.clear();
+    cached_macro_followup_player_ = kInvalidPlayer;
+    cached_macro_followup_round_ = -1;
   }
 
   bool is_leader = (dune_state.phase() == dune_imperium::GamePhase::kLeaderDraft ||
@@ -855,7 +922,8 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               state, p, enable_learned_opponent_belief_,
               learned_belief_min_round_, learned_belief_on_purchases_, is_ftt_,
               impl_->ftt_actor, impl_->ftt_coordinators, impl_->device,
-              &params);
+              &params,
+              (p >= 0 && p < 4) ? &impl_->external_ftt_histories[p] : nullptr);
 
           if (search_v2_) {
             if (is_agent_primary_joint) {
@@ -911,18 +979,75 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
               impl_->tree = std::move(*cached_ponder->tree);
               impl_->tree.RebindPublicCardKnowledgeWithoutReset(state);
             }
-            Action chosen_second_action = kInvalidAction;
+            dune_search_session_internal::V1MacroFollowupInfo macro_info;
             dune_search_session_internal::RunAdaptiveV1RolloutSearch(
                 state, params, legal, effective_prior, &(impl_->tree),
                 ActiveRolloutEvaluators(), impl_->evaluators.front().get(),
-                result, chosen_second_action, cached_ponder.get());
-            bool is_select_card_step = !legal.empty() &&
-                std::any_of(legal.begin(), legal.end(),
-                            dune_imperium::IsSelectAgentCardAction);
+                result, macro_info, cached_ponder.get());
+            bool populated_non_greedy_macro = false;
             if (enable_macro_space_candidates_ && is_select_card_step &&
-                chosen_second_action != kInvalidAction &&
+                macro_info.overridden &&
+                macro_info.chosen_second_action != kInvalidAction &&
+                !result.used_fallback &&
                 !cancel_requested_.load(std::memory_order_relaxed)) {
-              pending_macro_space_hint_ = chosen_second_action;
+              auto s_check = state.Clone();
+              auto is_legal_in = [](const State& s, Action a) {
+                const auto leg = s.LegalActions();
+                return std::find(leg.begin(), leg.end(), a) != leg.end();
+              };
+              if (is_legal_in(*s_check, macro_info.chosen_first_action)) {
+                s_check->ApplyAction(macro_info.chosen_first_action);
+                bool graft_ok = true;
+                if (macro_info.chosen_graft_action != kInvalidAction) {
+                  if (!s_check->IsTerminal() && !s_check->IsChanceNode() &&
+                      s_check->CurrentPlayer() == p &&
+                      is_legal_in(*s_check, macro_info.chosen_graft_action)) {
+                    s_check->ApplyAction(macro_info.chosen_graft_action);
+                  } else {
+                    graft_ok = false;
+                  }
+                }
+                if (graft_ok && !s_check->IsTerminal() &&
+                    !s_check->IsChanceNode() &&
+                    s_check->CurrentPlayer() == p) {
+                  const auto l_space = s_check->LegalActions();
+                  if (!l_space.empty() &&
+                      std::all_of(l_space.begin(), l_space.end(),
+                                  dune_imperium::IsBoardSpaceAction) &&
+                      std::find(l_space.begin(), l_space.end(),
+                                macro_info.chosen_second_action) !=
+                          l_space.end()) {
+                    const Action greedy_space = dune_imperium::PickGreedyAction(
+                        impl_->evaluators.front()->Prior(*s_check), l_space);
+                    if (macro_info.chosen_second_action != greedy_space) {
+                      cached_macro_followup_round_ =
+                          dune_state.GetCurrentRound();
+                      cached_macro_followup_player_ = p;
+                      cached_macro_followups_.clear();
+                      auto hist_step = state.History();
+                      hist_step.push_back(macro_info.chosen_first_action);
+                      if (macro_info.chosen_graft_action != kInvalidAction) {
+                        cached_macro_followups_.push_back(
+                            {hist_step, macro_info.chosen_graft_action,
+                             macro_info.chosen_q, macro_info.chosen_visits});
+                        hist_step.push_back(macro_info.chosen_graft_action);
+                      }
+                      cached_macro_followups_.push_back(
+                          {hist_step, macro_info.chosen_second_action,
+                           macro_info.chosen_q, macro_info.chosen_visits});
+                      pending_macro_space_hint_ =
+                          macro_info.chosen_second_action;
+                      populated_non_greedy_macro = true;
+                    }
+                  }
+                }
+              }
+            }
+            if (is_select_card_step && !populated_non_greedy_macro) {
+              cached_macro_followups_.clear();
+              cached_macro_followup_player_ = kInvalidPlayer;
+              cached_macro_followup_round_ = -1;
+              pending_macro_space_hint_ = kInvalidAction;
             }
           }
         }
@@ -994,7 +1119,9 @@ DuneSearchResult DuneAdaptiveRolloutSession::Search(const State& state,
             belief_logits{};
         if (dune_ftt::PredictFttOpponentBeliefsFromHistory(
                 impl_->ftt_actor, ftt_cfg, impl_->device, dtype, state, p,
-                &belief_logits)) {
+                &belief_logits,
+                (p >= 0 && p < 4) ? &impl_->external_ftt_histories[p]
+                                  : nullptr)) {
           subgame_belief_cfg.has_learned_logits = true;
           subgame_belief_cfg.learned_logits = belief_logits;
         }

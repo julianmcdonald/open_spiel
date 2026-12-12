@@ -168,6 +168,7 @@ inline bool IsSelectAgentCardAction(Action a) {
 struct MacroSpaceConfig {
   bool enabled = false;
   int min_round = 1;
+  bool collision_only = false;
 };
 
 inline bool IsRescuableOptionalAbilityAction(Action a, bool is_buy_state) {

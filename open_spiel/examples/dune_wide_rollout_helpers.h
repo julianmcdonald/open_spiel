@@ -188,6 +188,26 @@ inline bool IsCombatOrCommitState(const DuneImperiumState* dune,
          IsCombatCommitState(legal);
 }
 
+inline bool IsHighCertCombatOverrideAction(const DuneImperiumState* dune,
+                                           Action action) {
+  if (IsCombatCommitAction(action)) {
+    return true;
+  }
+  if (dune != nullptr && dune->phase() == GamePhase::kCombat) {
+    return action != kActionFamilyAtomics &&
+           action != kActionLeaderPeekPaul &&
+           !IsConvertSpecimenAction(action);
+  }
+  return false;
+}
+
+inline bool IsHighCertCombatOverridePair(const DuneImperiumState* dune,
+                                         Action raw_action,
+                                         Action cand_action) {
+  return IsHighCertCombatOverrideAction(dune, raw_action) &&
+         IsHighCertCombatOverrideAction(dune, cand_action);
+}
+
 inline double ResolveHybridTerminalAlpha(
     const State& state,
     const DuneImperiumState* dune,
@@ -214,7 +234,9 @@ inline std::unordered_map<Action, Action> ComputeDominatedCombatCommitRemap(
     Player p,
     const std::vector<Action>& legal) {
   std::unordered_map<Action, Action> remap;
-  if (p < 0 || p >= kNumPlayers || dune.PendingCombatCommitPlayer() != p) {
+  if (p < 0 || p >= kNumPlayers ||
+      dune.phase() != GamePhase::kAgentTurns ||
+      dune.PendingCombatCommitPlayer() != p) {
     return remap;
   }
 
@@ -242,9 +264,13 @@ inline std::unordered_map<Action, Action> ComputeDominatedCombatCommitRemap(
   }
 
   // Every opponent must have completely finished their round turns.
+  // Note: reveal_done_ is only flipped inside FinishRevealTurns() once all 4
+  // players have revealed. During kAgentTurns, an opponent with revealed_[opp]
+  // who is no longer the active reveal-turn owner (!IsPlayerInRevealTurn(opp))
+  // cannot act again this round unless they have a pending extra agent turn.
   for (int opp = 0; opp < kNumPlayers; ++opp) {
     if (opp == p) continue;
-    if (!dune.IsPlayerRevealed(opp) || !dune.IsPlayerRevealDone(opp) ||
+    if (!dune.IsPlayerRevealed(opp) || dune.IsPlayerInRevealTurn(opp) ||
         dune.PendingExtraAgentTurnPlayer() == opp) {
       return remap;
     }
@@ -869,9 +895,49 @@ inline void ExpandMacroSpaceCandidates(
     return;
   }
   const size_t K_base = ordered_candidates.size();
+  const int agents_available = dune->AgentsAvailable(search_player);
+  std::unordered_set<Action> claimed_spaces;
   int num_extra_macros = 0;
-  const size_t check_k = std::min<size_t>(3, K_base);
-  for (size_t c = 0; c < check_k; ++c) {
+  int agent_cards_checked = 0;
+
+  size_t first_card_idx = static_cast<size_t>(-1);
+  Action first_card_action = kInvalidAction;
+  Action first_card_graft = kInvalidAction;
+  Action first_card_greedy_space = kInvalidAction;
+  double first_card_orig_prior = 0.0;
+  std::vector<std::pair<Action, double>> first_card_sorted_spaces;
+  bool first_card_expanded = false;
+  bool first_card_space_has_backup = false;
+
+  struct AltSpaceMatch {
+    bool found = false;
+    Action space = kInvalidAction;
+    double p_alt = 0.0;
+    double p_cond = 0.0;
+  };
+  auto find_first_unclaimed_alt =
+      [&](const std::vector<std::pair<Action, double>>& sorted_spaces) {
+        AltSpaceMatch match;
+        double unclaimed_mass = 0.0;
+        for (size_t s = 1; s < sorted_spaces.size(); ++s) {
+          const Action cand_space = sorted_spaces[s].first;
+          const double p_cand = sorted_spaces[s].second;
+          if (claimed_spaces.count(cand_space) == 0) {
+            unclaimed_mass += p_cand;
+            if (!match.found) {
+              match.found = true;
+              match.space = cand_space;
+              match.p_alt = p_cand;
+            }
+          }
+        }
+        if (unclaimed_mass > 1e-9) {
+          match.p_cond = match.p_alt / unclaimed_mass;
+        }
+        return match;
+      };
+
+  for (size_t c = 0; c < K_base && agent_cards_checked < 3; ++c) {
     Action a_c = ordered_candidates[c];
     auto s1 = state.Clone();
     s1->ApplyAction(a_c);
@@ -901,30 +967,111 @@ inline void ExpandMacroSpaceCandidates(
       }
     }
 
-    if (s_space != nullptr && l_space.size() >= 2) {
+    if (s_space != nullptr && !l_space.empty()) {
+      ++agent_cards_checked;
+      const double orig_card_prior = candidate_priors[c];
+      if (l_space.size() == 1) {
+        const Action only_space = l_space[0];
+        graft_actions[c] = g_0;
+        second_actions[c] = only_space;
+        if (first_card_idx == static_cast<size_t>(-1)) {
+          first_card_idx = c;
+          first_card_action = a_c;
+          first_card_graft = g_0;
+          first_card_greedy_space = only_space;
+          first_card_orig_prior = orig_card_prior;
+        } else if (only_space == first_card_greedy_space) {
+          first_card_space_has_backup = true;
+        }
+        claimed_spaces.insert(only_space);
+        continue;
+      }
+
       ActionsAndProbs prior_space = prior_eval->Prior(*s_space);
       auto sorted_spaces = GetSortedCandidatesByPrior(prior_space, l_space);
       if (!sorted_spaces.empty()) {
         Action space_greedy = sorted_spaces[0].first;
         graft_actions[c] = g_0;
         second_actions[c] = space_greedy;
-
-        if (c == 0 && sorted_spaces.size() >= 2 && sorted_spaces[1].second >= 0.08) {
-          candidate_priors[0] = std::min(candidate_priors[0], 0.90);
+        const bool collides_with_higher = (claimed_spaces.count(space_greedy) > 0);
+        if (first_card_idx == static_cast<size_t>(-1)) {
+          first_card_idx = c;
+          first_card_action = a_c;
+          first_card_graft = g_0;
+          first_card_greedy_space = space_greedy;
+          first_card_orig_prior = orig_card_prior;
+          first_card_sorted_spaces = sorted_spaces;
+        } else if (space_greedy == first_card_greedy_space) {
+          first_card_space_has_backup = true;
         }
+        claimed_spaces.insert(space_greedy);
 
-        if (num_extra_macros < 2 && ordered_candidates.size() < 7 && sorted_spaces.size() >= 2) {
-          Action space_alt = sorted_spaces[1].first;
-          double p_space_alt = sorted_spaces[1].second;
-          if (p_space_alt >= 0.06 && (candidate_priors[c] * p_space_alt) >= 0.015) {
+        const AltSpaceMatch alt = find_first_unclaimed_alt(sorted_spaces);
+        if (!macro_cfg.collision_only) {
+          if (c == 0 && sorted_spaces.size() >= 2 && sorted_spaces[1].second >= 0.08) {
+            candidate_priors[0] = std::min(candidate_priors[0], 0.90);
+          }
+          if (alt.found && num_extra_macros < 2 && ordered_candidates.size() < 7 &&
+              alt.p_alt >= 0.06 && (orig_card_prior * alt.p_alt) >= 0.015) {
             ordered_candidates.push_back(a_c);
             graft_actions.push_back(g_0);
-            second_actions.push_back(space_alt);
-            candidate_priors.push_back(candidate_priors[c] * p_space_alt);
-            num_extra_macros++;
+            second_actions.push_back(alt.space);
+            candidate_priors.push_back(orig_card_prior * alt.p_alt);
+            claimed_spaces.insert(alt.space);
+            ++num_extra_macros;
+            if (c == first_card_idx) {
+              first_card_expanded = true;
+            }
+          }
+        } else {
+          const bool collision_trigger =
+              collides_with_higher &&
+              ((alt.p_alt >= 0.05 && (orig_card_prior * alt.p_alt) >= 0.010) ||
+               (agents_available >= 2 && alt.p_alt >= 1e-5 &&
+                alt.p_cond >= 0.35 && orig_card_prior >= 0.03));
+          const bool strong_alt_trigger =
+              (alt.p_alt >= 0.20 && (orig_card_prior * alt.p_alt) >= 0.030);
+          if (alt.found && num_extra_macros < 2 && ordered_candidates.size() < 7 &&
+              (collision_trigger || strong_alt_trigger)) {
+            ordered_candidates.push_back(a_c);
+            graft_actions.push_back(g_0);
+            second_actions.push_back(alt.space);
+            candidate_priors.push_back(orig_card_prior * alt.p_alt);
+            claimed_spaces.insert(alt.space);
+            ++num_extra_macros;
+            if (c == first_card_idx) {
+              first_card_expanded = true;
+            }
+            if (c == 0) {
+              candidate_priors[0] = std::min(candidate_priors[0], 0.90);
+            }
+          }
+          if (c == 0 && sorted_spaces.size() >= 2 && sorted_spaces[1].second >= 0.20) {
+            candidate_priors[0] = std::min(candidate_priors[0], 0.90);
           }
         }
       }
+    }
+  }
+
+  // Backup-delay pass: when a player still has >= 2 agents and Card 1+ has a
+  // backup route onto Card 0's greedy space, search Card 0 with an unclaimed alt
+  // space on Turn 1 so the engine can delay the uncontested space to Turn 2.
+  if (macro_cfg.collision_only && agents_available >= 2 &&
+      first_card_idx == 0 && first_card_space_has_backup &&
+      !first_card_expanded && num_extra_macros < 2 &&
+      ordered_candidates.size() < 7 && first_card_sorted_spaces.size() >= 2) {
+    const AltSpaceMatch alt = find_first_unclaimed_alt(first_card_sorted_spaces);
+    if (alt.found &&
+        ((alt.p_alt >= 0.05 && (first_card_orig_prior * alt.p_alt) >= 0.010) ||
+         (alt.p_alt >= 1e-5 && alt.p_cond >= 0.35))) {
+      ordered_candidates.push_back(first_card_action);
+      graft_actions.push_back(first_card_graft);
+      second_actions.push_back(alt.space);
+      candidate_priors.push_back(first_card_orig_prior * alt.p_alt);
+      claimed_spaces.insert(alt.space);
+      ++num_extra_macros;
+      candidate_priors[0] = std::min(candidate_priors[0], 0.90);
     }
   }
 }
@@ -1327,7 +1474,9 @@ inline bool ShouldEarlyStopTwoArmStage2(
     size_t second_best_c_idx,
     double prior_penalty_second,
     const SHStage2Config& sh_s2_cfg,
-    bool is_combat_or_commit = false) {
+    bool is_combat_or_commit = false,
+    const std::vector<Action>* ordered_candidates = nullptr,
+    const DuneImperiumState* dune = nullptr) {
   const int early_stop_min_worlds =
       std::max(2, sh_s2_cfg.stage2_early_stop_min_worlds);
   if (stage2_cands.size() != 2 || s2_done < early_stop_min_worlds) {
@@ -1337,9 +1486,16 @@ inline bool ShouldEarlyStopTwoArmStage2(
   const double eff_prior_pen =
       (active_cand == second_best_c_idx) ? prior_penalty_second : prior_penalty_best;
   const double s2_margin_est = base_s2_margin_est + eff_prior_pen;
+  const bool active_is_combat_pair =
+      (ordered_candidates != nullptr &&
+       ordered_candidates->size() > active_cand)
+          ? IsHighCertCombatOverridePair(
+                dune, (*ordered_candidates)[0],
+                (*ordered_candidates)[active_cand])
+          : is_combat_or_commit;
   const bool high_cert_allowed =
       (sh_s2_cfg.high_cert_override_margin > 0.0) &&
-      (!sh_s2_cfg.high_cert_combat_only || is_combat_or_commit);
+      (!sh_s2_cfg.high_cert_combat_only || active_is_combat_pair);
   const double futility_margin_est = high_cert_allowed
       ? std::min(s2_margin_est,
                  sh_s2_cfg.high_cert_override_margin + eff_prior_pen)
@@ -1664,7 +1820,8 @@ inline void RunSHStage2ClockedWaves(
     if (ShouldEarlyStopTwoArmStage2(
             stage2_cands, per_candidate_rollouts, r_stage1_done, s2_done_now,
             base_s2_margin_est, prior_penalty_best, second_best_c_idx,
-            prior_penalty_second, sh_s2_cfg, is_combat_or_commit)) {
+            prior_penalty_second, sh_s2_cfg, is_combat_or_commit,
+            &ordered_candidates, dune)) {
       break;
     }
     const double rem_ms = std::max(0.0, 0.955 * max_time_ms - total_elapsed_ms);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -712,6 +713,297 @@ std::shared_ptr<DuneFttActorImpl> ConvertFttActorToOpponentBelief(
       item.value().copy_(
           src_b->to(item.value().device(), item.value().scalar_type()));
     }
+  }
+
+  dst->InvalidateInferenceCache();
+  return dst;
+}
+
+std::shared_ptr<DuneFttActorImpl> ConvertFttActorTemporalWindow(
+    const DuneFttActorImpl& src, int64_t target_temporal_window,
+    torch::Device device) {
+  TORCH_CHECK(
+      src.cfg_.temporal_window > 1,
+      "ConvertFttActorTemporalWindow requires src temporal_window > 1, got ",
+      src.cfg_.temporal_window);
+  TORCH_CHECK(
+      target_temporal_window > 1,
+      "ConvertFttActorTemporalWindow requires target_temporal_window > 1, got ",
+      target_temporal_window);
+  TORCH_CHECK(
+      target_temporal_window != src.cfg_.temporal_window,
+      "ConvertFttActorTemporalWindow requires target_temporal_window (",
+      target_temporal_window, ") != src temporal_window (",
+      src.cfg_.temporal_window, ")");
+
+  FttConfig dst_cfg = src.cfg_;
+  dst_cfg.temporal_window = target_temporal_window;
+
+  auto dst = std::make_shared<DuneFttActorImpl>(dst_cfg);
+  dst->to(device);
+  {
+    torch::NoGradGuard no_grad;
+    CopyNamedModuleParams(src, *dst);
+  }
+  dst->InvalidateInferenceCache();
+  return dst;
+}
+
+std::shared_ptr<DuneFttActorImpl> ExpandFttActorWidth(
+    const DuneFttActorImpl& src, int64_t target_d_model,
+    int64_t target_num_heads, int64_t target_ffn_mult, torch::Device device) {
+  TORCH_CHECK(src.cfg_.num_layers >= 1 && src.blocks &&
+                  static_cast<int64_t>(src.blocks->size()) ==
+                      src.cfg_.num_layers,
+              "ExpandFttActorWidth requires a valid source actor with >= 1 layer");
+  TORCH_CHECK(target_d_model >= src.cfg_.d_model &&
+                  target_num_heads >= src.cfg_.num_heads &&
+                  target_ffn_mult >= src.cfg_.ffn_mult,
+              "ExpandFttActorWidth requires non-decreasing target dimensions "
+              "(d_model ",
+              src.cfg_.d_model, " -> ", target_d_model, ", num_heads ",
+              src.cfg_.num_heads, " -> ", target_num_heads, ", ffn_mult ",
+              src.cfg_.ffn_mult, " -> ", target_ffn_mult, ")");
+  TORCH_CHECK(target_d_model > src.cfg_.d_model ||
+                  target_ffn_mult > src.cfg_.ffn_mult,
+              "ExpandFttActorWidth requires strictly larger target d_model or "
+              "ffn_mult");
+  TORCH_CHECK(target_d_model > 0 && target_num_heads > 0 &&
+                  target_d_model % target_num_heads == 0,
+              "ExpandFttActorWidth requires positive target_d_model (",
+              target_d_model, ") divisible by target_num_heads (",
+              target_num_heads, ")");
+  const int64_t src_head_dim = src.cfg_.d_model / src.cfg_.num_heads;
+  const int64_t dst_head_dim = target_d_model / target_num_heads;
+  TORCH_CHECK(dst_head_dim == src_head_dim,
+              "ExpandFttActorWidth must preserve head_dim (", src_head_dim,
+              " vs ", dst_head_dim, ")");
+
+  FttConfig dst_cfg = src.cfg_;
+  dst_cfg.d_model = target_d_model;
+  dst_cfg.num_heads = target_num_heads;
+  dst_cfg.ffn_mult = target_ffn_mult;
+
+  auto dst = std::make_shared<DuneFttActorImpl>(dst_cfg);
+  dst->to(device);
+
+  const int64_t src_d = src.cfg_.d_model;
+  const int64_t dst_d = target_d_model;
+  const int64_t src_ffn = src_d * src.cfg_.ffn_mult;
+  const float norm_scale = static_cast<float>(
+      std::sqrt(static_cast<double>(src_d) / static_cast<double>(dst_d)));
+
+  auto copy_tensor = [](torch::Tensor dst_t, const torch::Tensor& src_t) {
+    dst_t.copy_(src_t.to(dst_t.device(), dst_t.scalar_type()));
+  };
+  auto copy_wide_out_linear = [&](const torch::nn::Linear& s_lin,
+                                  torch::nn::Linear& d_lin) {
+    d_lin->weight.zero_();
+    copy_tensor(d_lin->weight.narrow(0, 0, src_d), s_lin->weight);
+    if (d_lin->bias.defined()) {
+      d_lin->bias.zero_();
+      if (s_lin->bias.defined()) {
+        copy_tensor(d_lin->bias.narrow(0, 0, src_d), s_lin->bias);
+      }
+    }
+  };
+  auto copy_rmsnorm = [&](const RmsNorm& s_norm, RmsNorm& d_norm) {
+    d_norm->weight.fill_(1.0f);
+    torch::Tensor scaled =
+        (s_norm->weight.to(d_norm->weight.device(), torch::kFloat32) *
+         norm_scale)
+            .to(d_norm->weight.scalar_type());
+    d_norm->weight.narrow(0, 0, src_d).copy_(scaled);
+  };
+  auto copy_attn = [&](const torch::nn::Linear& s_q, const torch::nn::Linear& s_k,
+                       const torch::nn::Linear& s_v, const torch::nn::Linear& s_o,
+                       torch::nn::Linear& d_q, torch::nn::Linear& d_k,
+                       torch::nn::Linear& d_v, torch::nn::Linear& d_o) {
+    auto copy_qkv_proj = [&](const torch::nn::Linear& sl, torch::nn::Linear& dl) {
+      copy_tensor(dl->weight.narrow(0, 0, src_d).narrow(1, 0, src_d),
+                  sl->weight);
+      if (dl->bias.defined() && sl->bias.defined()) {
+        copy_tensor(dl->bias.narrow(0, 0, src_d), sl->bias);
+      }
+    };
+    copy_qkv_proj(s_q, d_q);
+    copy_qkv_proj(s_k, d_k);
+    copy_qkv_proj(s_v, d_v);
+
+    d_o->weight.zero_();
+    copy_tensor(d_o->weight.narrow(0, 0, src_d).narrow(1, 0, src_d),
+                s_o->weight);
+    if (d_o->bias.defined()) {
+      d_o->bias.zero_();
+      if (s_o->bias.defined()) {
+        copy_tensor(d_o->bias.narrow(0, 0, src_d), s_o->bias);
+      }
+    }
+  };
+
+  {
+    torch::NoGradGuard no_grad;
+    // 1. Encoder: exact copy for unchanged entity_embed_dim tables/projs,
+    // zero-padded output slice for per-field projections and field_pos_emb.
+    CopyNamedModuleParams(*src.encoder->card_emb, *dst->encoder->card_emb);
+    CopyNamedModuleParams(*src.encoder->intrigue_emb,
+                          *dst->encoder->intrigue_emb);
+    CopyNamedModuleParams(*src.encoder->tech_emb, *dst->encoder->tech_emb);
+    CopyNamedModuleParams(*src.encoder->space_emb, *dst->encoder->space_emb);
+    CopyNamedModuleParams(*src.encoder->conflict_emb,
+                          *dst->encoder->conflict_emb);
+    CopyNamedModuleParams(*src.encoder->leader_emb, *dst->encoder->leader_emb);
+
+    CopyNamedModuleParams(*src.encoder->card_content_proj,
+                          *dst->encoder->card_content_proj);
+    CopyNamedModuleParams(*src.encoder->intrigue_content_proj,
+                          *dst->encoder->intrigue_content_proj);
+    CopyNamedModuleParams(*src.encoder->tech_content_proj,
+                          *dst->encoder->tech_content_proj);
+    CopyNamedModuleParams(*src.encoder->space_content_proj,
+                          *dst->encoder->space_content_proj);
+    CopyNamedModuleParams(*src.encoder->conflict_content_proj,
+                          *dst->encoder->conflict_content_proj);
+
+    copy_tensor(dst->encoder->card_content_table,
+                src.encoder->card_content_table);
+    copy_tensor(dst->encoder->intrigue_content_table,
+                src.encoder->intrigue_content_table);
+    copy_tensor(dst->encoder->tech_content_table,
+                src.encoder->tech_content_table);
+    copy_tensor(dst->encoder->space_content_table,
+                src.encoder->space_content_table);
+    copy_tensor(dst->encoder->conflict_content_table,
+                src.encoder->conflict_content_table);
+
+    copy_wide_out_linear(src.encoder->self_player_proj,
+                         dst->encoder->self_player_proj);
+    copy_wide_out_linear(src.encoder->opp_player_proj,
+                         dst->encoder->opp_player_proj);
+    copy_wide_out_linear(src.encoder->space_proj, dst->encoder->space_proj);
+    copy_wide_out_linear(src.encoder->market_proj, dst->encoder->market_proj);
+    copy_wide_out_linear(src.encoder->reserve_proj, dst->encoder->reserve_proj);
+    copy_wide_out_linear(src.encoder->tleilaxu_proj,
+                         dst->encoder->tleilaxu_proj);
+    copy_wide_out_linear(src.encoder->tech_proj, dst->encoder->tech_proj);
+    copy_wide_out_linear(src.encoder->faction_proj, dst->encoder->faction_proj);
+    copy_wide_out_linear(src.encoder->conflict_proj,
+                         dst->encoder->conflict_proj);
+    copy_wide_out_linear(src.encoder->hand_proj, dst->encoder->hand_proj);
+    copy_wide_out_linear(src.encoder->intrigue_proj,
+                         dst->encoder->intrigue_proj);
+    copy_wide_out_linear(src.encoder->global_proj, dst->encoder->global_proj);
+
+    dst->encoder->field_pos_emb.zero_();
+    copy_tensor(dst->encoder->field_pos_emb.narrow(1, 0, src_d),
+                src.encoder->field_pos_emb);
+
+    // 2. Transformer blocks.
+    for (int64_t l = 0; l < src.cfg_.num_layers; ++l) {
+      auto sb = src.blocks->ptr<FttBlockImpl>(l);
+      auto db = dst->blocks->ptr<FttBlockImpl>(l);
+      if (sb->has_temporal_ && db->has_temporal_) {
+        copy_rmsnorm(sb->norm1, db->norm1);
+        copy_attn(sb->temporal_attn->q_proj, sb->temporal_attn->k_proj,
+                  sb->temporal_attn->v_proj, sb->temporal_attn->o_proj,
+                  db->temporal_attn->q_proj, db->temporal_attn->k_proj,
+                  db->temporal_attn->v_proj, db->temporal_attn->o_proj);
+        CopyNamedModuleParams(*sb->temporal_attn->rope,
+                              *db->temporal_attn->rope);
+      }
+      copy_rmsnorm(sb->norm2, db->norm2);
+      copy_attn(sb->field_attn->q_proj, sb->field_attn->k_proj,
+                sb->field_attn->v_proj, sb->field_attn->o_proj,
+                db->field_attn->q_proj, db->field_attn->k_proj,
+                db->field_attn->v_proj, db->field_attn->o_proj);
+      copy_rmsnorm(sb->norm3, db->norm3);
+      copy_tensor(
+          db->ffn->w_gate->weight.narrow(0, 0, src_ffn).narrow(1, 0, src_d),
+          sb->ffn->w_gate->weight);
+      copy_tensor(
+          db->ffn->w_up->weight.narrow(0, 0, src_ffn).narrow(1, 0, src_d),
+          sb->ffn->w_up->weight);
+      db->ffn->w_down->weight.zero_();
+      copy_tensor(
+          db->ffn->w_down->weight.narrow(0, 0, src_d).narrow(1, 0, src_ffn),
+          sb->ffn->w_down->weight);
+    }
+
+    // 3. Final norm and heads.
+    copy_rmsnorm(src.final_norm, dst->final_norm);
+
+    copy_tensor(
+        dst->value_fc1->weight.narrow(0, 0, src_d).narrow(1, 0, src_d),
+        src.value_fc1->weight);
+    if (dst->value_fc1->bias.defined() && src.value_fc1->bias.defined()) {
+      copy_tensor(dst->value_fc1->bias.narrow(0, 0, src_d),
+                  src.value_fc1->bias);
+    }
+
+    auto copy_wide_in_head = [&](const torch::nn::Linear& s_head,
+                                 torch::nn::Linear& d_head) {
+      d_head->weight.zero_();
+      copy_tensor(d_head->weight.narrow(1, 0, src_d), s_head->weight);
+      if (d_head->bias.defined() && s_head->bias.defined()) {
+        copy_tensor(d_head->bias, s_head->bias);
+      }
+    };
+    if (src.HasCategoricalValueHead()) {
+      copy_wide_in_head(src.cat_value_out, dst->cat_value_out);
+      copy_tensor(dst->cat_value_centers, src.cat_value_centers);
+    } else {
+      copy_wide_in_head(src.value_out, dst->value_out);
+    }
+    if (src.HasFutureReadoutHead()) {
+      copy_wide_in_head(src.future_readout_out, dst->future_readout_out);
+    }
+    if (src.HasOpponentBeliefHead()) {
+      // Preserve fresh 0.01x init on [src_d..dst_d-1] columns for Step-1
+      // gradient signal into h_opp_new (h_opp_new == 0 at Step 0).
+      copy_tensor(dst->opponent_belief_out->weight.narrow(1, 0, src_d),
+                  src.opponent_belief_out->weight);
+      if (dst->opponent_belief_out->bias.defined() &&
+          src.opponent_belief_out->bias.defined()) {
+        copy_tensor(dst->opponent_belief_out->bias,
+                    src.opponent_belief_out->bias);
+      }
+    }
+
+    // Action head.
+    auto copy_padded_emb = [&](const torch::nn::Embedding& s_emb,
+                               torch::nn::Embedding& d_emb) {
+      d_emb->weight.zero_();
+      copy_tensor(d_emb->weight.narrow(1, 0, src_d), s_emb->weight);
+    };
+    copy_padded_emb(src.action_head->action_emb, dst->action_head->action_emb);
+    copy_padded_emb(src.action_head->card_emb_cand,
+                    dst->action_head->card_emb_cand);
+    copy_padded_emb(src.action_head->space_emb_cand,
+                    dst->action_head->space_emb_cand);
+    copy_wide_out_linear(src.action_head->sem_proj,
+                         dst->action_head->sem_proj);
+
+    dst->action_head->norm->weight.fill_(1.0f);
+    for (int64_t k = 0; k < 3; ++k) {
+      torch::Tensor scaled =
+          (src.action_head->norm->weight.narrow(0, k * src_d, src_d)
+               .to(dst->action_head->norm->weight.device(), torch::kFloat32) *
+           norm_scale)
+              .to(dst->action_head->norm->weight.scalar_type());
+      dst->action_head->norm->weight.narrow(0, k * dst_d, src_d).copy_(scaled);
+    }
+
+    for (int64_t k = 0; k < 3; ++k) {
+      copy_tensor(dst->action_head->fc1->weight.narrow(0, 0, src_d)
+                      .narrow(1, k * dst_d, src_d),
+                  src.action_head->fc1->weight.narrow(1, k * src_d, src_d));
+    }
+    if (dst->action_head->fc1->bias.defined() &&
+        src.action_head->fc1->bias.defined()) {
+      copy_tensor(dst->action_head->fc1->bias.narrow(0, 0, src_d),
+                  src.action_head->fc1->bias);
+    }
+    copy_wide_in_head(src.action_head->out_proj, dst->action_head->out_proj);
   }
 
   dst->InvalidateInferenceCache();

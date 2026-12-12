@@ -314,19 +314,33 @@ void PopulateCandidateDiagnosticsByAction(
     DuneSearchResult& result,
     const std::vector<Action>& legal,
     const dune_imperium::CompoundSearchDecisionResult& c_res) {
-  for (const auto& cu : c_res.candidate_utilities) {
-    for (size_t i = 0; i < legal.size(); ++i) {
-      if (legal[i] == cu.first) {
-        result.diagnostics.q_values[i] = cu.second;
-        break;
-      }
+  std::vector<bool> seen(legal.size(), false);
+  std::vector<int> best_visits(legal.size(), -1);
+  const size_t n = std::max(c_res.candidate_utilities.size(),
+                            c_res.candidate_rollout_utilities.size());
+  for (size_t j = 0; j < n; ++j) {
+    Action a = kInvalidAction;
+    double q = 0.0;
+    int v = 0;
+    if (j < c_res.candidate_utilities.size()) {
+      a = c_res.candidate_utilities[j].first;
+      q = c_res.candidate_utilities[j].second;
     }
-  }
-  for (const auto& cru : c_res.candidate_rollout_utilities) {
+    if (j < c_res.candidate_rollout_utilities.size()) {
+      if (a == kInvalidAction) {
+        a = c_res.candidate_rollout_utilities[j].first;
+      }
+      v = static_cast<int>(c_res.candidate_rollout_utilities[j].second.size());
+    }
     for (size_t i = 0; i < legal.size(); ++i) {
-      if (legal[i] == cru.first) {
-        result.diagnostics.visit_counts[i] =
-            static_cast<int>(cru.second.size());
+      if (legal[i] == a) {
+        if (!seen[i] || v > best_visits[i] ||
+            (v == best_visits[i] && q > result.diagnostics.q_values[i])) {
+          seen[i] = true;
+          best_visits[i] = v;
+          result.diagnostics.q_values[i] = q;
+          result.diagnostics.visit_counts[i] = v;
+        }
         break;
       }
     }
@@ -589,6 +603,7 @@ V1RolloutConfigs BuildV1RolloutConfigs(
 
   cfg.macro_cfg.enabled = params.enable_macro_space_candidates;
   cfg.macro_cfg.min_round = params.macro_space_min_round;
+  cfg.macro_cfg.collision_only = params.macro_space_collision_only;
 
   cfg.ply2_cfg.enabled = params.enable_endgame_ply2;
   cfg.ply2_cfg.stage2_only = params.endgame_ply2_stage2_only;
@@ -661,7 +676,7 @@ void RunAdaptiveV1RolloutSearch(
     const std::vector<std::shared_ptr<BatchedNNEvaluator>>& evaluators,
     BatchedNNEvaluator* prior_eval,
     DuneSearchResult& result,
-    Action& out_chosen_second_action,
+    V1MacroFollowupInfo& out_macro_followup,
     const dune_imperium::ResumableSHPonderState* resume_ponder) {
   const V1RolloutConfigs cfgs = BuildV1RolloutConfigs(state, params);
 
@@ -696,7 +711,24 @@ void RunAdaptiveV1RolloutSearch(
             /*precomputed_raw_prior=*/&raw_prior, params.win_speed_tiebreak_eps,
             params.ceiling_aware_margin, params.cancel_flag);
 
-  out_chosen_second_action = c_res.chosen_second_action;
+  out_macro_followup = V1MacroFollowupInfo{};
+  out_macro_followup.chosen_first_action = c_res.action;
+  out_macro_followup.chosen_graft_action = c_res.chosen_graft_action;
+  out_macro_followup.chosen_second_action = c_res.chosen_second_action;
+  out_macro_followup.chosen_q = c_res.chosen_mean_utility;
+  out_macro_followup.overridden = c_res.overridden;
+  int max_chosen_visits = 0;
+  for (const auto& cru : c_res.candidate_rollout_utilities) {
+    if (cru.first == c_res.action) {
+      max_chosen_visits =
+          std::max(max_chosen_visits, static_cast<int>(cru.second.size()));
+    }
+  }
+  out_macro_followup.chosen_visits =
+      (max_chosen_visits > 0)
+          ? max_chosen_visits
+          : std::max(1, c_res.stage1_kept_worlds + c_res.stage2_kept_worlds);
+
   result.diagnostics.selected_action = c_res.action;
   result.diagnostics.mcts_proposed_action = c_res.action;
   result.diagnostics.mcts_overrode_raw = c_res.overridden;

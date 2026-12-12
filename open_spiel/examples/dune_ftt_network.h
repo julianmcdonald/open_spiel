@@ -487,6 +487,18 @@ std::shared_ptr<DuneFttActorImpl> ExpandFttActorDepth(
     int64_t target_num_layers,
     torch::Device device = torch::kCPU);
 
+std::shared_ptr<DuneFttActorImpl> ConvertFttActorTemporalWindow(
+    const DuneFttActorImpl& src,
+    int64_t target_temporal_window,
+    torch::Device device = torch::kCPU);
+
+std::shared_ptr<DuneFttActorImpl> ExpandFttActorWidth(
+    const DuneFttActorImpl& src,
+    int64_t target_d_model,
+    int64_t target_num_heads,
+    int64_t target_ffn_mult,
+    torch::Device device = torch::kCPU);
+
 // Resolves <path> to {<stem>.pt, <stem>.json}.
 std::pair<std::string, std::string> ResolveFttCheckpointPaths(
     const std::string& path);
